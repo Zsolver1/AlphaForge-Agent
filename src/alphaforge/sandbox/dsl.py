@@ -494,14 +494,14 @@ def evaluate_expression(
                 return np.where(v >= 0.0, np.sqrt(np.maximum(v, 0.0)), np.nan)
             if fn == "signed_power":
                 base = _to_matrix(_eval(node.args[0]), shape)
-                p = float(_eval(node.args[1]))
+                p = _eval(node.args[1])
                 with np.errstate(invalid="ignore", over="ignore"):
                     out = np.sign(base) * (np.abs(base) ** p)
                     return np.where(np.isfinite(out), out, np.nan)
             if fn == "clip":
                 v = _to_matrix(_eval(node.args[0]), shape)
-                lo = float(_eval(node.args[1]))
-                hi = float(_eval(node.args[2]))
+                lo = _eval(node.args[1])
+                hi = _eval(node.args[2])
                 return np.clip(v, lo, hi)
             if fn == "where":
                 cond = _to_matrix(_eval(node.args[0]), shape)

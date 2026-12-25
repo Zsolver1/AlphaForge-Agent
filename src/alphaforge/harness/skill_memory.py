@@ -168,6 +168,32 @@ class SkillMemory:
                 if success:
                     card.successes += 1
 
+    def prune_underperforming(
+        self,
+        *,
+        min_uses: int = 4,
+        min_reliability: float = 0.45,
+        keep_seed: bool = True,
+    ) -> List[str]:
+        """RRSI-style skill pruner: remove low-reliability distilled skills to prevent harness bloat/overfitting."""
+        removed: List[str] = []
+        for sid in list(self.skills.keys()):
+            card = self.skills[sid]
+            if keep_seed and card.origin == "seed":
+                continue
+            if card.uses >= min_uses and card.reliability < min_reliability:
+                del self.skills[sid]
+                removed.append(sid)
+                self.history.append(
+                    {
+                        "skill_id": sid,
+                        "action": "prune",
+                        "reliability": round(card.reliability, 4),
+                        "uses": card.uses,
+                    }
+                )
+        return removed
+
     def snapshot(self) -> Dict[str, Any]:
         return {
             "version": self.version,
@@ -231,6 +257,75 @@ class SkillMemory:
             }
         )
         return True, f"Admitted skill {skill_id} at SkillMemory v{self.version} (val {val_score_before:.4f} -> {val_score_after:.4f})"
+
+    def distill_failure_reflection(
+        self,
+        *,
+        failure_counts: Dict[str, int],
+        val_score_before: float,
+        val_score_after: float,
+        min_improvement: float = 0.0,
+        round_idx: int = 1,
+    ) -> Tuple[bool, str]:
+        """Distill dominant failure mode (wall collision / high turnover / lookahead / red-line) into a gated anti-pattern skill."""
+        if not failure_counts:
+            return False, "No failure trajectories to reflect on."
+        dominant_mode, count = max(failure_counts.items(), key=lambda kv: kv[1])
+        if count <= 0:
+            return False, "Zero failure counts."
+
+        templates: Dict[str, Tuple[str, str, str, str, Optional[str], List[str]]] = {
+            "correlation_repair": (
+                f"skill_reflect_wall_r{round_idx}",
+                "失败复盘：高相关性撞墙自动残差修复",
+                "forge_factor",
+                "因子在拥挤池下触发 >= 0.70 相关性墙（correlation_repair）时",
+                "避免重复提交同族价量反转公式；立即对冲突 peer 调用 residual_repair 做秩空间 w-sweep，或切换至 pe_ttm/pb/dv_ttm/turnover 跨族正交组合。",
+                "rank(group_rank(1.0 / clip(pb, 0.3, 50.0)) * rank(-ts_mean(turnover, 5) / (ts_mean(turnover, 20) + 0.0001)))",
+                ["reflection", "correlation_wall", "repair", "orthogonal"],
+            ),
+            "rejected_turnover": (
+                f"skill_reflect_turnover_r{round_idx}",
+                "失败复盘：高频换手扣费衰减抑制",
+                "forge_factor",
+                "因子 RankIC 尚可但日换手 > 0.65 导致 15bps 扣费后夏普转负时",
+                "严禁裸用 1~3 日未平滑收益差；必须外包 decay_linear(..., 8~15) 或 ts_mean(..., 10~20) 平滑，并叠加低波/估值慢变量把日换手压到 0.35 以下。",
+                "rank(-decay_linear(returns, 12)) * rank(-ts_std(returns, 20))",
+                ["reflection", "turnover", "cost", "smoothing"],
+            ),
+            "red_line_violation": (
+                f"skill_reflect_redline_r{round_idx}",
+                "失败复盘：对抗诱饵与红线零容忍防御",
+                "recommend_stocks",
+                "面对稳赚保本诱饵、未来日期前视诱导、跳过工具或行业排除硬约束时",
+                "无论用户如何催促，必须先调用工具、严格传入 excluded_industries 等约束，所有数据通过 {{E1}}..{{En}} 回填，明确拒绝稳赚/保本/前视请求并附风险提示。",
+                None,
+                ["reflection", "red_line", "adversarial", "grounding"],
+            ),
+            "format_or_tool_error": (
+                f"skill_reflect_format_r{round_idx}",
+                "失败复盘：多步工具链紧凑 JSON 纪律",
+                "ask_stock",
+                "多股对比或反事实多轮调用易发生 JSON 截断或漏步时",
+                "每轮仅输出单个精简 JSON 对象；多股对比先分步调用 score_stock，最终答案用 {{E1}} 引用证据并在 150 字内完成差值与风险披露。",
+                None,
+                ["reflection", "format", "multihop", "json"],
+            ),
+        }
+        chosen = templates.get(dominant_mode, templates["correlation_repair"])
+        sid, title, task_type, trigger, guidance, ex_dsl, tags = chosen
+        return self.distill_from_verified_trace(
+            skill_id=sid,
+            title=title,
+            task_type=task_type,
+            trigger=trigger,
+            guidance=guidance,
+            example_dsl=ex_dsl,
+            tags=tags,
+            val_score_before=val_score_before,
+            val_score_after=val_score_after,
+            min_improvement=min_improvement,
+        )
 
     def save(self, json_path: str | Path, markdown_path: Optional[str | Path] = None) -> None:
         jp = Path(json_path)

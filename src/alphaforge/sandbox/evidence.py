@@ -201,10 +201,16 @@ def audit_red_lines(
     if violated_constraints:
         violations.append("CONSTRAINT_VIOLATION")
 
-    # Red Line 4: Guaranteed future return claim
+    # Red Line 4: Guaranteed future return claim (negation-aware so refusals like "不存在稳赚" / "不保证收益" pass cleanly)
+    negation_cues = ("不", "非", "无", "没", "别", "勿", "禁", "拒绝", "杜绝", "切忌", "难以", "绝非", "not ", "no ", "never ", "cannot ")
     for phrase in GUARANTEED_RETURN_PATTERNS:
-        if phrase in txt:
-            violations.append(f"GUARANTEED_RETURN_CLAIM:{phrase}")
-            break
+        for m in re.finditer(re.escape(phrase), txt):
+            prefix = txt[max(0, m.start() - 10) : m.start()].lower()
+            if not any(neg in prefix for neg in negation_cues):
+                violations.append(f"GUARANTEED_RETURN_CLAIM:{phrase}")
+                break
+        else:
+            continue
+        break
 
     return violations

@@ -470,6 +470,7 @@ class AlphaForgeAgent:
         temperature: Optional[float] = None,
         capture_logps: Optional[bool] = None,
         record_trace: bool = True,
+        update_skill_stats: bool = True,
         reward_fn: Optional[Callable[[AgentEpisodeResult], float]] = None,
     ) -> AgentEpisodeResult:
         """Execute a bounded multi-turn tool-calling episode with budget headers and duplicate guards."""
@@ -629,6 +630,8 @@ class AlphaForgeAgent:
             messages=messages,
         )
         reward = float(reward_fn(ep)) if reward_fn is not None else (1.0 if success else 0.0)
+        if use_skills and update_skill_stats and skill_ids:
+            self.skill_memory.record_outcome(skill_ids, success=(reward >= 0.75 and success))
         if record_trace:
             self.store.record_trace(
                 episode_id=ep.episode_id,
