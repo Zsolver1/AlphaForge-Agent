@@ -99,8 +99,8 @@ def run_residual_repair(
 ) -> Tuple[ResidualRepairReport, Optional[BacktestResult]]:
     """Sweep partial rank-space residual hedges `rank(cand) - w * rank(peer)` to rescue walled factors."""
     cfg = backtest_config or BacktestConfig()
-    cand_rank = evaluate_expression(f"rank({candidate_expr})", panel)
-    peer_rank = evaluate_expression(f"rank({peer_expr})", panel)
+    cand_rank = evaluate_expression(f"rank({candidate_expr})", panel, max_depth=12, max_length=420)
+    peer_rank = evaluate_expression(f"rank({peer_expr})", panel, max_depth=12, max_length=420)
 
     orig_bt = backtest_factor_matrix(cand_rank, panel, expression=candidate_expr, config=cfg)
     orig_corr = max(

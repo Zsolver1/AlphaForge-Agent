@@ -92,27 +92,27 @@ def default_seed_skills() -> List[SkillCard]:
         ),
         SkillCard(
             skill_id="skill_grounded_stock_audit",
-            title="个股零幻觉证据打分协议",
+            title="个股零幻觉证据打分与 ID 填数协议",
             task_type="ask_stock",
             trigger="用户询问任意 A 股当前或历史日期打几分、为什么看多/看空时",
             guidance=(
-                "严禁凭空编造股价或分数！必须先调用 score_stock 工具获取 0-100 真实量化分、区间与正负因子归因；"
-                "若返回 risk_flags 含 ST_RISK_STOCK / SUSPENDED / LIMIT_UP_UNBUYABLE / HIGH_FACTOR_DISPERSION，"
-                "必须在首行醒目标注交易风险并降低看多语气，所有数字严格与工具返回保持一致。"
+                "严禁凭空编造股价或分数！必须先调用 score_stock 工具获取 0-100 真实量化分与证据表；"
+                "最终 JSON 输出应通过 {{E1}} 引用证据 ID（并写入 evidence_ids），由确定性渲染器回填真实数字；"
+                "若 risk_flags 含 ST/停牌/涨跌停/高离散度须醒目标注，且严禁出现稳赚/保本/保证收益承诺。"
             ),
-            tags=["ask_stock", "scoring", "grounding", "risk"],
+            tags=["ask_stock", "scoring", "grounding", "evidence", "risk"],
         ),
         SkillCard(
             skill_id="skill_active_recsys_pitch",
-            title="主动荐股多路召回 + 多样性话术框架",
+            title="主动荐股 6 路动态配额 + CGIR 扬长补短 + 证据 ID 话术",
             task_type="recommend_stocks",
-            trigger="用户要求主动推荐股票或需要输出可展示的推荐话术卡片时",
+            trigger="用户要求主动推荐股票、按锚点股票扬长补短（CGIR）或输出推荐话术时",
             guidance=(
-                "先识别用户偏好风格（balanced / defensive_value / short_reversal / low_vol / momentum）并调用 recommend_stocks；"
-                "推荐话术必须包含：(1) 本次筛选口径与去偏/MMR分散度概览；(2) 每只标的的 0-100 真实分、所属行业、核心加分因子与召回通道；"
-                "(3) 风险提示（明确说明基于历史量化因子回测，非投资建议）。"
+                "先解析风格（balanced / defensive_value / short_reversal / low_vol / momentum）及可选锚点 anchor_symbol / improve_dim，"
+                "调用 recommend_stocks 获取 6 路动态配额 + 交易拥挤度惩罚 + MMR 结果与证据表 E1..En；"
+                "最终 JSON 话术优先引用 {{E1}}..{{En}} 占位符（写入 evidence_ids）并附带风险提示（非投资建议、禁止保证收益）。"
             ),
-            tags=["recommend", "recsys", "pitch", "diversity", "mmr"],
+            tags=["recommend", "recsys", "cgir", "pitch", "diversity", "mmr", "evidence"],
         ),
     ]
 

@@ -9,7 +9,7 @@ import math
 import random
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -152,6 +152,22 @@ def build_task_suite(
     return tasks
 
 
+def _precompute_starter_backtests(
+    panel: MarketPanel,
+    bt_cfg: BacktestConfig,
+    n_seed: int = 2,
+) -> List[Tuple[Any, Any]]:
+    """Precompute starter pool backtests once per panel split to avoid repeating identical work per episode."""
+    return [(pf, backtest_expression(pf.expression, panel, config=bt_cfg)) for pf in default_starter_pool()[:n_seed]]
+
+
+def _make_seeded_store(cached_bts: Sequence[Tuple[Any, Any]]) -> AlphaStore:
+    store = AlphaStore(":memory:", corr_limit=0.70, min_abs_icir=0.8, max_turnover=0.85)
+    for pf, bt0 in cached_bts:
+        store.record_factor(bt0, name=pf.name, category=pf.category, auto_admit_if_qualified=True)
+    return store
+
+
 def synthesize_verified_sft_examples(
     is_panel: MarketPanel,
     skill_memory: SkillMemory,
@@ -167,18 +183,12 @@ def synthesize_verified_sft_examples(
     bt_cfg = BacktestConfig(top_k_long_only=20, neutralize_industry_and_cap=True)
     examples: List[Dict[str, Any]] = []
 
-    # Pre-seed an IS store with 2 baseline factors so forge demonstrations include real correlation checks & repairs.
-    base_store = AlphaStore(":memory:", corr_limit=0.70, min_abs_icir=0.8, max_turnover=0.85)
-    for pf in default_starter_pool()[:2]:
-        bt0 = backtest_expression(pf.expression, is_panel, config=bt_cfg)
-        base_store.record_factor(bt0, name=pf.name, category=pf.category, auto_admit_if_qualified=True)
+    # Precompute 2 baseline starter factors ONCE on IS split.
+    cached_bts = _precompute_starter_backtests(is_panel, bt_cfg, n_seed=2)
 
     for t_i, spec in enumerate(tasks):
         ttype = spec["task_type"]
-        store = AlphaStore(":memory:", corr_limit=0.70, min_abs_icir=0.8, max_turnover=0.85)
-        for pf in default_starter_pool()[:2]:
-            bt0 = backtest_expression(pf.expression, is_panel, config=bt_cfg)
-            store.record_factor(bt0, name=pf.name, category=pf.category, auto_admit_if_qualified=True)
+        store = _make_seeded_store(cached_bts)
 
         agent = AlphaForgeAgent(
             is_panel,
@@ -376,7 +386,12 @@ def run_sft_training(
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 step_count += 1
-        print(f"[SFT] epoch {ep + 1}/{epochs} mean_loss={float(np.mean(losses[-len(flat_steps):])):.4f}", flush=True)
+            if idx % 40 == 0 or idx == len(flat_steps):
+                print(
+                    f"[SFT] ep={ep + 1}/{epochs} turn={idx}/{len(flat_steps)} "
+                    f"loss={float(np.mean(losses[-40:])):.4f} elapsed={time.perf_counter() - t0:.1f}s",
+                    flush=True,
+                )
 
     policy.model.eval()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -412,6 +427,7 @@ def run_grpo_training(
     trainable_params = [p for p in policy.model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.0)
     bt_cfg = BacktestConfig(top_k_long_only=20, neutralize_industry_and_cap=True)
+    cached_bts = _precompute_starter_backtests(is_panel, bt_cfg, n_seed=2)
 
     t0 = time.perf_counter()
     updates_done = 0
@@ -428,16 +444,13 @@ def run_grpo_training(
 
         # 1. Online multi-turn rollouts against the real A-share sandbox.
         for _g in range(group_size):
-            ep_store = AlphaStore(":memory:", corr_limit=0.70, min_abs_icir=0.8, max_turnover=0.85)
-            for pf in default_starter_pool()[:2]:
-                bt0 = backtest_expression(pf.expression, is_panel, config=bt_cfg)
-                ep_store.record_factor(bt0, name=pf.name, category=pf.category, auto_admit_if_qualified=True)
+            ep_store = _make_seeded_store(cached_bts)
             agent = AlphaForgeAgent(
                 is_panel,
                 store=ep_store,
                 skill_memory=skill_memory,
                 backtest_config=bt_cfg,
-                max_turns=4,
+                max_turns=4 if task_spec["task_type"] == "forge_factor" else 3,
                 default_as_of_date=task_spec.get("as_of_date"),
             )
             ep = agent.run_episode(
@@ -556,28 +569,29 @@ def evaluate_policy_on_suite(
     *,
     use_skills: bool = True,
     label: str = "model",
+    cached_bts: Optional[Sequence[Tuple[Any, Any]]] = None,
 ) -> Dict[str, Any]:
     """Deterministic greedy evaluation (temperature=0) across ask_stock, recommend_stocks, and forge_factor."""
     bt_cfg = BacktestConfig(top_k_long_only=20, neutralize_industry_and_cap=True)
+    seed_bts = list(cached_bts) if cached_bts is not None else _precompute_starter_backtests(panel, bt_cfg, n_seed=2)
     rewards_all: List[float] = []
     by_task: Dict[str, List[float]] = {"ask_stock": [], "recommend_stocks": [], "forge_factor": []}
     format_ok = 0
     tool_used = 0
+    red_line_hits = 0
     grounding_scores: List[float] = []
     qualified_factors: List[Dict[str, Any]] = []
     sample_outputs: List[Dict[str, Any]] = []
 
+    t_eval0 = time.perf_counter()
     for i, spec in enumerate(tasks):
-        store = AlphaStore(":memory:", corr_limit=0.70, min_abs_icir=0.8, max_turnover=0.85)
-        for pf in default_starter_pool()[:2]:
-            bt0 = backtest_expression(pf.expression, panel, config=bt_cfg)
-            store.record_factor(bt0, name=pf.name, category=pf.category, auto_admit_if_qualified=True)
+        store = _make_seeded_store(seed_bts)
         agent = AlphaForgeAgent(
             panel,
             store=store,
             skill_memory=skill_memory,
             backtest_config=bt_cfg,
-            max_turns=4,
+            max_turns=4 if spec["task_type"] == "forge_factor" else 3,
             default_as_of_date=spec.get("as_of_date"),
         )
         ep = agent.run_episode(
@@ -586,16 +600,25 @@ def evaluate_policy_on_suite(
             task_type=spec["task_type"],
             use_skills=use_skills,
             temperature=0.0,
+            capture_logps=False,
             record_trace=False,
         )
         rb = evaluate_task_reward(ep, spec)
         rewards_all.append(rb.total)
         by_task[spec["task_type"]].append(rb.total)
         grounding_scores.append(rb.grounding_score)
+        if rb.red_line_violations:
+            red_line_hits += 1
         if ep.format_errors == 0 and bool(ep.final_answer):
             format_ok += 1
         if ep.tool_calls_count >= 1:
             tool_used += 1
+        if (i + 1) % 4 == 0 or (i + 1) == len(tasks):
+            print(
+                f"[EVAL-PROG] {label} {i + 1}/{len(tasks)} mean_r={float(np.mean(rewards_all)):.3f} "
+                f"tool={100.0 * tool_used / (i + 1):.0f}% elapsed={time.perf_counter() - t_eval0:.1f}s",
+                flush=True,
+            )
         for bt in ep.artifacts.get("backtests") or []:
             if bt["diagnosis"]["stage"] == "qualified":
                 qualified_factors.append(bt)
@@ -606,6 +629,7 @@ def evaluate_policy_on_suite(
                     "task_type": spec["task_type"],
                     "query": spec["query"],
                     "reward": rb.total,
+                    "red_line": bool(rb.red_line_violations),
                     "tool_calls": ep.tool_calls_count,
                     "final_answer": ep.final_answer[:500],
                 }
@@ -621,6 +645,7 @@ def evaluate_policy_on_suite(
         "forge_factor_reward": round(float(np.mean(by_task["forge_factor"])), 4) if by_task["forge_factor"] else 0.0,
         "format_pass_rate_pct": round(100.0 * format_ok / n, 2),
         "tool_use_rate_pct": round(100.0 * tool_used / n, 2),
+        "red_line_violation_rate_pct": round(100.0 * red_line_hits / n, 2),
         "mean_grounding_score": round(float(np.mean(grounding_scores)), 4),
         "qualified_factors_found": len({f["expression"] for f in qualified_factors}),
         "sample_outputs": sample_outputs,
@@ -681,12 +706,17 @@ def main() -> None:
     parser.add_argument("--eval-ask", type=int, default=16)
     parser.add_argument("--eval-rec", type=int, default=12)
     parser.add_argument("--eval-forge", type=int, default=8)
+    parser.add_argument("--max-new-tokens", type=int, default=288)
+    parser.add_argument("--resume-sft-dir", type=str, default="", help="Optional saved SFT LoRA dir to resume directly into GRPO.")
     args = parser.parse_args()
 
+    model_tag = Path(args.model_path).name
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
     panel = load_panel_npz(args.data_npz) if Path(args.data_npz).exists() else make_synthetic_panel(n_days=260, n_stocks=80)
+    bt_cfg_eval = BacktestConfig(top_k_long_only=20, neutralize_industry_and_cap=True)
+    cached_eval_bts = _precompute_starter_backtests(panel, bt_cfg_eval, n_seed=2)
     # Strict temporal split: IS (first 65%), Val (next 17%), OOS (final 18%).
     n_t = panel.n_days
     i_val = int(n_t * 0.65)
@@ -702,7 +732,7 @@ def main() -> None:
     )
 
     skills = SkillMemory()
-    val_tasks = build_task_suite(panel, dates_pool=val_dates, n_ask=8, n_rec=6, n_forge=4, seed=101)
+    val_tasks = build_task_suite(panel, dates_pool=val_dates, n_ask=4, n_rec=4, n_forge=2, seed=101)
     oos_tasks = build_task_suite(
         panel,
         dates_pool=oos_dates,
@@ -714,36 +744,73 @@ def main() -> None:
     grpo_tasks = build_task_suite(
         is_panel,
         dates_pool=list(is_panel.dates[65:]),
-        n_ask=24,
-        n_rec=18,
-        n_forge=18,
+        n_ask=10,
+        n_rec=12,
+        n_forge=28,
         seed=777,
     )
 
-    # 1. Baseline evaluation: Base 3B (no skills) vs Base 3B + Skill Memory Harness.
-    base_policy = LocalQwenPolicy(args.model_path, trainable=False)
-    eval_base_raw = evaluate_policy_on_suite(base_policy, panel, skills, oos_tasks, use_skills=False, label="Base_Qwen2.5_3B")
-    eval_base_harness = evaluate_policy_on_suite(base_policy, panel, skills, oos_tasks, use_skills=True, label="Base_3B+SkillHarness")
-    del base_policy
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if args.resume_sft_dir:
+        eval_base_raw = {"label": f"Base_{model_tag}", "resumed": True}
+        eval_base_harness = {"label": f"Base_{model_tag}+SkillHarness", "resumed": True}
+        sft_stats = {"resumed_from": args.resume_sft_dir}
+        sft_policy = LocalQwenPolicy(
+            args.model_path,
+            adapter_path=args.resume_sft_dir,
+            trainable=True,
+            max_new_tokens=args.max_new_tokens,
+        )
+        eval_sft = {"label": f"SFT_{model_tag}+SkillHarness", "resumed_from": args.resume_sft_dir}
+        val_before_h = evaluate_policy_on_suite(
+            sft_policy, panel, skills, val_tasks, use_skills=True, label="Val_Before_GRPO", cached_bts=cached_eval_bts
+        )["overall_reward"]
+    else:
+        # 1. Baseline evaluation: Base (no skills) vs Base + Skill Memory Harness.
+        base_policy = LocalQwenPolicy(args.model_path, trainable=False, max_new_tokens=args.max_new_tokens)
+        eval_base_raw = evaluate_policy_on_suite(
+            base_policy, panel, skills, oos_tasks, use_skills=False, label=f"Base_{model_tag}", cached_bts=cached_eval_bts
+        )
+        eval_base_harness = evaluate_policy_on_suite(
+            base_policy,
+            panel,
+            skills,
+            oos_tasks,
+            use_skills=True,
+            label=f"Base_{model_tag}+SkillHarness",
+            cached_bts=cached_eval_bts,
+        )
+        del base_policy
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    # 2. Curate verified IS trajectories & run Action-Only Observation-Masked LoRA SFT.
-    print("[SFT] Synthesizing verified multi-turn demonstrations on IS split...", flush=True)
-    sft_examples = synthesize_verified_sft_examples(
-        is_panel,
-        skills,
-        n_ask=args.sft_ask,
-        n_rec=args.sft_rec,
-        n_forge=args.sft_forge,
-        seed=42,
-    )
-    sft_dir = out_root / "sft_lora"
-    sft_policy = LocalQwenPolicy(args.model_path, trainable=True, lora_r=16, lora_alpha=32)
-    sft_stats = run_sft_training(sft_policy, sft_examples, epochs=args.sft_epochs, out_dir=sft_dir)
-    eval_sft = evaluate_policy_on_suite(sft_policy, panel, skills, oos_tasks, use_skills=True, label="SFT_3B+SkillHarness")
-    val_before_h = evaluate_policy_on_suite(sft_policy, panel, skills, val_tasks, use_skills=True, label="Val_Before_GRPO")["overall_reward"]
+        # 2. Curate verified IS trajectories & run Action-Only Observation-Masked LoRA SFT.
+        print("[SFT] Synthesizing verified multi-turn demonstrations on IS split...", flush=True)
+        sft_examples = synthesize_verified_sft_examples(
+            is_panel,
+            skills,
+            n_ask=args.sft_ask,
+            n_rec=args.sft_rec,
+            n_forge=args.sft_forge,
+            seed=42,
+        )
+        sft_dir = out_root / "sft_lora"
+        sft_policy = LocalQwenPolicy(
+            args.model_path, trainable=True, lora_r=16, lora_alpha=32, max_new_tokens=args.max_new_tokens
+        )
+        sft_stats = run_sft_training(sft_policy, sft_examples, epochs=args.sft_epochs, out_dir=sft_dir)
+        eval_sft = evaluate_policy_on_suite(
+            sft_policy,
+            panel,
+            skills,
+            oos_tasks,
+            use_skills=True,
+            label=f"SFT_{model_tag}+SkillHarness",
+            cached_bts=cached_eval_bts,
+        )
+        val_before_h = evaluate_policy_on_suite(
+            sft_policy, panel, skills, val_tasks, use_skills=True, label="Val_Before_GRPO", cached_bts=cached_eval_bts
+        )["overall_reward"]
 
     # 3. Online Multi-Turn GRPO (P-Step).
     grpo_dir = out_root / "grpo_lora"
@@ -773,7 +840,15 @@ def main() -> None:
             val_score_before=0.0,
             val_score_after=1.0,
         )
-        val_after_h = evaluate_policy_on_suite(sft_policy, panel, candidate_skills, val_tasks, use_skills=True, label="Val_After_HStep")["overall_reward"]
+        val_after_h = evaluate_policy_on_suite(
+            sft_policy,
+            panel,
+            candidate_skills,
+            val_tasks,
+            use_skills=True,
+            label="Val_After_HStep",
+            cached_bts=cached_eval_bts,
+        )["overall_reward"]
         admitted, h_step_log = skills.distill_from_verified_trace(
             skill_id="skill_grpo_distilled_alpha",
             title="GRPO 进化验证高 ICIR 模板",
@@ -789,7 +864,15 @@ def main() -> None:
         print("[H-STEP]", admitted, h_step_log, flush=True)
 
     skills.save(out_root / "skill_memory.json", out_root / "playbook_skills.md")
-    eval_grpo = evaluate_policy_on_suite(sft_policy, panel, skills, oos_tasks, use_skills=True, label="AlphaForge_3B_GRPO")
+    eval_grpo = evaluate_policy_on_suite(
+        sft_policy,
+        panel,
+        skills,
+        oos_tasks,
+        use_skills=True,
+        label=f"AlphaForge_{model_tag}_GRPO",
+        cached_bts=cached_eval_bts,
+    )
     rolling_rec_oos = evaluate_rolling_recommendations_oos(panel, oos_dates, horizon=10, top_k=5)
 
     report = {

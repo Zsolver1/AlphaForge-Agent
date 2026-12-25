@@ -47,20 +47,26 @@ class LocalQwenPolicy:
             if (is_cond_gen and AutoModelForImageTextToText is not None)
             else AutoModelForCausalLM
         )
+        load_kwargs: Dict[str, Any] = {
+            "dtype": torch.bfloat16,
+            "local_files_only": True,
+            "attn_implementation": "sdpa",
+            "use_kernels": False,
+        }
         try:
-            base = loader.from_pretrained(
-                model_path,
-                dtype=torch.bfloat16,
-                local_files_only=True,
-                attn_implementation="sdpa",
-            )
+            base = loader.from_pretrained(model_path, **load_kwargs)
         except TypeError:
-            base = loader.from_pretrained(
-                model_path,
-                torch_dtype=torch.bfloat16,
-                local_files_only=True,
-                attn_implementation="sdpa",
-            )
+            load_kwargs.pop("use_kernels", None)
+            try:
+                base = loader.from_pretrained(model_path, **load_kwargs)
+            except TypeError:
+                load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+                base = loader.from_pretrained(model_path, **load_kwargs)
+        if hasattr(base, "set_use_kernels"):
+            try:
+                base.set_use_kernels(False)
+            except Exception:
+                pass
         # Freeze vision tower if present (text-only Agentic RL on Qwen3.5 native VLM).
         for attr in ("visual", "vision_tower", "vision_model"):
             sub = getattr(base, attr, None)

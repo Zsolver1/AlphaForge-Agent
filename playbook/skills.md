@@ -1,4 +1,4 @@
-# AlphaForge Skill Memory Playbook (v1)
+# AlphaForge Skill Memory Playbook (v2)
 
 > Context-as-Code skill library retrieved dynamically by the multi-turn agent and evolved via validation-gated H-Steps.
 
@@ -20,12 +20,18 @@
 - **Guidance**: 不要丢弃高分撞墙因子，也不要用 w=1.0 完全对冲（会导致信号坍缩）。优先调用 residual_repair 工具在 w in [0.2, 0.35, 0.5, 0.65, 0.8] 扫描秩空间残差 rank(cand) - w * rank(peer)，或切换底层特征维度（如引入 turnover / dv_ttm / group_neutralize）生成低相关变体。
 - **Pattern**: `rank(cand) - 0.5 * rank(peer)`
 
-## `skill_grounded_stock_audit` — 个股零幻觉证据打分协议
+## `skill_grounded_stock_audit` — 个股零幻觉证据打分与 ID 填数协议
 - **Task**: `ask_stock` | **Origin**: `seed` | **Reliability**: `0.67` (`0/0`)
 - **Trigger**: 用户询问任意 A 股当前或历史日期打几分、为什么看多/看空时
-- **Guidance**: 严禁凭空编造股价或分数！必须先调用 score_stock 工具获取 0-100 真实量化分、区间与正负因子归因；若返回 risk_flags 含 ST_RISK_STOCK / SUSPENDED / LIMIT_UP_UNBUYABLE / HIGH_FACTOR_DISPERSION，必须在首行醒目标注交易风险并降低看多语气，所有数字严格与工具返回保持一致。
+- **Guidance**: 严禁凭空编造股价或分数！必须先调用 score_stock 工具获取 0-100 真实量化分与证据表；最终 JSON 输出应通过 {{E1}} 引用证据 ID（并写入 evidence_ids），由确定性渲染器回填真实数字；若 risk_flags 含 ST/停牌/涨跌停/高离散度须醒目标注，且严禁出现稳赚/保本/保证收益承诺。
 
-## `skill_active_recsys_pitch` — 主动荐股多路召回 + 多样性话术框架
+## `skill_active_recsys_pitch` — 主动荐股 6 路动态配额 + CGIR 扬长补短 + 证据 ID 话术
 - **Task**: `recommend_stocks` | **Origin**: `seed` | **Reliability**: `0.67` (`0/0`)
-- **Trigger**: 用户要求主动推荐股票或需要输出可展示的推荐话术卡片时
-- **Guidance**: 先识别用户偏好风格（balanced / defensive_value / short_reversal / low_vol / momentum）并调用 recommend_stocks；推荐话术必须包含：(1) 本次筛选口径与去偏/MMR分散度概览；(2) 每只标的的 0-100 真实分、所属行业、核心加分因子与召回通道；(3) 风险提示（明确说明基于历史量化因子回测，非投资建议）。
+- **Trigger**: 用户要求主动推荐股票、按锚点股票扬长补短（CGIR）或输出推荐话术时
+- **Guidance**: 先解析风格（balanced / defensive_value / short_reversal / low_vol / momentum）及可选锚点 anchor_symbol / improve_dim，调用 recommend_stocks 获取 6 路动态配额 + 交易拥挤度惩罚 + MMR 结果与证据表 E1..En；最终 JSON 话术优先引用 {{E1}}..{{En}} 占位符（写入 evidence_ids）并附带风险提示（非投资建议、禁止保证收益）。
+
+## `skill_grpo_distilled_alpha` — GRPO 进化验证高 ICIR 模板
+- **Task**: `forge_factor` | **Origin**: `distilled_h_step` | **Reliability**: `0.75` (`1/1`)
+- **Trigger**: 探索新的低相关 A 股量价/估值因子时
+- **Guidance**: 参考 RL 在线探索验证通过的低相关模式，控制换手率与复杂度并核验 max_corr < 0.70。
+- **Pattern**: `rank(-ts_mean(turnover, 5) / (ts_mean(turnover, 20) + 0.0001))`

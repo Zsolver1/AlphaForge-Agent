@@ -468,6 +468,7 @@ class AlphaForgeAgent:
         task_type: str = "ask_stock",
         use_skills: bool = True,
         temperature: Optional[float] = None,
+        capture_logps: Optional[bool] = None,
         record_trace: bool = True,
         reward_fn: Optional[Callable[[AgentEpisodeResult], float]] = None,
     ) -> AgentEpisodeResult:
@@ -493,6 +494,8 @@ class AlphaForgeAgent:
             gen_kwargs: Dict[str, Any] = {}
             if temperature is not None:
                 gen_kwargs["temperature"] = temperature
+            if capture_logps is not None:
+                gen_kwargs["capture_logps"] = capture_logps
             raw_out, gen_meta = backend.generate(messages, **gen_kwargs)
             messages.append({"role": "assistant", "content": raw_out})
 
@@ -587,7 +590,10 @@ class AlphaForgeAgent:
 
             seen_calls.add(sig)
             tool_calls_count += 1
-            result = self.execute_tool(t_name, t_args, artifacts)
+            try:
+                result = self.execute_tool(t_name, t_args, artifacts)
+            except Exception as exc:
+                result = {"ok": False, "tool": t_name, "error": str(exc)}
             obs_payload = json.dumps(result, ensure_ascii=False)
             if remaining <= 0:
                 header = f"[Turn {t_idx + 1}/{self.max_turns} | FINAL_TURN_REQUIRED] Summarize strictly using this observation as action='final':"

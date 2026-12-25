@@ -277,13 +277,19 @@ def _cs_scale(x: np.ndarray) -> np.ndarray:
 
 
 def _cs_winsorize(x: np.ndarray, k: float = 3.0) -> np.ndarray:
+    out = np.full_like(x, np.nan, dtype=np.float64)
+    valid_rows = np.any(np.isfinite(x), axis=1)
+    if not np.any(valid_rows):
+        return out
+    sub = x[valid_rows]
     with np.errstate(invalid="ignore"):
-        med = np.nanmedian(x, axis=1, keepdims=True)
-        mad = np.nanmedian(np.abs(x - med), axis=1, keepdims=True)
+        med = np.nanmedian(sub, axis=1, keepdims=True)
+        mad = np.nanmedian(np.abs(sub - med), axis=1, keepdims=True)
         scale = np.maximum(1.4826 * mad, 1e-12)
         lo = med - k * scale
         hi = med + k * scale
-        return np.clip(x, lo, hi)
+        out[valid_rows] = np.clip(sub, lo, hi)
+    return out
 
 
 def _group_neutralize(x: np.ndarray, industries: np.ndarray) -> np.ndarray:
