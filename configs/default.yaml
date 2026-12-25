@@ -1,0 +1,54 @@
+# AlphaForge-Agent default configuration
+
+market:
+  universe: csi300
+  transfer_universe: csi500
+  data_source: baostock  # baostock | akshare
+  splits:
+    train_is: ["2017-01-01", "2022-12-31"]
+    val: ["2023-01-01", "2023-12-31"]
+    test_oos: ["2024-01-01", "2025-12-31"]
+
+backtest:
+  execution_delay: 1              # T-day signal -> T+1 execution (zero lookahead)
+  enforce_t_plus_1: true
+  enforce_limit_up_down: true     # Block buys at limit-up and sells at limit-down
+  exclude_st_and_suspended: true
+  min_listing_days: 60
+  commission_buy_bps: 5.0
+  commission_sell_bps: 15.0       # Includes stamp duty & slippage
+  neutralize_industry_and_cap: true
+  top_k_long_only: 30
+  max_ast_depth: 8
+  max_expr_length: 300
+
+gate:
+  corr_wall_limit: 0.70
+  peer_wall_inherit_limit: 0.90
+  conformal_alpha: 0.05           # Control false rejection rate <= 5%
+  k_neighbors: 5
+  huber_eps: 0.15
+  ood_vocab_min_overlap: 0.50
+
+harness:
+  max_turns: 4
+  repair_w_grid: [0.2, 0.35, 0.5, 0.65, 0.8]
+  lanes: ["explore", "repair"]
+
+llm:
+  # Works with local vLLM / Ollama (http://127.0.0.1:8000/v1) or any OpenAI-compatible API
+  base_url: "http://127.0.0.1:8000/v1"
+  model: "Qwen/Qwen3-4B-Instruct-2507"
+  temperature: 0.2
+  max_tokens: 512
+
+rl:
+  base_model: "Qwen/Qwen3-4B-Instruct-2507"
+  lora_r: 16
+  lora_alpha: 32
+  group_size: 4
+  clip_low: 0.80
+  clip_high: 1.28
+  kl_beta: 0.001
+  dynamic_sampling: true
+  action_only_observation_masking: true
