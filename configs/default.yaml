@@ -1,54 +1,60 @@
 # AlphaForge-Agent default configuration
 
 market:
-  universe: csi300
-  transfer_universe: csi500
-  data_source: baostock  # baostock | akshare
+  universe: ashare_top500
+  data_path: data/processed/ashare_top500.npz
+  sqlite_fallback: data/raw/a_share_daily.db
   splits:
-    train_is: ["2017-01-01", "2022-12-31"]
-    val: ["2023-01-01", "2023-12-31"]
-    test_oos: ["2024-01-01", "2025-12-31"]
+    is_fraction: 0.65
+    val_fraction: 0.17
+    oos_fraction: 0.18
 
 backtest:
-  execution_delay: 1              # T-day signal -> T+1 execution (zero lookahead)
+  execution_delay: 1              # T-day close signal -> T+1 open execution (zero lookahead)
   enforce_t_plus_1: true
-  enforce_limit_up_down: true     # Block buys at limit-up and sells at limit-down
+  enforce_limit_up_down: true     # Block buys on limit-up and sells on limit-down
   exclude_st_and_suspended: true
   min_listing_days: 60
   commission_buy_bps: 5.0
-  commission_sell_bps: 15.0       # Includes stamp duty & slippage
+  commission_sell_bps: 15.0       # Includes A-share stamp duty & slippage
   neutralize_industry_and_cap: true
   top_k_long_only: 30
   max_ast_depth: 8
   max_expr_length: 300
 
-gate:
-  corr_wall_limit: 0.70
-  peer_wall_inherit_limit: 0.90
-  conformal_alpha: 0.05           # Control false rejection rate <= 5%
-  k_neighbors: 5
-  huber_eps: 0.15
-  ood_vocab_min_overlap: 0.50
+recommender:
+  default_style: defensive_value  # balanced | defensive_value | short_reversal | low_vol | momentum
+  recall_per_channel: 40
+  recall_pool_cap: 100
+  crowding_debias_alpha: 0.15     # RecSys LogQ-inspired turnover crowding penalty
+  mmr_lambda: 0.72                # Score vs 60-day return correlation diversity
+  max_per_industry: 2
+  top_k: 5
 
 harness:
   max_turns: 4
+  corr_wall_limit: 0.70
+  peer_wall_inherit_limit: 0.90
   repair_w_grid: [0.2, 0.35, 0.5, 0.65, 0.8]
-  lanes: ["explore", "repair"]
+  skill_memory_top_k: 2
 
 llm:
-  # Works with local vLLM / Ollama (http://127.0.0.1:8000/v1) or any OpenAI-compatible API
+  # Works with local vLLM / Ollama / HF LoRA or any OpenAI-compatible API
   base_url: "http://127.0.0.1:8000/v1"
-  model: "Qwen/Qwen3-4B-Instruct-2507"
+  model: "Qwen/Qwen3.5-4B"
   temperature: 0.2
-  max_tokens: 512
+  max_tokens: 448
 
 rl:
-  base_model: "Qwen/Qwen3-4B-Instruct-2507"
+  base_model: "Qwen/Qwen3.5-4B"
   lora_r: 16
   lora_alpha: 32
-  group_size: 4
+  sft_epochs: 2
+  sft_lr: 1.5e-4
+  grpo_group_size: 4
+  grpo_lr: 2.0e-5
   clip_low: 0.80
   clip_high: 1.28
-  kl_beta: 0.001
+  kl_beta: 0.002
   dynamic_sampling: true
   action_only_observation_masking: true

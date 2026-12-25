@@ -15,6 +15,7 @@ venv/
 # Data, checkpoints, and local runs
 data/raw/
 data/processed/*.parquet
+data/processed/*.npz
 data/processed/*.bin
 runs/
 checkpoints/
