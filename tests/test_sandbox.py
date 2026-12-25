@@ -123,19 +123,43 @@ def test_grounded_stock_scorer_and_time_machine_isolation() -> None:
 def test_recsys_active_stock_recommender_diversity_and_eval() -> None:
     panel = make_synthetic_panel(n_days=150, n_stocks=50, seed=77)
     as_of = str(panel.dates[110])
+    anchor = str(panel.symbols[0])
     rec = recommend_stocks(
         panel,
         as_of_date=as_of,
-        preference=UserPreference(style="defensive_value", top_k=5, max_per_industry=2),
+        preference=UserPreference(
+            style="defensive_value",
+            anchor_symbol=anchor,
+            improve_dim="volatility",
+            top_k=5,
+            max_per_industry=2,
+        ),
         reveal_horizon=10,
     )
     assert len(rec.recommendations) == 5
-    # Verify industry cap is strictly respected (RecSys MMR + industry diversity).
+    assert rec.anchor_symbol == anchor
+    assert rec.improve_dim == "volatility"
+    assert len(rec.channel_audits) == 6
+    # Verify industry cap & anchor exclusion are strictly respected.
     counts = {}
     for item in rec.recommendations:
+        assert item.ts_code != anchor
+        assert item.cgir_score is not None
         counts[item.industry] = counts.get(item.industry, 0) + 1
         assert not panel.is_st[panel.symbol_index(item.ts_code)]
     assert max(counts.values()) <= 2
     assert rec.ndcg_at_k is not None
     assert 0.0 <= rec.ndcg_at_k <= 1.0
     assert rec.portfolio_excess_return is not None
+
+    # Real recomputed counterfactuals: why_not + reweight.
+    from alphaforge.sandbox import counterfactual_reweight, explain_why_not_recommended
+
+    non_rec = next(str(s) for s in panel.symbols if str(s) not in {r.ts_code for r in rec.recommendations})
+    cf_not = explain_why_not_recommended(panel, rec, non_rec)
+    assert not cf_not["already_recommended"]
+    assert len(cf_not["reasons"]) >= 1
+
+    cf_rw = counterfactual_reweight(panel, rec, new_style="short_reversal")
+    assert cf_rw["new_style"] == "short_reversal"
+    assert "summary" in cf_rw

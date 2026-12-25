@@ -24,9 +24,9 @@ backtest:
 
 recommender:
   default_style: defensive_value  # balanced | defensive_value | short_reversal | low_vol | momentum
-  recall_per_channel: 40
-  recall_pool_cap: 100
-  crowding_debias_alpha: 0.15     # RecSys LogQ-inspired turnover crowding penalty
+  recall_budget: 90               # Total 6-channel dynamic-quota pool cap (with shortfall/overlap/tail backfill)
+  crowding_penalty_alpha: 0.15    # Trading Crowding Penalty on top-30% high-turnover names
+  cgir_weights: [0.40, 0.35, 0.25]
   mmr_lambda: 0.72                # Score vs 60-day return correlation diversity
   max_per_industry: 2
   top_k: 5

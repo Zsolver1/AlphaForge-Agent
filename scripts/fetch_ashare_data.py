@@ -9,7 +9,12 @@ from typing import List
 import numpy as np
 import pandas as pd
 
-from alphaforge.sandbox.panel import MarketPanel, _build_tradability_masks, _compute_derived_fields, save_panel_npz
+from alphaforge.sandbox.panel import (
+    MarketPanel,
+    _build_tradability_masks,
+    _compute_derived_fields,
+    save_panel_npz,
+)
 
 
 def fetch_baostock_universe(universe: str, start_date: str, end_date: str, out_npz: Path, limit: int = 0) -> Path:

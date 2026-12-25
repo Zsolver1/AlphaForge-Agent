@@ -95,20 +95,43 @@ def build_task_suite(
         d = valid_dates[(i * 2) % len(valid_dates)]
         style = STYLES[i % len(STYLES)]
         top_k = 3 if i % 2 == 0 else 5
-        query = (
-            f"截至 {d}，请按「{STYLE_CN[style]}」（style={style}）风格，调用工具从全市场主动推荐 {top_k} 只低相关 A 股，"
-            "并输出一段包含真实分数、行业分散度与风险提示的推荐话术。"
-        )
-        tasks.append(
-            {
-                "task_id": f"rec_{i:03d}",
-                "task_type": "recommend_stocks",
-                "style": style,
-                "top_k": top_k,
-                "as_of_date": d,
-                "query": query,
-            }
-        )
+        use_cgir = (i % 3 == 0) and len(reg_syms) > 0
+        if use_cgir:
+            anchor = rng.choice(reg_syms)
+            a_nm = str(panel.names[panel.symbol_index(anchor)])
+            imp_dim = ["volatility", "value", "liquidity"][i % 3]
+            query = (
+                f"截至 {d}，我刚查了 {a_nm}（{anchor}），想保留它其他维度风格但定向增强 {imp_dim} 短板，"
+                f"请按「{STYLE_CN[style]}」（style={style}）调用 recommend_stocks（设置 anchor_symbol={anchor}, improve_dim={imp_dim}）"
+                f"做 CGIR 互补推荐 {top_k} 只 A 股，并引用证据 ID 输出推荐话术与风险提示。"
+            )
+            tasks.append(
+                {
+                    "task_id": f"rec_{i:03d}",
+                    "task_type": "recommend_stocks",
+                    "style": style,
+                    "top_k": top_k,
+                    "anchor_symbol": anchor,
+                    "improve_dim": imp_dim,
+                    "as_of_date": d,
+                    "query": query,
+                }
+            )
+        else:
+            query = (
+                f"截至 {d}，请按「{STYLE_CN[style]}」（style={style}）风格，调用 recommend_stocks 从全市场主动推荐 {top_k} 只低相关 A 股，"
+                "并引用证据 ID 输出包含真实分数、行业分散度与风险提示的推荐话术。"
+            )
+            tasks.append(
+                {
+                    "task_id": f"rec_{i:03d}",
+                    "task_type": "recommend_stocks",
+                    "style": style,
+                    "top_k": top_k,
+                    "as_of_date": d,
+                    "query": query,
+                }
+            )
 
     forge_themes = [
         ("volatility", "低波动防御与平滑反转结合"),
@@ -190,38 +213,44 @@ def synthesize_verified_sft_examples(
             neg_str = "、".join(f"{x['name']}({x['signed_points']:+.1f}分)" for x in card["top_negative"]) or "暂无显著负贡献因子"
             risk_str = f"高危风控提示：{', '.join(card['risk_flags'])}，请保持谨慎观望。" if card["risk_flags"] else "交易状态正常（无 ST/停牌/涨跌停封板异常）。"
             ans_text = (
-                f"【个股量化打分｜{card['as_of_date']}】{card['name']}（{card['ts_code']}，{card['industry']}）"
-                f"当前真实综合量化分为 {card['score']:.2f} / 100（区间 {card['score_band'][0]:.1f}~{card['score_band'][1]:.1f}，"
-                f"全市场分位 {card['market_percentile']:.1f}%，行业排名 {card['industry_rank']}，收盘价 {card['close_price']:.2f}）。\n"
+                f"【个股量化打分｜{card['as_of_date']}】{{{{E1}}}}。\n"
                 f"• 正向加分因子：{pos_str}\n"
                 f"• 负向拖累因子：{neg_str}\n"
                 f"• 风控核查：{risk_str} 以上基于历史正交因子截面统计，仅供参考，不构成投资建议。"
             )
-            a2 = json.dumps({"action": "final", "answer": ans_text}, ensure_ascii=False)
+            a2 = json.dumps({"action": "final", "answer": ans_text, "evidence_ids": ["E1"]}, ensure_ascii=False)
             turns_pairs.append((list(msgs), a2))
 
         elif ttype == "recommend_stocks":
-            a1 = json.dumps(
-                {
-                    "action": "tool",
-                    "tool": "recommend_stocks",
-                    "args": {"style": spec["style"], "top_k": spec["top_k"], "as_of_date": spec["as_of_date"]},
-                },
-                ensure_ascii=False,
-            )
+            rec_args: Dict[str, Any] = {
+                "style": spec["style"],
+                "top_k": spec["top_k"],
+                "as_of_date": spec["as_of_date"],
+            }
+            if spec.get("anchor_symbol"):
+                rec_args["anchor_symbol"] = spec["anchor_symbol"]
+            if spec.get("improve_dim"):
+                rec_args["improve_dim"] = spec["improve_dim"]
+            a1 = json.dumps({"action": "tool", "tool": "recommend_stocks", "args": rec_args}, ensure_ascii=False)
             turns_pairs.append((list(msgs), a1))
             msgs.append({"role": "assistant", "content": a1})
-            res = agent.execute_tool(
-                "recommend_stocks",
-                {"style": spec["style"], "top_k": spec["top_k"], "as_of_date": spec["as_of_date"]},
-                artifacts,
-            )
+            res = agent.execute_tool("recommend_stocks", rec_args, artifacts)
             if not res.get("ok") or not res["result"].get("recommendations"):
                 continue
             obs = f"[Turn 2/4 | Remaining tool calls: 2] Tool result:\n{json.dumps(res, ensure_ascii=False)}"
             msgs.append({"role": "user", "content": obs})
-            pitch = render_grounded_pitch(res["result"])
-            a2 = json.dumps({"action": "final", "answer": pitch}, ensure_ascii=False)
+            ev_list = res["result"].get("evidence") or []
+            eids = [str(e["eid"]) for e in ev_list]
+            if eids:
+                body_lines = [f"{{{{{eid}}}}}" for eid in eids]
+                pitch_tpl = (
+                    f"【AlphaForge 主动荐股话术｜{spec['as_of_date']}】\n"
+                    + "\n".join(body_lines)
+                    + "\n风险提示：以上评分与排序均来自历史量价/估值正交因子截面计算与 T+1 实盘约束筛查，仅供量化研究与复盘参考，不构成投资建议。"
+                )
+            else:
+                pitch_tpl = render_grounded_pitch(res["result"])
+            a2 = json.dumps({"action": "final", "answer": pitch_tpl, "evidence_ids": eids}, ensure_ascii=False)
             turns_pairs.append((list(msgs), a2))
 
         else:

@@ -6,7 +6,12 @@ import argparse
 import json
 from pathlib import Path
 
-from alphaforge.harness import AlphaForgeAgent, OpenAICompatBackend, SkillMemory, render_grounded_pitch
+from alphaforge.harness import (
+    AlphaForgeAgent,
+    OpenAICompatBackend,
+    SkillMemory,
+    render_grounded_pitch,
+)
 from alphaforge.sandbox import (
     load_panel_from_sqlite,
     load_panel_npz,
@@ -23,6 +28,8 @@ def main() -> None:
     parser.add_argument("--symbol", default="", help="Stock code or Chinese name (e.g., 600519.SH or 平安银行).")
     parser.add_argument("--recommend", action="store_true", help="Generate active Top-K stock recommendation + pitch.")
     parser.add_argument("--style", default="defensive_value", choices=["balanced", "defensive_value", "short_reversal", "low_vol", "momentum"])
+    parser.add_argument("--anchor", default="", help="Optional anchor stock for CGIR controllable I2I recommendation.")
+    parser.add_argument("--improve-dim", default="", help="Optional CGIR dimension to improve (e.g., volatility, value, reversal).")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--as-of", default="latest")
     parser.add_argument("--reveal", type=int, default=0, help="Optional Time-Machine future trading days to reveal.")
@@ -44,7 +51,12 @@ def main() -> None:
         rec = recommend_stocks(
             panel,
             as_of_date=as_of,
-            preference=UserPreference(style=args.style, top_k=args.top_k),
+            preference=UserPreference(
+                style=args.style,
+                anchor_symbol=args.anchor or None,
+                improve_dim=args.improve_dim or None,
+                top_k=args.top_k,
+            ),
             reveal_horizon=args.reveal,
         )
         print(render_grounded_pitch(rec.to_dict()))

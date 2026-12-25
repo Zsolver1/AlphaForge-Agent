@@ -56,10 +56,12 @@ def create_mcp_server(
         style: str = "balanced",
         top_k: int = 5,
         as_of_date: str = "latest",
+        anchor_symbol: Optional[str] = None,
+        improve_dim: Optional[str] = None,
         preferred_industries: Optional[List[str]] = None,
         reveal_horizon: int = 0,
     ) -> str:
-        """Actively recommend A-share stocks via 4-stage RecSys funnel (RRF + Debias + Grounded Score + MMR)."""
+        """Actively recommend A-share stocks via 6-channel dynamic-quota retrieval + CGIR I2I + Crowding Penalty + MMR."""
         as_of = None if as_of_date.lower() == "latest" else as_of_date
         pool = store.get_pool_factors() or None
         rec = recommend_stocks(
@@ -68,6 +70,8 @@ def create_mcp_server(
             as_of_date=as_of,
             preference=UserPreference(
                 style=style,
+                anchor_symbol=anchor_symbol,
+                improve_dim=improve_dim,
                 top_k=max(1, min(10, top_k)),
                 preferred_industries=tuple(preferred_industries or ()),
             ),

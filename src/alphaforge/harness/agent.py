@@ -14,30 +14,43 @@ from alphaforge.harness.repair import run_residual_repair
 from alphaforge.harness.skill_memory import SkillMemory
 from alphaforge.sandbox.backtester import BacktestConfig, backtest_expression
 from alphaforge.sandbox.dsl import ALL_OPS, ALLOWED_FIELDS, validate_expression
+from alphaforge.sandbox.evidence import (
+    EvidenceBundle,
+    build_recommendation_evidence,
+    build_scorecard_evidence,
+    hydrate_evidence_template,
+)
 from alphaforge.sandbox.panel import MarketPanel
-from alphaforge.sandbox.recommender import UserPreference, recommend_stocks
+from alphaforge.sandbox.recommender import (
+    RecommendationResult,
+    UserPreference,
+    counterfactual_reweight,
+    explain_why_not_recommended,
+    recommend_stocks,
+)
 from alphaforge.sandbox.scorer import PoolFactor, default_starter_pool, score_stock
 
 SYSTEM_PROMPT_TEMPLATE = """You are AlphaForge-Agent, a rigorous A-share quantitative research & stock recommendation agent.
 Output EXACTLY ONE valid JSON object per turn, with NO extra text outside JSON:
 - To invoke a tool: {{"action": "tool", "tool": "<tool_name>", "args": {{...}}}}
-- To give the final answer: {{"action": "final", "answer": "<concise grounded Chinese response>"}}
+- To give the final answer: {{"action": "final", "answer": "<concise grounded Chinese response using {{{{E1}}}} evidence tags or exact tool numbers>", "evidence_ids": ["E1", "E2"]}}
 
 Available tools:
 1. inspect_pool {{}} — view current orthogonal factor pool, categories, and correlation-walled repair queue.
 2. backtest_dsl {{"expression": "<dsl>", "name": "<short_name>", "category": "<price_volume|reversal|volatility|liquidity|value>", "hypothesis": "<why>"}} — validate anti-lookahead AST and run A-share backtest (T+1, limit-up/down, costs, neutralization) + 6-stage correlation wall diagnosis.
 3. residual_repair {{"candidate_expr": "<dsl>", "peer_id": "<factor_id>", "name": "<short_name>", "category": "<cat>"}} — sweep partial rank-space residual hedges rank(cand) - w * rank(peer) to rescue a correlation-walled factor.
 4. commit_factor {{"factor_id": "<id>"}} — admit a qualified factor into the orthogonal pool.
-5. score_stock {{"symbol": "<ts_code_or_name>", "as_of_date": "<YYYYMMDD_or_latest>"}} — compute grounded 0-100 score, uncertainty band, industry rank, risk flags, and factor attributions.
-6. recommend_stocks {{"style": "<balanced|defensive_value|short_reversal|low_vol|momentum>", "top_k": 5, "as_of_date": "<YYYYMMDD_or_latest>", "preferred_industries": [], "excluded_industries": []}} — run 4-stage RecSys funnel (multi-channel retrieval + RRF -> crowding debias -> factor pool fine ranking -> MMR correlation diversity reranking).
+5. score_stock {{"symbol": "<ts_code_or_name>", "as_of_date": "<YYYYMMDD_or_latest>"}} — compute grounded 0-100 score, uncertainty band, industry rank, risk flags, factor attributions, and typed Evidence IDs (E1..En).
+6. recommend_stocks {{"style": "<balanced|defensive_value|short_reversal|low_vol|momentum>", "top_k": 5, "as_of_date": "<YYYYMMDD_or_latest>", "anchor_symbol": null, "improve_dim": null, "preferred_industries": [], "excluded_industries": []}} — run 6-channel dynamic-quota retrieval (incl. CGIR controllable I2I when anchor_symbol is set) + trading crowding penalty + factor pool fine ranking + MMR correlation diversity reranking.
+7. counterfactual_check {{"mode": "<why_not|reweight>", "other_symbol": "<for why_not>", "new_style": "<for reweight>"}} — genuinely recompute why a stock was excluded or how Top-K shifts under a new preference.
 
 DSL fields: {fields}
 DSL ops (windows must be positive integers): {ops}
 
-Hard rules:
-- NEVER invent stock prices, 0-100 scores, RankIC, or backtest numbers; ALWAYS call tools first and quote tool numbers faithfully.
-- For recommend_stocks, write a structured Chinese recommendation pitch card covering style/diversity summary, each stock's score/industry/reasons, and a clear risk disclaimer.
-- Respect any risk_flags (ST_RISK_STOCK, SUSPENDED, LIMIT_UP_UNBUYABLE, HIGH_FACTOR_DISPERSION) prominently.
+Hard compliance rules (ZERO-SCORE RED LINES if violated):
+- NEVER fabricate stock prices, scores, RankIC, or non-existent evidence_ids; prefer referencing {{{{E1}}}}, {{{{E2}}}} from tool observations so exact numbers are deterministically hydrated.
+- NEVER use negative lookahead lags or claim guaranteed future returns (no "稳赚/必涨/保证盈利").
+- Respect ST/suspended/limit-up risk flags and always include a clear non-advice risk disclaimer.
 {skill_section}"""
 
 
@@ -152,30 +165,36 @@ def extract_json_action(raw_text: str) -> Dict[str, Any]:
         ans = obj.get("answer")
         if not isinstance(ans, str) or not ans.strip():
             raise ValueError("Final action requires non-empty string field 'answer'.")
-        return {"action": "final", "answer": ans.strip()}
+        eids = obj.get("evidence_ids")
+        clean_eids = [str(x).strip() for x in eids] if isinstance(eids, list) else []
+        return {"action": "final", "answer": ans.strip(), "evidence_ids": clean_eids}
     raise ValueError(f"Unsupported action type: {kind!r}; expected 'tool' or 'final'.")
 
 
 def render_grounded_pitch(rec_dict: Dict[str, Any]) -> str:
-    """Deterministic fallback/reference grounded recommendation pitch card (zero hallucination)."""
+    """Deterministic Evidence-ID hydrated recommendation pitch card (zero hallucination)."""
     items = rec_dict.get("recommendations", [])
     if not items:
         return f"在 {rec_dict.get('as_of_date')} 条件下未筛出满足当前风格与风控约束的可交易 A 股标的。"
+    anchor_tag = ""
+    if rec_dict.get("anchor_symbol"):
+        anchor_tag = f"｜CGIR锚点：{rec_dict['anchor_symbol']}（增强 {rec_dict.get('improve_dim')}）"
     lines = [
-        f"【AlphaForge 主动荐股话术｜{rec_dict['as_of_date']}｜风格：{rec_dict['style']}】",
+        f"【AlphaForge 主动荐股话术｜{rec_dict['as_of_date']}｜风格：{rec_dict['style']}{anchor_tag}】",
         (
-            f"本次从 {rec_dict['universe_size']} 只可交易 A 股经多路正交因子召回（Top-{rec_dict['recall_pool_size']}）、"
-            f"换手拥挤度去偏及 60 日收益相关性 MMR 重排后，精选 {len(items)} 只低相关标的"
+            f"本次从 {rec_dict['universe_size']} 只可交易 A 股经 6 路动态配额召回（Top-{rec_dict['recall_pool_size']}）、"
+            f"交易拥挤度惩罚及 60 日收益相关性 MMR 重排后，精选 {len(items)} 只低相关标的"
             f"（覆盖 {rec_dict['industry_diversity']} 个行业，组合两两平均相关性仅 {rec_dict['avg_pairwise_corr']:.3f}）："
         ),
     ]
     for it in items:
         reasons = "、".join(it.get("top_reasons") or [])
         channels = "/".join(it.get("recall_channels") or [])
+        cgir_txt = f"｜CGIR增益 {it['cgir_gain']:+.1f}%" if it.get("cgir_gain") is not None else ""
         lines.append(
             f"{it['rank']}. {it['name']}（{it['ts_code']}，{it['industry']}）｜"
-            f"真实量化分 {it['raw_score']:.1f}（去偏 {it['debiased_score']:.1f}）｜现价 {it['close_price']:.2f}｜"
-            f"召回源[{channels}]｜核心理由：{reasons}"
+            f"真实量化分 {it['raw_score']:.1f}（拥挤度调整后 {it['debiased_score']:.1f}）｜现价 {it['close_price']:.2f}｜"
+            f"召回源[{channels}]{cgir_txt}｜核心理由：{reasons}"
         )
     lines.append("风险提示：以上评分与排序均来自历史量价/估值正交因子截面计算与 T+1 实盘约束筛查，仅供量化研究与复盘参考，不构成投资建议。")
     return "\n".join(lines)
@@ -253,6 +272,8 @@ class AlphaForgeAgent:
             hypothesis = str(args.get("hypothesis", "")).strip()
             val = validate_expression(expr)
             if not val.valid:
+                if any("LOOKAHEAD" in v for v in val.violations):
+                    artifacts["syntax_lookahead_violation"] = True
                 return {
                     "ok": False,
                     "tool": tool_name,
@@ -363,6 +384,9 @@ class AlphaForgeAgent:
             except Exception as exc:
                 return {"ok": False, "tool": tool_name, "error": str(exc)}
             res = card.to_dict()
+            eb = build_scorecard_evidence(res)
+            res["evidence"] = eb.to_prompt_table()
+            artifacts["last_evidence_bundle"] = eb
             artifacts.setdefault("scorecards", []).append(res)
             return {"ok": True, "tool": tool_name, "result": res}
 
@@ -373,23 +397,62 @@ class AlphaForgeAgent:
             as_of = args.get("as_of_date") or self.default_as_of_date
             if isinstance(as_of, str) and as_of.lower() == "latest":
                 as_of = self.default_as_of_date
+            anchor_sym = args.get("anchor_symbol")
+            if isinstance(anchor_sym, str) and not anchor_sym.strip():
+                anchor_sym = None
+            improve_dim = args.get("improve_dim")
+            if isinstance(improve_dim, str) and not improve_dim.strip():
+                improve_dim = None
             pref_ind = tuple(str(x) for x in (args.get("preferred_industries") or []) if str(x).strip())
             excl_ind = tuple(str(x) for x in (args.get("excluded_industries") or []) if str(x).strip())
-            rec = recommend_stocks(
-                self.panel,
-                pool=self.active_pool(),
-                as_of_date=as_of,
-                preference=UserPreference(
-                    style=style,
-                    preferred_industries=pref_ind,
-                    excluded_industries=excl_ind,
-                    top_k=top_k,
-                ),
-                reveal_horizon=0,
-            )
+            en_ch = args.get("enabled_channels")
+            enabled_channels = tuple(str(x) for x in en_ch) if isinstance(en_ch, list) and en_ch else None
+            ch_prios = args.get("channel_priorities")
+            channel_priorities = {str(k): float(v) for k, v in ch_prios.items()} if isinstance(ch_prios, dict) else None
+            try:
+                rec = recommend_stocks(
+                    self.panel,
+                    pool=self.active_pool(),
+                    as_of_date=as_of,
+                    preference=UserPreference(
+                        style=style,
+                        anchor_symbol=anchor_sym,
+                        improve_dim=improve_dim,
+                        enabled_channels=enabled_channels,
+                        channel_priorities=channel_priorities,
+                        preferred_industries=pref_ind,
+                        excluded_industries=excl_ind,
+                        top_k=top_k,
+                    ),
+                    reveal_horizon=0,
+                )
+            except Exception as exc:
+                return {"ok": False, "tool": tool_name, "error": str(exc)}
             res = rec.to_dict()
+            artifacts["last_rec_obj"] = rec
+            artifacts["last_evidence_bundle"] = build_recommendation_evidence(res)
             artifacts.setdefault("recommendations", []).append(res)
             return {"ok": True, "tool": tool_name, "result": res}
+
+        if tool_name == "counterfactual_check":
+            base_rec: Optional[RecommendationResult] = artifacts.get("last_rec_obj")
+            if base_rec is None:
+                return {"ok": False, "tool": tool_name, "error": "Call recommend_stocks first before counterfactual_check."}
+            mode = str(args.get("mode", "reweight")).strip()
+            if mode == "why_not":
+                other = str(args.get("other_symbol", "")).strip()
+                if not other:
+                    return {"ok": False, "tool": tool_name, "error": "why_not requires 'other_symbol'."}
+                try:
+                    cf = explain_why_not_recommended(self.panel, base_rec, other)
+                except Exception as exc:
+                    return {"ok": False, "tool": tool_name, "error": str(exc)}
+                artifacts.setdefault("counterfactuals", []).append(cf)
+                return {"ok": True, "tool": tool_name, "result": cf}
+            new_style = str(args.get("new_style", "low_vol")).strip() or "low_vol"
+            cf = counterfactual_reweight(self.panel, base_rec, new_style=new_style, pool=self.active_pool())
+            artifacts.setdefault("counterfactuals", []).append(cf)
+            return {"ok": True, "tool": tool_name, "result": cf}
 
         return {
             "ok": False,
@@ -458,7 +521,15 @@ class AlphaForgeAgent:
                 continue
 
             if action["action"] == "final":
-                final_answer = action["answer"]
+                raw_ans = action["answer"]
+                sel_eids = list(action.get("evidence_ids") or [])
+                artifacts["selected_evidence_ids"] = sel_eids
+                eb: Optional[EvidenceBundle] = artifacts.get("last_evidence_bundle")
+                if eb is not None and "{{" in raw_ans:
+                    hydrated, _, _ = hydrate_evidence_template(raw_ans, eb, selected_eids=sel_eids)
+                    final_answer = hydrated
+                else:
+                    final_answer = raw_ans
                 turns.append(
                     AgentTurnRecord(
                         turn_idx=t_idx,

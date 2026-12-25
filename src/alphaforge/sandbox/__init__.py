@@ -1,4 +1,4 @@
-"""A-share vectorized backtesting sandbox, safe factor DSL parser, grounded scorer, and RecSys recommender."""
+"""A-share vectorized backtesting sandbox, safe factor DSL parser, grounded scorer, and 6-channel CGIR recommender."""
 
 from alphaforge.sandbox.backtester import (
     BacktestConfig,
@@ -14,6 +14,14 @@ from alphaforge.sandbox.dsl import (
     evaluate_expression,
     validate_expression,
 )
+from alphaforge.sandbox.evidence import (
+    EvidenceBundle,
+    EvidenceItem,
+    audit_red_lines,
+    build_recommendation_evidence,
+    build_scorecard_evidence,
+    hydrate_evidence_template,
+)
 from alphaforge.sandbox.panel import (
     MarketPanel,
     board_limit_pct,
@@ -25,9 +33,13 @@ from alphaforge.sandbox.panel import (
     save_panel_npz,
 )
 from alphaforge.sandbox.recommender import (
+    ALL_CHANNELS,
+    ChannelAudit,
     RecommendationResult,
     RecommendedStock,
     UserPreference,
+    counterfactual_reweight,
+    explain_why_not_recommended,
     recommend_stocks,
 )
 from alphaforge.sandbox.scorer import (
@@ -40,11 +52,15 @@ from alphaforge.sandbox.scorer import (
 )
 
 __all__ = [
+    "ALL_CHANNELS",
     "ALL_OPS",
     "ALLOWED_FIELDS",
     "BacktestConfig",
     "BacktestResult",
+    "ChannelAudit",
     "DSLValidationResult",
+    "EvidenceBundle",
+    "EvidenceItem",
     "FactorContribution",
     "MarketPanel",
     "PoolFactor",
@@ -53,11 +69,17 @@ __all__ = [
     "StockScorecard",
     "TimeMachineOutcome",
     "UserPreference",
+    "audit_red_lines",
     "backtest_expression",
     "backtest_factor_matrix",
     "board_limit_pct",
+    "build_recommendation_evidence",
+    "build_scorecard_evidence",
+    "counterfactual_reweight",
     "default_starter_pool",
     "evaluate_expression",
+    "explain_why_not_recommended",
+    "hydrate_evidence_template",
     "load_panel_from_sqlite",
     "load_panel_npz",
     "make_synthetic_panel",
