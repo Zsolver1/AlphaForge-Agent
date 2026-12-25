@@ -9,7 +9,7 @@ import math
 import random
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -738,7 +738,7 @@ def main() -> None:
             title="GRPO 进化验证高 ICIR 模板",
             task_type="forge_factor",
             trigger="探索新的低相关 A 股量价/估值因子时",
-            guidance=f"参考 RL 在线探索验证通过的低相关模式，控制换手率与复杂度并核验 max_corr < 0.70。",
+            guidance="参考 RL 在线探索验证通过的低相关模式，控制换手率与复杂度并核验 max_corr < 0.70。",
             example_dsl=str(top_f["expression"]),
             tags=["grpo", "distilled", "orthogonal"],
             val_score_before=0.0,
