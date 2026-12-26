@@ -10,13 +10,23 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-import streamlit as st
-from plotly.subplots import make_subplots
+
+try:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+except ImportError:  # pragma: no cover - optional UI dependency
+    go = None  # type: ignore[assignment]
+    make_subplots = None  # type: ignore[assignment]
+
+try:
+    import streamlit as st
+except ImportError:  # pragma: no cover - optional UI dependency
+    st = None  # type: ignore[assignment]
 
 from alphaforge.harness import (
     AlphaForgeAgent,
     AlphaStore,
+    FactorPoolSnapshot,
     OpenAICompatBackend,
     SkillMemory,
     render_grounded_pitch,
@@ -27,6 +37,7 @@ from alphaforge.sandbox import (
     MarketPanel,
     UserPreference,
     backtest_expression,
+    counterfactual_ablate_factor,
     counterfactual_reweight,
     explain_why_not_recommended,
     load_panel_from_sqlite,
@@ -36,12 +47,7 @@ from alphaforge.sandbox import (
     score_stock,
 )
 
-st.set_page_config(
-    page_title="AlphaForge-Agent | A-Share Quant & RecSys Cockpit",
-    page_icon="◆",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+_cache_resource = st.cache_resource if st is not None else (lambda fn: fn)
 
 PLOTLY_BASE_LAYOUT: Dict[str, Any] = {
     "paper_bgcolor": "rgba(18, 24, 38, 0.0)",
@@ -362,7 +368,7 @@ def inject_custom_css() -> None:
     )
 
 
-@st.cache_resource
+@_cache_resource
 def load_market_panel(data_path: str, strict_explicit: bool = False) -> MarketPanel:
     p = Path(data_path)
     ext = p.suffix.lower()
@@ -393,6 +399,87 @@ def _kpi_card_html(label: str, value: str, sub: str = "", val_class: str = "") -
         f'<div class="af-kpi-val {val_class}">{html.escape(value)}</div>'
         f'<div class="af-kpi-sub">{html.escape(sub)}</div>'
         f"</div>"
+    )
+
+
+def build_pit_snapshot_strip_html(snapshot: FactorPoolSnapshot) -> str:
+    """Pure-Python HTML renderer for the Tab 1 PIT FactorPoolSnapshot summary strip."""
+    n_base = sum(1 for e in snapshot.evidence if e.source == "starter_baseline")
+    n_ev = len(snapshot.evolved_factor_ids)
+    n_act = len(snapshot.active_evolved_factor_ids)
+    return (
+        '<div class="af-kpi-grid" style="margin-bottom:0.65rem;">'
+        + _kpi_card_html("因子池时点快照 (PIT)", snapshot.as_of_date, f"Snapshot #{snapshot.snapshot_id[:8]}", "af-cyan")
+        + _kpi_card_html("基础 + 进化因子", f"{n_base} + {n_ev}", f"其中激活进化因子 {n_act} 条")
+        + _kpi_card_html("动态赋权口径", "60D 收缩 ICIR", "仅用 realized_at <= 决策日", "af-cyan")
+        + _kpi_card_html("历史入池 Epoch", f"E{snapshot.epoch}", "严格隔离未来入池因子")
+        + "</div>"
+    )
+
+
+def build_evolved_attribution_html(snapshot: FactorPoolSnapshot, card: Any) -> str:
+    """Render compact evolved-factor attribution cards (distinct from leave-one-out ablation delta)."""
+    contrib_map = {c.factor_id: c for c in (getattr(card, "contributions", None) or [])}
+    blocks: list[str] = []
+    for ev in snapshot.evidence:
+        if ev.source == "starter_baseline":
+            continue
+        pf = next((f for f in snapshot.factors if f.factor_id == ev.factor_id), None)
+        if pf is None:
+            continue
+        c_obj = contrib_map.get(ev.factor_id)
+        pct_txt = f"{c_obj.percentile * 100.0:.1f}%" if (c_obj is not None and c_obj.percentile is not None) else "N/A"
+        pts_txt = f"{c_obj.signed_points:+.2f} 分" if c_obj is not None else "0.00 分"
+        sh_txt = f"{ev.shrunk_icir:+.2f}" if ev.shrunk_icir is not None else "N/A"
+        blocks.append(
+            f'<div class="af-skill-card af-skill-card-evolved" style="padding:0.65rem 0.85rem;">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">'
+            f'<span style="font-weight:600;color:#F8FAFC;font-size:0.86rem;">{html.escape(pf.name)} '
+            f'<code style="font-size:0.74rem;color:#7DD3FC;">{html.escape(pf.factor_id)}</code></span>'
+            f'<span class="af-pill af-pill-emerald" style="padding:0.08rem 0.45rem;font-size:0.70rem;">'
+            f'权重 {ev.weight:+.2f}</span></div>'
+            f'<div style="font-size:0.75rem;color:#94A3B8;margin-top:0.28rem;">'
+            f'入池日 <code>{html.escape(str(ev.admitted_asof or "-"))}</code> · '
+            f'最近已实现 IC <code>{html.escape(str(ev.last_realized_at or "-"))}</code> · '
+            f'样本 <b>{ev.n_obs}</b> · 收缩 ICIR <b>{html.escape(sh_txt)}</b> · '
+            f'个股分位 <b>{html.escape(pct_txt)}</b>（加权归因 {html.escape(pts_txt)}）'
+            f'</div></div>'
+        )
+    return "\n".join(blocks)
+
+
+def build_ablation_summary_html(ablation: Dict[str, Any]) -> str:
+    """Render compact controlled single-factor ablation delta card."""
+    sc = ablation.get("score") or {}
+    rec_d = ablation.get("recommendation") or {}
+    if sc and sc.get("delta_points") is not None:
+        dp = float(sc["delta_points"])
+        sc_val = f"{dp:+.2f} 分"
+        sc_sub = f"{float(sc['without']):.2f} → {float(sc['full']):.2f} ({sc.get('name', '')})"
+        sc_cls = "af-up" if dp >= 0 else "af-down"
+    else:
+        sc_val = "N/A"
+        sc_sub = "移除后缺少有效暴露或未指定个股"
+        sc_cls = ""
+    entered = rec_d.get("entered_with_factor") or []
+    dropped = rec_d.get("dropped_with_factor") or []
+    retained = rec_d.get("retained") or []
+    ov = float(rec_d.get("overlap_at_k", 1.0)) * 100.0
+    return (
+        '<div class="af-kpi-grid af-kpi-grid-3" style="margin-top:0.45rem;">'
+        + _kpi_card_html("个股边际 ΔScore", sc_val, sc_sub, sc_cls)
+        + _kpi_card_html(
+            f"Top-{rec_d.get('top_k', 5)} 替换",
+            f"+{len(entered)} / -{len(dropped)}",
+            f"保留 {len(retained)} 只 · 重合度 {ov:.0f}%",
+            "af-cyan",
+        )
+        + _kpi_card_html(
+            "控制变量锁定",
+            str(rec_d.get("style", "")),
+            f"日期 {ablation.get('as_of_date', '')} · 锚点/MMR/其余权重不变",
+        )
+        + "</div>"
     )
 
 
@@ -532,6 +619,14 @@ def _render_stock_cards(rec_dict: Dict[str, Any], reveal_h: int) -> None:
 
 
 def main() -> None:
+    if st is None or go is None or make_subplots is None:
+        raise ImportError("Install optional UI extras first: pip install -e '.[ui]'")
+    st.set_page_config(
+        page_title="AlphaForge-Agent | A-Share Quant & RecSys Cockpit",
+        page_icon="◆",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
     inject_custom_css()
 
     with st.sidebar:
@@ -552,12 +647,16 @@ def main() -> None:
         if is_demo_mode:
             st.info("当前为纯合成仿真演示集（SIMULATED DEMO）。运行 `alphaforge fetch --source baostock` 可按需拉取本地真实 A 股。")
 
+        ledger_default = os.getenv("ALPHAFORGE_LEDGER_PATH", "").strip() or "runs/cockpit_ledger.db"
+        ledger_path = st.text_input("AlphaStore 进化账本路径 (.db)", value=ledger_default)
+        use_pit_pool = st.checkbox("启用 PIT 时点因子池快照（60日滚动收缩 ICIR）", value=True)
+
         as_of_global = st.selectbox(
             "时光机截至日期（零前视截断）",
             list(panel.dates[::-1]),
             index=min(15, panel.n_days - 1),
         )
-        reveal_h = st.selectbox("时光机未来揭晓交易日（0=盲测）", [0, 5, 10, 20], index=2)
+        reveal_h = st.selectbox("时光机未来揭晓交易日（0=盲测）", [0, 5, 10, 20], index=0)
 
         st.divider()
         st.markdown("#### 本地模型接入（可选）")
@@ -600,7 +699,11 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    store = AlphaStore("runs/cockpit_ledger.db")
+    store = AlphaStore(ledger_path)
+    pit_snapshot: Optional[FactorPoolSnapshot] = (
+        store.get_pool_snapshot(as_of_global, include_starters=True) if use_pit_pool else None
+    )
+    serving_pool = None if pit_snapshot is not None else (store.get_pool_factors() or None)
     backend = _optional_llm_backend(llm_base, llm_key, llm_model) if use_llm else None
 
     if "cgir_anchor" not in st.session_state:
@@ -621,6 +724,8 @@ def main() -> None:
     # Tab 1: Left-Right Linked Stock Scorer <-> Active CGIR Recommender
     # ==================================================================
     with tab_linked:
+        if pit_snapshot is not None:
+            st.markdown(build_pit_snapshot_strip_html(pit_snapshot), unsafe_allow_html=True)
         left_col, right_col = st.columns([1.02, 1.18], gap="large")
 
         with left_col:
@@ -629,8 +734,9 @@ def main() -> None:
                 '<span class="af-section-tag">GROUNDED SCORER</span></div>',
                 unsafe_allow_html=True,
             )
+            default_sym = "000001.SZ" if "000001.SZ" in set(panel.symbols) else str(panel.symbols[0])
             q_col1, q_col2 = st.columns([1.15, 1.0])
-            stock_query = q_col1.text_input("股票代码或中文名", value="000001.SZ", placeholder="如 600519.SH / 贵州茅台 / 平安银行")
+            stock_query = q_col1.text_input("股票代码或中文名", value=default_sym, placeholder="如 600519.SH / 贵州茅台 / 平安银行")
             quick_pick = q_col2.selectbox("快捷切换热门标的", ["(自定义输入)", "600519.SH 贵州茅台", "000001.SZ 平安银行", "300750.SZ 宁德时代", "601318.SH 中国平安", "000858.SZ 五粮液"])
             if quick_pick != "(自定义输入)":
                 stock_query = quick_pick.split()[0]
@@ -639,7 +745,8 @@ def main() -> None:
                 card = score_stock(
                     panel,
                     stock_query,
-                    pool=store.get_pool_factors() or None,
+                    pool=serving_pool,
+                    snapshot=pit_snapshot,
                     as_of_date=as_of_global,
                     reveal_horizon=reveal_h,
                 )
@@ -651,10 +758,11 @@ def main() -> None:
                 lo, hi = card.score_band
                 st.plotly_chart(_build_score_gauge(card.score, lo, hi, card.name, card.ts_code), config={"displayModeBar": False})
 
-                pct_cls = "af-up" if card.pct_chg >= 0 else "af-down"
+                pct_txt = f"涨跌幅 {card.pct_chg:+.2f}%" if card.pct_chg is not None else "涨跌幅 N/A"
+                pct_cls = "af-up" if (card.pct_chg is not None and card.pct_chg >= 0) else ("af-down" if card.pct_chg is not None else "")
                 st.markdown(
                     '<div class="af-kpi-grid af-kpi-grid-3">'
-                    + _kpi_card_html("当日收盘价", f"¥{card.close_price:.2f}", f"涨跌幅 {card.pct_chg:+.2f}%", pct_cls)
+                    + _kpi_card_html("当日收盘价", f"¥{card.close_price:.2f}", pct_txt, pct_cls)
                     + _kpi_card_html("全市场分位", f"Top {100.0 - card.market_percentile:.1f}%", f"有效因子 {card.n_factors_active}/{card.n_factors_total}", "af-cyan")
                     + _kpi_card_html(f"行业内排名 ({card.industry})", f"#{card.industry_rank} / {card.industry_total}", f"不确定性 ±{card.uncertainty:.1f}")
                     + "</div>",
@@ -711,13 +819,28 @@ def main() -> None:
                 fig_bar.update_xaxes(range=[-max_abs_c * 1.28, max_abs_c * 1.28])
                 st.plotly_chart(fig_bar, config={"displayModeBar": False})
 
+                if pit_snapshot is not None and pit_snapshot.evolved_factor_ids:
+                    st.markdown(
+                        '<div class="af-section-hdr" style="margin-top:0.35rem;"><span class="af-section-title">进化因子归因（PIT 滚动收缩 ICIR）</span>'
+                        '<span class="af-section-tag">EVOLVED FACTORS</span></div>',
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(build_evolved_attribution_html(pit_snapshot, card), unsafe_allow_html=True)
+
                 # K-line + MA5/MA20 + Volume subplot
                 st.plotly_chart(_build_kline_chart(panel, card.ts_code, card.name, as_of_global), config={"displayModeBar": False})
 
                 if backend is not None:
                     ask_q = st.text_input("向本地 Qwen3.5-4B 追问该股票", value=f"截至 {as_of_global}，评估 {card.name}（{card.ts_code}）的量化打分、正负因子与风险。")
                     if st.button("调用本地模型深度解读", width="stretch"):
-                        agent = AlphaForgeAgent(panel, store=store, skill_memory=skills, default_as_of_date=as_of_global)
+                        agent = AlphaForgeAgent(
+                            panel,
+                            store=store,
+                            skill_memory=skills,
+                            default_as_of_date=as_of_global,
+                            strict_as_of_cutoff=as_of_global if use_pit_pool else None,
+                            pinned_snapshot=pit_snapshot,
+                        )
                         ep = agent.run_episode(ask_q, backend, task_type="ask_stock", use_skills=True)
                         st.markdown(f'<div class="af-pitch-box"><div class="af-pitch-body">{html.escape(ep.final_answer)}</div></div>', unsafe_allow_html=True)
 
@@ -750,7 +873,8 @@ def main() -> None:
             )
             rec = recommend_stocks(
                 panel,
-                pool=store.get_pool_factors() or None,
+                pool=serving_pool,
+                snapshot=pit_snapshot,
                 as_of_date=as_of_global,
                 preference=pref,
                 reveal_horizon=reveal_h,
@@ -783,8 +907,19 @@ def main() -> None:
             # Grounded AI Recommendation Pitch Box
             pitch_text = render_grounded_pitch(rec_dict)
             if backend is not None and st.button("由本地 Qwen3.5-4B 生成带证据 ID 话术", width="stretch"):
-                agent = AlphaForgeAgent(panel, store=store, skill_memory=skills, default_as_of_date=as_of_global)
-                q_rec = f"截至 {as_of_global}，按 {style} 风格推荐 {top_k} 只 A 股并输出推荐话术"
+                agent = AlphaForgeAgent(
+                    panel,
+                    store=store,
+                    skill_memory=skills,
+                    default_as_of_date=as_of_global,
+                    strict_as_of_cutoff=as_of_global if use_pit_pool else None,
+                    pinned_snapshot=pit_snapshot,
+                )
+                q_rec = (
+                    f"截至 {as_of_global}，按 {style} 风格推荐 {top_k} 只 A 股"
+                    + (f"（锚点 {anchor_in.strip()}，增强维度 {improve_dim_in}）" if anchor_in.strip() else "")
+                    + "并输出推荐话术"
+                )
                 ep = agent.run_episode(q_rec, backend, task_type="recommend_stocks", use_skills=True)
                 if ep.final_answer:
                     pitch_text = ep.final_answer
@@ -854,8 +989,51 @@ def main() -> None:
                 except Exception as exc:
                     st.error(str(exc))
             if b_reweight:
-                cf_rw = counterfactual_reweight(panel, rec, new_style="low_vol", pool=store.get_pool_factors() or None)
+                cf_rw = counterfactual_reweight(
+                    panel, rec, new_style="low_vol", pool=serving_pool, snapshot=pit_snapshot
+                )
                 st.info(cf_rw["summary"])
+
+            # Single-Factor Ablation Counterfactual (strictly controlled: only removes the chosen factor)
+            active_evolved = list(pit_snapshot.active_evolved_factor_ids) if pit_snapshot is not None else []
+            ab_c1, ab_c2 = st.columns([1.45, 1.0])
+            if active_evolved and pit_snapshot is not None:
+                ab_fid = ab_c1.selectbox(
+                    "单因子剥离反事实（选择当前已激活的进化因子）",
+                    active_evolved,
+                    format_func=lambda fid: f"{next((f.name for f in pit_snapshot.factors if f.factor_id == fid), fid)} ({fid})",
+                )
+                ab_key = (
+                    data_path,
+                    pit_snapshot.snapshot_id,
+                    stock_query,
+                    as_of_global,
+                    style,
+                    top_k,
+                    anchor_in.strip(),
+                    improve_dim_in,
+                    crowd_alpha,
+                    mmr_lam,
+                    ab_fid,
+                )
+                if ab_c2.button("移除该因子并真实重算", width="stretch"):
+                    ab_res = counterfactual_ablate_factor(
+                        panel,
+                        factor_id=ab_fid,
+                        symbol=card.ts_code if card is not None else None,
+                        preference=pref,
+                        snapshot=pit_snapshot,
+                        as_of_date=as_of_global,
+                        reveal_horizon=reveal_h,
+                    )
+                    st.session_state["last_ablation_key"] = ab_key
+                    st.session_state["last_ablation_result"] = ab_res
+                if st.session_state.get("last_ablation_key") == ab_key and st.session_state.get("last_ablation_result"):
+                    ab_res = st.session_state["last_ablation_result"]
+                    st.markdown(build_ablation_summary_html(ab_res), unsafe_allow_html=True)
+                    st.caption(ab_res["summary"])
+            else:
+                st.caption("单因子剥离反事实：当前决策日尚无已激活的 PIT 进化因子（向账本按日期入池进化因子后可一键验证 ΔScore 与 Top-K 变化）。")
 
     # ==================================================================
     # Tab 2: Factor Forge & Residual Repair w-Sweep
@@ -1030,8 +1208,19 @@ def main() -> None:
     # Tab 4: Trajectory Replay & Memory Poisoning / Rigorous Eval Audit
     # ==================================================================
     with tab_replay:
+        with st.expander("进化因子 · 决策影响审计（实时 PIT 账本）", expanded=True):
+            lineage_rows = store.list_pool_lineage(as_of_date=as_of_global if use_pit_pool else None)
+            if lineage_rows:
+                st.dataframe(pd.DataFrame(lineage_rows), width="stretch")
+                last_ab = st.session_state.get("last_ablation_result")
+                if last_ab and (pit_snapshot is None or last_ab.get("snapshot_id") == pit_snapshot.snapshot_id):
+                    st.markdown(build_ablation_summary_html(last_ab), unsafe_allow_html=True)
+                    st.caption(f"最近一次严格单因子剥离审计：{last_ab['summary']}")
+            else:
+                st.caption("当前账本在该决策日尚无已入池进化因子；以下展示离线预计算轨迹与抗污染基线示例。")
+
         st.markdown(
-            '<div class="af-section-hdr"><span class="af-section-title">决策轨迹逐步回放（含失败拦截与反事实重算）</span>'
+            '<div class="af-section-hdr"><span class="af-section-title">决策轨迹逐步回放（含失败拦截与反事实重算 · 离线示例）</span>'
             '<span class="af-section-tag">TRAJECTORY REPLAY</span></div>',
             unsafe_allow_html=True,
         )
