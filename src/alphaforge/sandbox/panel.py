@@ -176,6 +176,7 @@ def _build_tradability_masks(
         | np.isnan(vol)
         | (vol <= 0.0)
         | (raw_close <= 0.0)
+        | (raw_open <= 0.0)
     )
 
     # Approximate calendar-day age check without lookahead.
@@ -197,17 +198,29 @@ def _build_tradability_masks(
         close_ret = np.where(valid_pre, raw_close / raw_pre_close - 1.0, np.nan)
         open_ret = np.where(valid_pre, raw_open / raw_pre_close - 1.0, np.nan)
 
-    tol = 0.002
-    # Cannot buy on a limit-up close or one-word limit-up open; cannot sell on limit-down.
-    is_limit_up = (
-        np.isfinite(close_ret) & (close_ret >= limits - tol) & (raw_close >= raw_high - 1e-6)
-    ) | (np.isfinite(open_ret) & (open_ret >= limits - tol))
-    is_limit_down = (
-        np.isfinite(close_ret) & (close_ret <= -limits + tol) & (raw_close <= raw_low + 1e-6)
-    ) | (np.isfinite(open_ret) & (open_ret <= -limits + tol))
+    # Tolerance covers 0.01 RMB A-share price tick rounding (especially for low-priced stocks < 2.5 RMB).
+    tick_tol = np.where(
+        valid_pre,
+        np.maximum(0.002, 0.005 / np.maximum(raw_pre_close, 1.0)),
+        0.002,
+    )
+    # Strictly causal 09:30 call-auction limit checks: depend ONLY on execution-day raw_open vs raw_pre_close.
+    # Never use 15:00 raw_close to retroactively block a 09:30 open order (eliminates intraday lookahead bias).
+    open_limit_up = np.isfinite(open_ret) & (open_ret >= limits - tick_tol)
+    open_limit_down = np.isfinite(open_ret) & (open_ret <= -limits + tick_tol)
 
-    tradable_buy = (~is_suspended) & (~is_st[None, :]) & (~is_new_listing) & (~is_limit_up)
-    tradable_sell = (~is_suspended) & (~is_limit_down)
+    # Full-day close/open limit flags preserved for end-of-day risk badges (e.g. scorer as_of_date close).
+    close_limit_up = (
+        np.isfinite(close_ret) & (close_ret >= limits - tick_tol) & (raw_close >= raw_high - 1e-6)
+    )
+    close_limit_down = (
+        np.isfinite(close_ret) & (close_ret <= -limits + tick_tol) & (raw_close <= raw_low + 1e-6)
+    )
+    is_limit_up = close_limit_up | open_limit_up
+    is_limit_down = close_limit_down | open_limit_down
+
+    tradable_buy = (~is_suspended) & (~is_st[None, :]) & (~is_new_listing) & (~open_limit_up)
+    tradable_sell = (~is_suspended) & (~open_limit_down)
 
     return {
         "is_st": is_st,
@@ -220,13 +233,177 @@ def _build_tradability_masks(
     }
 
 
+def compute_causal_adj_factor(
+    raw_close: np.ndarray,
+    raw_pre_close: np.ndarray,
+    *,
+    init_adj_factor: Optional[np.ndarray] = None,
+    init_prev_close: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Build strictly causal backward-adjusted (HFQ) factor from unadjusted close vs exchange pre_close.
+
+    On any ex-dividend/split day t, `prev_valid_raw_close / raw_pre_close[t]` captures the exact
+    corporate-action adjustment ratio using only information available at day t open (zero lookahead).
+    """
+    t_len, n_stocks = raw_close.shape
+    out = np.ones((t_len, n_stocks), dtype=np.float64)
+    if t_len == 0:
+        return out
+
+    cur_af = (
+        np.where(np.isfinite(init_adj_factor) & (init_adj_factor > 0.0), init_adj_factor, 1.0).astype(
+            np.float64, copy=True
+        )
+        if init_adj_factor is not None
+        else np.ones(n_stocks, dtype=np.float64)
+    )
+    prev_close = (
+        np.where(np.isfinite(init_prev_close) & (init_prev_close > 0.0), init_prev_close, np.nan).astype(
+            np.float64, copy=True
+        )
+        if init_prev_close is not None
+        else np.full(n_stocks, np.nan, dtype=np.float64)
+    )
+
+    for t in range(t_len):
+        pre_t = raw_pre_close[t]
+        valid = np.isfinite(prev_close) & (prev_close > 0.0) & np.isfinite(pre_t) & (pre_t > 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = np.where(valid, prev_close / pre_t, 1.0)
+        is_ex = valid & (np.abs(ratio - 1.0) > 1e-4) & (ratio > 0.1) & (ratio < 10.0)
+        cur_af = np.where(is_ex, cur_af * ratio, cur_af)
+        out[t] = cur_af
+        close_t = raw_close[t]
+        has_close = np.isfinite(close_t) & (close_t > 0.0)
+        # If an ex-dividend day is suspended (missing close), advance prev_close to pre_t so we never double-count.
+        prev_close = np.where(has_close, close_t, np.where(is_ex, pre_t, prev_close))
+
+    return out
+
+
+def compute_causal_volume_ratio(volume: np.ndarray, window: int = 5) -> np.ndarray:
+    """Compute strictly causal A-share volume ratio: volume[t] / mean(prior `window` active days)."""
+    pos_vol = np.where(np.isfinite(volume) & (volume > 0.0), volume, np.nan)
+    prior_mean = (
+        pd.DataFrame(pos_vol)
+        .shift(1)
+        .rolling(window=max(1, int(window)), min_periods=1)
+        .mean()
+        .to_numpy(dtype=np.float64)
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where((pos_vol > 0.0) & (prior_mean > 0.0), pos_vol / prior_mean, np.nan)
+
+
+def estimate_causal_circ_mv(
+    raw_close: np.ndarray,
+    volume: np.ndarray,
+    amount: np.ndarray,
+    turnover: np.ndarray,
+) -> np.ndarray:
+    """Causally derive circulating market cap (in 10,000 RMB / 万元) from volume/amount & turnover (%).
+
+    Panel units: `volume` in lots (100 shares), `amount` in thousand RMB (千元), `turnover` in %.
+    Exact identity: float_shares = (volume * 100) / (turnover / 100), so
+    circ_mv (10,000 RMB) = float_shares * raw_close / 10000 = (volume * raw_close) / turnover.
+    Falls back to `(amount * 10.0) / turnover` when raw_close/volume is missing, and causally
+    forward-fills across suspended/zero-turnover days using price ratios (zero lookahead).
+    """
+    t_len, n_stocks = raw_close.shape
+    with np.errstate(divide="ignore", invalid="ignore"):
+        valid_turn = np.isfinite(turnover) & (turnover > 1e-4)
+        from_vol = np.where(
+            valid_turn & np.isfinite(volume) & (volume > 0.0) & np.isfinite(raw_close) & (raw_close > 0.0),
+            (volume * raw_close) / turnover,
+            np.nan,
+        )
+        from_amt = np.where(
+            valid_turn & np.isfinite(amount) & (amount > 0.0),
+            (amount * 10.0) / turnover,
+            np.nan,
+        )
+    est = np.where(np.isfinite(from_vol) & (from_vol > 0.0), from_vol, from_amt)
+
+    # Causal forward-fill on suspended / zero-turnover days scaled by raw_close change.
+    out = est.copy()
+    last_mv = np.full(n_stocks, np.nan, dtype=np.float64)
+    last_close = np.full(n_stocks, np.nan, dtype=np.float64)
+    for t in range(t_len):
+        cur_mv = out[t]
+        cur_c = raw_close[t]
+        has_mv = np.isfinite(cur_mv) & (cur_mv > 0.0)
+        has_c = np.isfinite(cur_c) & (cur_c > 0.0)
+        need_fill = (~has_mv) & np.isfinite(last_mv) & (last_mv > 0.0)
+        if np.any(need_fill):
+            can_scale = need_fill & has_c & np.isfinite(last_close) & (last_close > 0.0)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                filled = np.where(can_scale, last_mv * (cur_c / last_close), last_mv)
+            out[t] = np.where(need_fill, filled, cur_mv)
+            cur_mv = out[t]
+            has_mv = np.isfinite(cur_mv) & (cur_mv > 0.0)
+        last_mv = np.where(has_mv, cur_mv, last_mv)
+        last_close = np.where(has_c, cur_c, last_close)
+    return out
+
+
 def _compute_derived_fields(fields: Dict[str, np.ndarray]) -> None:
     close = fields["close"]
     prev_close = np.vstack([np.full((1, close.shape[1]), np.nan), close[:-1]])
     with np.errstate(divide="ignore", invalid="ignore"):
         fields["returns"] = np.where(prev_close > 0.0, close / prev_close - 1.0, np.nan)
+
+    # Causally backfill missing 5-day volume_ratio when volume is available.
+    vol = fields.get("volume")
+    if vol is not None:
+        vr_existing = fields.get("volume_ratio")
+        if vr_existing is None or not np.all(np.isfinite(vr_existing)):
+            vr_est = compute_causal_volume_ratio(vol, window=5)
+            if vr_existing is None:
+                fields["volume_ratio"] = vr_est
+            else:
+                fields["volume_ratio"] = np.where(np.isfinite(vr_existing), vr_existing, vr_est)
+
+    # Causally backfill missing circ_mv / total_mv from volume/amount & turnover so log_mv works.
+    raw_close = fields.get("raw_close", close)
+    amount = fields.get("amount")
+    turnover = fields.get("turnover")
+    if turnover is None:
+        turnover = fields.get("turnover_free")
+
     circ_mv = fields.get("circ_mv")
+    if (
+        (circ_mv is None or not np.all(np.isfinite(circ_mv)))
+        and vol is not None
+        and amount is not None
+        and turnover is not None
+    ):
+        circ_est = estimate_causal_circ_mv(raw_close, vol, amount, turnover)
+        if circ_mv is None:
+            circ_mv = circ_est
+        else:
+            circ_mv = np.where(np.isfinite(circ_mv) & (circ_mv > 0.0), circ_mv, circ_est)
+        fields["circ_mv"] = circ_mv
+
     if circ_mv is not None:
+        total_mv = fields.get("total_mv")
+        if total_mv is None:
+            fields["total_mv"] = circ_mv.copy()
+        elif not np.all(np.isfinite(total_mv)):
+            # Preserve any causal total_mv / circ_mv ratio where known; fallback to 1.0 * circ_mv.
+            t_len, n_stocks = circ_mv.shape
+            filled_tot = total_mv.copy()
+            last_ratio = np.ones(n_stocks, dtype=np.float64)
+            for t in range(t_len):
+                c_t = circ_mv[t]
+                tot_t = filled_tot[t]
+                both = np.isfinite(tot_t) & (tot_t > 0.0) & np.isfinite(c_t) & (c_t > 0.0)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    last_ratio = np.where(both, tot_t / c_t, last_ratio)
+                miss = (~np.isfinite(tot_t) | (tot_t <= 0.0)) & np.isfinite(c_t) & (c_t > 0.0)
+                if np.any(miss):
+                    filled_tot[t] = np.where(miss, c_t * last_ratio, tot_t)
+            fields["total_mv"] = filled_tot
+
         with np.errstate(divide="ignore", invalid="ignore"):
             fields["log_mv"] = np.where(circ_mv > 0.0, np.log(circ_mv), np.nan)
     else:

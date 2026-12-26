@@ -222,7 +222,8 @@ def extend_panel_via_baostock(
             if ti is None:
                 continue
 
-            # Exact ex-dividend/split continuity: on ex-date, raw_close_prev / preclose > 1 scales HFQ adj_factor.
+            # Exact ex-dividend/split continuity: on ex-date, raw_close_prev / preclose scales HFQ adj_factor.
+            is_ex = False
             if (
                 np.isfinite(prev_raw_close)
                 and prev_raw_close > 0.0
@@ -230,8 +231,9 @@ def extend_panel_via_baostock(
                 and row.preclose > 0.0
             ):
                 ratio = prev_raw_close / float(row.preclose)
-                if abs(ratio - 1.0) > 1e-3 and 0.25 < ratio < 4.0:
+                if abs(ratio - 1.0) > 1e-4 and 0.1 < ratio < 10.0:
                     cur_af = cur_af * ratio
+                    is_ex = True
 
             ext["raw_open"][ti, j] = row.open
             ext["raw_high"][ti, j] = row.high
@@ -248,8 +250,21 @@ def extend_panel_via_baostock(
             ext["pb"][ti, j] = row.pbMRQ
             ext["ps_ttm"][ti, j] = row.psTTM
 
-            # Derive circ_mv in 10,000 RMB (matching Tushare daily_basic) cleanly from amount / (turn/100) / 10000.
-            if np.isfinite(row.amount) and row.amount > 0.0 and np.isfinite(row.turn) and row.turn > 1e-4:
+            # Derive circ_mv in 10,000 RMB (matching Tushare daily_basic) cleanly from vol*close/turn (fallback amount/turn).
+            vol_lots = ext["volume"][ti, j]
+            if (
+                np.isfinite(vol_lots)
+                and vol_lots > 0.0
+                and np.isfinite(row.close)
+                and row.close > 0.0
+                and np.isfinite(row.turn)
+                and row.turn > 1e-4
+            ):
+                est_circ_wan = (float(vol_lots) * float(row.close)) / float(row.turn)
+                ext["circ_mv"][ti, j] = est_circ_wan
+                ext["total_mv"][ti, j] = est_circ_wan * tot_to_circ
+                last_circ = est_circ_wan
+            elif np.isfinite(row.amount) and row.amount > 0.0 and np.isfinite(row.turn) and row.turn > 1e-4:
                 est_circ_wan = (float(row.amount) / (float(row.turn) / 100.0)) / 10000.0
                 ext["circ_mv"][ti, j] = est_circ_wan
                 ext["total_mv"][ti, j] = est_circ_wan * tot_to_circ
@@ -276,6 +291,8 @@ def extend_panel_via_baostock(
 
             if np.isfinite(row.close) and row.close > 0.0:
                 prev_raw_close = float(row.close)
+            elif is_ex and np.isfinite(row.preclose) and row.preclose > 0.0:
+                prev_raw_close = float(row.preclose)
 
     af_clean = np.where(np.isfinite(ext["adj_factor"]) & (ext["adj_factor"] > 0.0), ext["adj_factor"], 1.0)
     ext["adj_factor"] = af_clean
