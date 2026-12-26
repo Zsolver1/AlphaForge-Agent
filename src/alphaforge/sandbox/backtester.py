@@ -23,6 +23,9 @@ class BacktestConfig:
     top_k_long_only: int = 30
     max_weight_per_stock: float = 0.05
     annualization_days: int = 242
+    rebalance_period: int = 1  # 1 = daily (default); e.g. 5 = weekly, 10 = bi-weekly swing rebalance
+    hold_buffer_ratio: float = 0.0  # 0.0 = strict Top-K; e.g. 0.5 keeps held names ranked in Top-K*(1+0.5)
+    eval_start_idx: int = 0  # Optional warm-up prefix excluded from reported metrics & simulation
 
 
 @dataclass
@@ -53,6 +56,10 @@ class BacktestResult:
     daily_rank_ic: np.ndarray = field(repr=False)
     ls_daily_returns: np.ndarray = field(repr=False)
     excess_daily_returns: np.ndarray = field(repr=False)
+    long_only_avg_daily_turnover: float = 0.0
+    long_only_daily_returns: Optional[np.ndarray] = field(default=None, repr=False)
+    ls_daily_turnovers: Optional[np.ndarray] = field(default=None, repr=False)
+    realized_dates: Optional[np.ndarray] = field(default=None, repr=False)
 
     def summary_dict(self) -> Dict[str, float]:
         return {
@@ -65,6 +72,7 @@ class BacktestResult:
             "ls_sharpe": round(self.ls_sharpe, 4),
             "ls_max_dd": round(self.ls_max_drawdown, 4),
             "turnover": round(self.avg_daily_turnover, 4),
+            "long_only_turnover": round(self.long_only_avg_daily_turnover, 4),
             "long_only_ann_return": round(self.long_only_ann_return, 4),
             "benchmark_ann_return": round(self.benchmark_ann_return, 4),
             "excess_ann_return": round(self.excess_ann_return, 4),
@@ -125,7 +133,7 @@ def _max_drawdown(daily_returns: np.ndarray) -> float:
     clean = np.where(np.isfinite(daily_returns), daily_returns, 0.0)
     if clean.size == 0:
         return 0.0
-    equity = np.cumprod(1.0 + clean)
+    equity = np.concatenate([[1.0], np.cumprod(1.0 + clean)])
     peaks = np.maximum.accumulate(equity)
     dd = np.where(peaks > 0.0, equity / peaks - 1.0, 0.0)
     return float(np.min(dd))
@@ -188,13 +196,34 @@ def backtest_factor_matrix(
     expression: str = "<matrix>",
     ast_hash: str = "",
     config: Optional[BacktestConfig] = None,
+    eval_start_idx: int = 0,
 ) -> BacktestResult:
-    """Backtest a precomputed [T, N] factor matrix under strict A-share constraints."""
+    """Backtest a precomputed [T, N] factor matrix under strict A-share constraints.
+
+    When `eval_start_idx > 0`, rows `[0 : eval_start_idx)` are treated strictly as warm-up history
+    (already consumed when evaluating rolling factor expressions) and excluded from all reported
+    metrics, returns, IC, turnover, and portfolio simulation.
+    """
     cfg = config or BacktestConfig()
+    if cfg.rebalance_period < 1:
+        raise ValueError(f"rebalance_period must be >= 1, got {cfg.rebalance_period}")
+    if not np.isfinite(cfg.hold_buffer_ratio) or cfg.hold_buffer_ratio < 0.0:
+        raise ValueError(f"hold_buffer_ratio must be finite and >= 0.0, got {cfg.hold_buffer_ratio}")
+    if cfg.top_k_long_only < 1:
+        raise ValueError(f"top_k_long_only must be >= 1, got {cfg.top_k_long_only}")
+    if eval_start_idx < 0 or cfg.eval_start_idx < 0:
+        raise ValueError(f"eval_start_idx must be >= 0, got {eval_start_idx} / config={cfg.eval_start_idx}")
+    eff_start = int(eval_start_idx) if int(eval_start_idx) > 0 else int(cfg.eval_start_idx)
     if factor.shape != (panel.n_days, panel.n_stocks):
         raise ValueError(
             f"Factor shape {factor.shape} does not match panel shape {(panel.n_days, panel.n_stocks)}"
         )
+
+    if eff_start > 0:
+        if eff_start >= panel.n_days:
+            raise ValueError(f"eval_start_idx={eff_start} >= panel.n_days={panel.n_days}")
+        panel = panel.slice_by_indices(eff_start, panel.n_days)
+        factor = factor[eff_start:]
 
     delay = cfg.execution_delay
     t_len, n_stocks = factor.shape
@@ -205,8 +234,10 @@ def backtest_factor_matrix(
     if eff_days < 3:
         raise ValueError(f"Panel too short for backtesting (n_days={t_len}, delay={delay}).")
 
-    # Mask tradable universe at signal day t (using only info available on day t).
-    universe_mask = (~panel.is_suspended) & (~panel.is_st[None, :]) & (~panel.is_new_listing)
+    # Mask tradable universe at signal day t (using strictly point-in-time daily ST when available).
+    st_mask = panel.is_st_daily if panel.is_st_daily is not None else np.broadcast_to(panel.is_st[None, :], (t_len, n_stocks))
+    open_ok = panel.open_tradable if panel.open_tradable is not None else (~panel.is_suspended)
+    universe_mask = (~panel.is_suspended) & (~st_mask) & (~panel.is_new_listing)
     sig = np.where(universe_mask, factor, np.nan)
 
     # Coverage measured on signal days inside the active evaluation window.
@@ -227,6 +258,8 @@ def backtest_factor_matrix(
     ic_win_rate = float(np.mean(valid_ic > 0.0)) if valid_ic.size > 0 else 0.0
 
     # 2. Dollar-Neutral Long-Short portfolio (standard pure factor benchmark with costs).
+    # Entry eligibility depends strictly on exec_day open availability (never future exit open!).
+    adj_open = panel.fields["open"]
     ls_weights = np.zeros((eff_days, n_stocks), dtype=np.float64)
     ls_rets = np.zeros(eff_days, dtype=np.float64)
     ls_turnovers = np.zeros(eff_days, dtype=np.float64)
@@ -238,7 +271,7 @@ def backtest_factor_matrix(
     for t in range(eff_days):
         row = sig_used[t]
         exec_day = t + delay
-        can_trade = (~panel.is_suspended[exec_day]) & np.isfinite(fwd_ret[t])
+        can_trade = open_ok[exec_day] & np.isfinite(adj_open[exec_day]) & (adj_open[exec_day] > 0.0)
         m = np.isfinite(row) & can_trade
         if int(np.sum(m)) >= 4:
             ranks = pd.Series(row[m]).rank(pct=True, method="average").to_numpy(dtype=np.float64) - 0.5
@@ -258,67 +291,132 @@ def backtest_factor_matrix(
         ls_rets[t] = float(np.dot(ls_weights[t], r_vec)) - to * avg_cost
         prev_w = ls_weights[t]
 
-    # 3. Executable A-Share Top-K Long-Only portfolio (strict T+1 + limit-up/down order blocking!).
+    # 3. Executable A-Share Top-K Long-Only portfolio (strict T+1 + open-auction limit blocking + swing buffer).
+    # Causal forward-filled open valuation matrix prevents missing/suspended bars from swallowing resumption PnL.
+    causal_open = np.full_like(adj_open, np.nan, dtype=np.float64)
+    last_open = np.full(n_stocks, np.nan, dtype=np.float64)
+    for d_idx in range(t_len):
+        cur_o = adj_open[d_idx]
+        ok_o = np.isfinite(cur_o) & (cur_o > 0.0)
+        last_open = np.where(ok_o, cur_o, last_open)
+        causal_open[d_idx] = last_open
+
     lo_rets = np.zeros(eff_days, dtype=np.float64)
+    lo_turnovers = np.zeros(eff_days, dtype=np.float64)
     bench_rets = np.zeros(eff_days, dtype=np.float64)
     blocked_buys = 0
     blocked_sells = 0
     prev_lo = np.zeros(n_stocks, dtype=np.float64)
+    rebal_period = int(cfg.rebalance_period)
+    buffer_ratio = float(cfg.hold_buffer_ratio)
+    days_since_rebal = rebal_period
+    has_ever_rebalanced = False
 
     for t in range(eff_days):
         exec_day = t + delay
-        r_vec = fwd_ret[t]
-        valid_r = np.isfinite(r_vec) & (~panel.is_suspended[exec_day])
-        bench_rets[t] = float(np.mean(r_vec[valid_r])) if np.any(valid_r) else 0.0
+        # Valuation return from exec_day open to exec_day+1 open (freezes on missing bar, realizes on resumption).
+        p_ent = causal_open[exec_day]
+        p_ext = causal_open[exec_day + 1]
+        has_val = np.isfinite(p_ent) & (p_ent > 0.0) & np.isfinite(p_ext) & (p_ext > 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val_ret = np.where(has_val, p_ext / p_ent - 1.0, np.nan)
+        safe_r = np.where(np.isfinite(val_ret), val_ret, 0.0)
 
-        row = sig_used[t]
-        m = np.isfinite(row) & universe_mask[t]
-        target = np.zeros(n_stocks, dtype=np.float64)
-        if int(np.sum(m)) > 0:
-            idx_valid = np.where(m)[0]
-            k_eff = min(cfg.top_k_long_only, len(idx_valid))
-            top_local = np.argpartition(row[idx_valid], -k_eff)[-k_eff:]
-            chosen = idx_valid[top_local]
-            target[chosen] = 1.0 / float(k_eff)
+        # Synchronize benchmark valuation with Long-Only causal_open so resumption gaps don't distort excess returns.
+        valid_r = has_val & (~st_mask[exec_day]) & (~panel.is_new_listing[exec_day]) & (
+            open_ok[exec_day] | (np.abs(p_ext - p_ent) > 1e-12)
+        )
+        bench_rets[t] = float(np.mean(val_ret[valid_r])) if np.any(valid_r) else 0.0
+
+        should_rebal = (not has_ever_rebalanced) or (days_since_rebal >= rebal_period)
+        if should_rebal:
+            row = sig_used[t]
+            m = np.isfinite(row) & universe_mask[t]
+            if int(np.sum(m)) > 0:
+                target = np.zeros(n_stocks, dtype=np.float64)
+                has_ever_rebalanced = True
+                days_since_rebal = 0
+                idx_valid = np.where(m)[0]
+                k_eff = min(cfg.top_k_long_only, len(idx_valid))
+                # Deterministic descending rank (stable tie-break by descending stock index).
+                order_desc = np.argsort(row[idx_valid], kind="stable")[::-1]
+                ranked_idx = idx_valid[order_desc]
+
+                if buffer_ratio > 0.0:
+                    buffer_k = min(len(ranked_idx), int(np.floor(k_eff * (1.0 + buffer_ratio) + 1e-9)))
+                    buffer_ranked = ranked_idx[:buffer_k]
+                    kept = [int(i) for i in buffer_ranked if prev_lo[i] > 1e-12][:k_eff]
+                    kept_set = set(kept)
+                    need = k_eff - len(kept)
+                    if need > 0:
+                        entrants = [int(i) for i in ranked_idx if int(i) not in kept_set][:need]
+                        chosen = kept + entrants
+                    else:
+                        chosen = kept
+                else:
+                    chosen = ranked_idx[:k_eff].tolist()
+
+                if chosen:
+                    target[chosen] = 1.0 / float(len(chosen))
+            elif has_ever_rebalanced:
+                # All signals missing on a scheduled rebalance day: hold existing portfolio instead of panic-liquidating.
+                target = prev_lo.copy()
+                days_since_rebal = 0
+            else:
+                target = np.zeros(n_stocks, dtype=np.float64)
+        else:
+            # Holding day between scheduled rebalances: keep current drifted weights unchanged.
+            target = prev_lo.copy()
 
         if cfg.enforce_limit_up_down:
             can_buy = panel.tradable_buy[exec_day]
             can_sell = panel.tradable_sell[exec_day]
         else:
-            can_buy = ~panel.is_suspended[exec_day]
-            can_sell = ~panel.is_suspended[exec_day]
+            can_buy = open_ok[exec_day]
+            can_sell = open_ok[exec_day]
 
         desired_delta = target - prev_lo
         actual = prev_lo.copy()
+        cash_start = max(0.0, 1.0 - float(np.sum(prev_lo)))
 
-        # Process sells first: blocked if suspended or limit-down!
+        # Process sells first: blocked if suspended or open-auction limit-down!
         sell_mask = desired_delta < -1e-12
         blocked_sell_mask = sell_mask & (~can_sell)
         allowed_sell_mask = sell_mask & can_sell
         blocked_sells += int(np.sum(blocked_sell_mask))
         actual[allowed_sell_mask] = target[allowed_sell_mask]
 
-        # Process buys: blocked if suspended or limit-up!
+        sell_vol = float(np.sum(np.maximum(prev_lo - actual, 0.0)))
+        cash_after_sell = cash_start + sell_vol * (1.0 - sell_cost)
+
+        # Process buys: blocked if suspended, ST/new-listing, or open-auction limit-up!
+        # Fee-inclusive cash budget strictly enforces: sum(actual) + cash_after_trade + fees == 1.0.
         buy_mask = desired_delta > 1e-12
         blocked_buy_mask = buy_mask & (~can_buy)
         allowed_buy_mask = buy_mask & can_buy
         blocked_buys += int(np.sum(blocked_buy_mask))
 
-        # Scale allowed buys to respect available cash (sum(actual) <= 1.0).
-        used_weight = float(np.sum(actual))
-        avail_cash = max(0.0, 1.0 - used_weight)
+        max_buy_notional = max(0.0, cash_after_sell / (1.0 + buy_cost))
         req_buy = float(np.sum(desired_delta[allowed_buy_mask]))
-        if req_buy > 1e-12 and avail_cash > 1e-12:
-            scale_buy = min(1.0, avail_cash / req_buy)
+        if req_buy > 1e-12 and max_buy_notional > 1e-12:
+            scale_buy = min(1.0, max_buy_notional / req_buy)
             actual[allowed_buy_mask] += desired_delta[allowed_buy_mask] * scale_buy
 
-        realized_delta = actual - prev_lo
-        buy_vol = float(np.sum(np.maximum(realized_delta, 0.0)))
-        sell_vol = float(np.sum(np.maximum(-realized_delta, 0.0)))
-        cost = buy_vol * buy_cost + sell_vol * sell_cost
-        safe_r = np.where(np.isfinite(r_vec), r_vec, 0.0)
-        lo_rets[t] = float(np.dot(actual, safe_r)) - cost
-        prev_lo = actual
+        buy_vol = float(np.sum(np.maximum(actual - prev_lo, 0.0)))
+        lo_turnovers[t] = buy_vol + sell_vol
+        cash_after_trade = max(0.0, cash_after_sell - buy_vol * (1.0 + buy_cost))
+
+        # Exact fee-inclusive NAV & mark-to-market drift: V_end == V_start + PnL - fees.
+        stock_vals = actual * np.maximum(1.0 + safe_r, 0.0)
+        v_end = cash_after_trade + float(np.sum(stock_vals))
+        lo_rets[t] = v_end - 1.0
+        if v_end > 1e-12:
+            prev_lo = stock_vals / v_end
+        else:
+            prev_lo = np.zeros(n_stocks, dtype=np.float64)
+
+        if has_ever_rebalanced:
+            days_since_rebal += 1
 
     excess_rets = lo_rets - bench_rets
 
@@ -346,6 +444,10 @@ def backtest_factor_matrix(
         daily_rank_ic=daily_ic,
         ls_daily_returns=ls_rets,
         excess_daily_returns=excess_rets,
+        long_only_avg_daily_turnover=float(np.mean(lo_turnovers)) if eff_days > 0 else 0.0,
+        long_only_daily_returns=lo_rets,
+        ls_daily_turnovers=ls_turnovers,
+        realized_dates=panel.dates[delay + 1 : delay + 1 + eff_days].copy(),
     )
 
 
@@ -354,6 +456,7 @@ def backtest_expression(
     panel: MarketPanel,
     *,
     config: Optional[BacktestConfig] = None,
+    eval_start_idx: int = 0,
 ) -> BacktestResult:
     """Validate, evaluate, and backtest a DSL factor expression on an A-share MarketPanel."""
     val = validate_expression(expr)
@@ -366,4 +469,5 @@ def backtest_expression(
         expression=expr.strip(),
         ast_hash=val.ast_hash,
         config=config,
+        eval_start_idx=eval_start_idx,
     )

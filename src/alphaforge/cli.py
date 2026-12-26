@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -23,11 +24,13 @@ from alphaforge.harness import (
     ScriptedBackend,
     SkillMemory,
     render_grounded_pitch,
+    resolve_serving_context,
 )
 from alphaforge.sandbox import (
     BacktestConfig,
     MarketPanel,
     UserPreference,
+    counterfactual_ablate_factor,
     load_panel_from_sqlite,
     load_panel_npz,
     make_synthetic_panel,
@@ -52,16 +55,21 @@ def _sha256_file(path: Path) -> str:
 
 
 def _load_panel_auto(data_path: Optional[str]) -> MarketPanel:
-    candidates: List[Path] = []
     if data_path:
-        candidates.append(Path(data_path))
-    else:
-        candidates.extend([DEFAULT_REAL_NPZ, DEMO_NPZ])
+        p = Path(data_path)
+        if not p.exists():
+            raise FileNotFoundError(
+                f"Explicitly specified --data path does not exist: {p}. "
+                "Omit --data to use the synthetic demo fallback, or run `alphaforge fetch` first."
+            )
+        if p.suffix.lower() == ".db":
+            return load_panel_from_sqlite(p, top_n_liquid=500)
+        return load_panel_npz(p)
 
-    for p in candidates:
+    for p in (DEFAULT_REAL_NPZ, DEMO_NPZ):
         if p.exists():
             if p.suffix.lower() == ".db":
-                return load_panel_from_sqlite(p, max_stocks=500)
+                return load_panel_from_sqlite(p, top_n_liquid=500)
             return load_panel_npz(p)
     # Auto-build deterministic demo fixture if neither real nor demo snapshot exists.
     build_demo_bundle(DEMO_DIR)
@@ -253,15 +261,67 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def _open_ledger_optional(ledger_path: Optional[str]) -> Optional[AlphaStore]:
+    if not ledger_path:
+        return None
+    p = Path(ledger_path)
+    if not p.exists():
+        raise FileNotFoundError(
+            f"Explicitly specified --ledger path does not exist: {p}. "
+            "Provide an existing AlphaStore SQLite ledger or omit --ledger to use the starter pool."
+        )
+    return AlphaStore(p)
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     panel = _load_panel_auto(args.data)
-    card = score_stock(panel, args.symbol, as_of_date=args.as_of, reveal_horizon=args.reveal)
-    print(json.dumps(card.to_dict(), ensure_ascii=False, indent=2))
+    store = _open_ledger_optional(getattr(args, "ledger", None))
+    use_pit_flag = bool(getattr(args, "pit_pool", False))
+    legacy_live = bool(getattr(args, "legacy_live_pool", False))
+    eval_key = getattr(args, "evaluation_key", None)
+    ablate_fid = getattr(args, "ablate_factor", None)
+    try:
+        pool, snap, resolved_d = resolve_serving_context(
+            panel,
+            store,
+            as_of_date=args.as_of,
+            use_pit_pool=True if use_pit_flag else None,
+            evaluation_key=eval_key,
+            legacy_live_pool=legacy_live,
+        )
+        card = score_stock(
+            panel,
+            args.symbol,
+            pool=pool,
+            snapshot=snap,
+            as_of_date=resolved_d,
+            reveal_horizon=args.reveal,
+        )
+        payload = card.to_dict()
+        if ablate_fid:
+            payload["ablation"] = counterfactual_ablate_factor(
+                panel,
+                factor_id=ablate_fid,
+                symbol=args.symbol,
+                snapshot=snap,
+                pool=None if snap is not None else pool,
+                as_of_date=resolved_d,
+                reveal_horizon=args.reveal,
+            )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    finally:
+        if store is not None:
+            store.close()
     return 0
 
 
 def cmd_recommend(args: argparse.Namespace) -> int:
     panel = _load_panel_auto(args.data)
+    store = _open_ledger_optional(getattr(args, "ledger", None))
+    use_pit_flag = bool(getattr(args, "pit_pool", False))
+    legacy_live = bool(getattr(args, "legacy_live_pool", False))
+    eval_key = getattr(args, "evaluation_key", None)
+    ablate_fid = getattr(args, "ablate_factor", None)
     pref = UserPreference(
         style=args.style,
         top_k=args.top_k,
@@ -270,12 +330,44 @@ def cmd_recommend(args: argparse.Namespace) -> int:
         mmr_lambda=args.mmr_lambda,
         crowding_penalty_alpha=args.crowding_alpha,
     )
-    res = recommend_stocks(panel, preference=pref, as_of_date=args.as_of, reveal_horizon=args.reveal)
-    rec_dict = res.to_dict()
-    if args.json:
-        print(json.dumps(rec_dict, ensure_ascii=False, indent=2))
-    else:
-        print(render_grounded_pitch(rec_dict))
+    try:
+        pool, snap, resolved_d = resolve_serving_context(
+            panel,
+            store,
+            as_of_date=args.as_of,
+            use_pit_pool=True if use_pit_flag else None,
+            evaluation_key=eval_key,
+            legacy_live_pool=legacy_live,
+        )
+        res = recommend_stocks(
+            panel,
+            pool=pool,
+            snapshot=snap,
+            preference=pref,
+            as_of_date=resolved_d,
+            reveal_horizon=args.reveal,
+        )
+        rec_dict = res.to_dict()
+        if ablate_fid:
+            rec_dict["ablation"] = counterfactual_ablate_factor(
+                panel,
+                factor_id=ablate_fid,
+                symbol=args.anchor or None,
+                preference=pref,
+                snapshot=snap,
+                pool=None if snap is not None else pool,
+                as_of_date=resolved_d,
+                reveal_horizon=args.reveal,
+            )
+        if args.json:
+            print(json.dumps(rec_dict, ensure_ascii=False, indent=2))
+        else:
+            print(render_grounded_pitch(rec_dict))
+            if ablate_fid and "ablation" in rec_dict:
+                print("\n" + rec_dict["ablation"]["summary"])
+    finally:
+        if store is not None:
+            store.close()
     return 0
 
 
@@ -331,11 +423,26 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 def cmd_ui(args: argparse.Namespace) -> int:
     app_file = Path(__file__).resolve().parent / "ui" / "app.py"
+    env = os.environ.copy()
     env_data = args.data
-    if env_data and not Path(env_data).exists():
-        build_demo_bundle(DEMO_DIR)
+    if env_data:
+        p = Path(env_data)
+        if not p.exists():
+            raise FileNotFoundError(
+                f"Explicitly specified --data path does not exist: {p}. "
+                "Omit --data to use the default/demo snapshot, or run `alphaforge demo` / `alphaforge fetch` first."
+            )
+        if p.suffix.lower() not in {".npz", ".db"}:
+            raise ValueError(f"Unsupported --data extension {p.suffix!r} for {p}; expected '.npz' or '.db'.")
+        env["ALPHAFORGE_DATA_PATH"] = str(p)
+    env_ledger = getattr(args, "ledger", None)
+    if env_ledger:
+        lp = Path(env_ledger)
+        if not lp.exists():
+            raise FileNotFoundError(f"Explicitly specified --ledger path does not exist: {lp}")
+        env["ALPHAFORGE_LEDGER_PATH"] = str(lp)
     cmd = [sys.executable, "-m", "streamlit", "run", str(app_file), "--server.port", str(args.port)]
-    return subprocess.call(cmd)
+    return subprocess.call(cmd, env=env)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -360,6 +467,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc = sub.add_parser("score", help="Compute grounded 0-100 stock score and factor attributions")
     p_sc.add_argument("symbol")
     p_sc.add_argument("--data", default=None)
+    p_sc.add_argument("--ledger", default=None, help="Optional AlphaStore SQLite ledger path")
+    p_sc.add_argument("--pit-pool", action="store_true", help="Force point-in-time FactorPoolSnapshot with rolling shrunk ICIR weights")
+    p_sc.add_argument("--legacy-live-pool", action="store_true", help="Explicitly opt into legacy live pool even on historical dates")
+    p_sc.add_argument("--evaluation-key", default=None, help="Optional evaluation_key scope inside ledger")
+    p_sc.add_argument("--ablate-factor", default=None, help="Optional factor_id for controlled leave-one-factor-out attribution")
     p_sc.add_argument("--as-of", default="latest")
     p_sc.add_argument("--reveal", type=int, default=0)
     p_sc.set_defaults(func=cmd_score)
@@ -374,6 +486,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--as-of", default="latest")
     p_rec.add_argument("--reveal", type=int, default=0)
     p_rec.add_argument("--data", default=None)
+    p_rec.add_argument("--ledger", default=None, help="Optional AlphaStore SQLite ledger path")
+    p_rec.add_argument("--pit-pool", action="store_true", help="Force point-in-time FactorPoolSnapshot with rolling shrunk ICIR weights")
+    p_rec.add_argument("--legacy-live-pool", action="store_true", help="Explicitly opt into legacy live pool even on historical dates")
+    p_rec.add_argument("--evaluation-key", default=None, help="Optional evaluation_key scope inside ledger")
+    p_rec.add_argument("--ablate-factor", default=None, help="Optional factor_id for controlled leave-one-factor-out attribution")
     p_rec.add_argument("--json", action="store_true")
     p_rec.set_defaults(func=cmd_recommend)
 
@@ -384,6 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ui = sub.add_parser("ui", help="Launch dark fintech Streamlit cockpit")
     p_ui.add_argument("--data", default=None)
+    p_ui.add_argument("--ledger", default=None, help="Optional AlphaStore SQLite ledger path")
     p_ui.add_argument("--port", type=int, default=8501)
     p_ui.set_defaults(func=cmd_ui)
 

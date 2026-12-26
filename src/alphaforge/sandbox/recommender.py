@@ -13,17 +13,26 @@ Key RecSys design principles:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
-from alphaforge.sandbox.backtester import neutralize_cross_section
+from alphaforge.sandbox.backtester import (
+    BacktestConfig,
+    backtest_factor_matrix,
+    neutralize_cross_section,
+)
 from alphaforge.sandbox.dsl import evaluate_expression
 from alphaforge.sandbox.evidence import EvidenceBundle, build_recommendation_evidence
 from alphaforge.sandbox.panel import MarketPanel
-from alphaforge.sandbox.scorer import PoolFactor, default_starter_pool
+from alphaforge.sandbox.scorer import (
+    PoolFactor,
+    default_starter_pool,
+    resolve_snapshot_date,
+    score_stock,
+)
 
 ALL_CHANNELS: Tuple[str, ...] = (
     "ch_factor_composite",  # 1. Grounded orthogonal factor pool composite
@@ -166,6 +175,7 @@ class RecommendationResult:
     portfolio_return: Optional[float] = None
     market_return: Optional[float] = None
     portfolio_excess_return: Optional[float] = None
+    snapshot_id: Optional[str] = None
     # Internal diagnostics for real recomputed counterfactual explanations
     _diagnostics: Dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -231,6 +241,8 @@ class RecommendationResult:
         }
         eb: EvidenceBundle = build_recommendation_evidence(out)
         out["evidence"] = eb.to_prompt_table()
+        if self.snapshot_id is not None:
+            out["snapshot_id"] = self.snapshot_id
         return out
 
 
@@ -291,7 +303,11 @@ def _compute_cgir_scores(
         zeros = np.full(n_stocks, np.nan, dtype=np.float64)
         return zeros, zeros, zeros, "none"
 
-    if improve_dim and improve_dim in category_pcts:
+    if improve_dim:
+        if improve_dim not in category_pcts:
+            # Explicit target dimension missing from active pool: never silently retarget to another category!
+            zeros = np.full(n_stocks, np.nan, dtype=np.float64)
+            return zeros, zeros, zeros, improve_dim
         target_dim = improve_dim
     else:
         # Automatically pick anchor A's weakest factor dimension as the targeted upgrade axis!
@@ -318,8 +334,8 @@ def _compute_cgir_scores(
 
     alpha, beta, gamma = weights
     s_cgir = alpha * sim_not_t + beta * gain_t + gamma * np.nan_to_num(quality_norm, nan=0.0)
-    # Exclude anchor stock itself and non-eligible stocks.
-    mask = eligible.copy()
+    # Require finite underlying quality & finite target-dimension exposure; never recommend NaN-score stocks!
+    mask = eligible & np.isfinite(quality_norm) & np.isfinite(category_pcts[target_dim])
     mask[anchor_idx] = False
     s_cgir = np.where(mask, s_cgir, np.nan)
     return s_cgir, sim_not_t, gain_t * 100.0, target_dim
@@ -329,6 +345,7 @@ def recommend_stocks(
     panel: MarketPanel,
     *,
     pool: Optional[Sequence[PoolFactor]] = None,
+    snapshot: Optional[Any] = None,
     as_of_date: Optional[str] = None,
     preference: Optional[UserPreference] = None,
     neutralize: bool = True,
@@ -336,10 +353,25 @@ def recommend_stocks(
     lookback_days: int = 120,
 ) -> RecommendationResult:
     """Run 6-channel dynamic-quota retrieval + CGIR I2I + Crowding Penalty + MMR reranking (zero lookahead)."""
+    if pool is not None and snapshot is not None:
+        raise ValueError("Pass either `pool` or `snapshot`, not both.")
     pref = preference or UserPreference()
-    factors = list(pool) if pool is not None else default_starter_pool()
+    snap_id: Optional[str] = None
+    if snapshot is not None:
+        as_of_date = resolve_snapshot_date(panel, snapshot, as_of_date)
+        factors = list(snapshot.factors)
+        snap_id = str(snapshot.snapshot_id)
+    else:
+        factors = list(pool) if pool is not None else default_starter_pool()
     if not factors:
         raise ValueError("Factor pool cannot be empty.")
+    seen_fids: set[str] = set()
+    for pf in factors:
+        if pf.factor_id in seen_fids:
+            raise ValueError(f"Duplicate factor_id in pool: {pf.factor_id!r}")
+        if not np.isfinite(float(pf.weight)):
+            raise ValueError(f"Non-finite weight for factor {pf.factor_id!r}: {pf.weight!r}")
+        seen_fids.add(pf.factor_id)
 
     as_of_idx = panel.date_index(as_of_date)
     as_of_str = str(panel.dates[as_of_idx])
@@ -347,6 +379,12 @@ def recommend_stocks(
     obs_panel = panel.slice_by_indices(start_idx, as_of_idx + 1)
     last_t = obs_panel.n_days - 1
     n_stocks = obs_panel.n_stocks
+
+    # Freeze defensive copy of preference for exact counterfactual replay.
+    frozen_pref = replace(
+        pref,
+        channel_priorities=dict(pref.channel_priorities) if pref.channel_priorities is not None else None,
+    )
 
     eligible = obs_panel.tradable_buy[last_t].copy()
     if pref.preferred_industries:
@@ -364,6 +402,7 @@ def recommend_stocks(
 
     universe_size = int(np.sum(eligible))
     if universe_size == 0:
+        empty_arr = np.full(n_stocks, np.nan, dtype=np.float64)
         return RecommendationResult(
             as_of_date=as_of_str,
             style=pref.style,
@@ -371,6 +410,22 @@ def recommend_stocks(
             improve_dim=pref.improve_dim,
             universe_size=0,
             recall_pool_size=0,
+            snapshot_id=snap_id,
+            _diagnostics={
+                "eligible": eligible,
+                "raw_score_all": empty_arr,
+                "debiased_all": empty_arr,
+                "crowding_pen": np.zeros(n_stocks, dtype=np.float64),
+                "recalled_set": set(),
+                "selected_global": [],
+                "obs_panel": obs_panel,
+                "last_t": last_t,
+                "pref": frozen_pref,
+                "pool": tuple(factors),
+                "snapshot": snapshot,
+                "neutralize": bool(neutralize),
+                "lookback_days": int(lookback_days),
+            },
         )
 
     style_boost = STYLE_CATEGORY_BOOSTS.get(pref.style, {})
@@ -387,6 +442,10 @@ def recommend_stocks(
         eval_mask[anchor_idx] = True
 
     for pf in factors:
+        abs_w = abs(float(pf.weight))
+        if abs_w <= 1e-12:
+            factor_pct_map[pf.factor_id] = np.full(n_stocks, np.nan, dtype=np.float64)
+            continue
         mat = evaluate_expression(pf.expression, obs_panel)
         if neutralize:
             day_vec = neutralize_cross_section(
@@ -403,17 +462,17 @@ def recommend_stocks(
         valid_i = np.isfinite(signed_pct)
 
         boost = float(style_boost.get(pf.category, 1.0))
-        eff_w = abs(float(pf.weight)) * boost
+        eff_w = abs_w * boost
+        factor_pct_map[pf.factor_id] = signed_pct
         weighted_pct = np.where(valid_i, weighted_pct + eff_w * signed_pct, weighted_pct)
         weight_sum = np.where(valid_i, weight_sum + eff_w, weight_sum)
-        factor_pct_map[pf.factor_id] = signed_pct
 
         cat = pf.category
         if cat not in cat_num:
             cat_num[cat] = np.zeros(n_stocks, dtype=np.float64)
             cat_den[cat] = np.zeros(n_stocks, dtype=np.float64)
-        cat_num[cat] = np.where(valid_i, cat_num[cat] + abs(float(pf.weight)) * signed_pct, cat_num[cat])
-        cat_den[cat] = np.where(valid_i, cat_den[cat] + abs(float(pf.weight)), cat_den[cat])
+        cat_num[cat] = np.where(valid_i, cat_num[cat] + abs_w * signed_pct, cat_num[cat])
+        cat_den[cat] = np.where(valid_i, cat_den[cat] + abs_w, cat_den[cat])
 
     with np.errstate(divide="ignore", invalid="ignore"):
         raw_score_all = np.where(weight_sum > 0.0, (weighted_pct / weight_sum) * 100.0, np.nan)
@@ -465,13 +524,14 @@ def recommend_stocks(
             pref.cgir_weights,
         )
 
+    has_finite_score = eligible & np.isfinite(debiased_all)
     channel_vectors: Dict[str, np.ndarray] = {
-        "ch_factor_composite": np.where(eligible, debiased_all / 100.0, np.nan),
-        "ch_style_value": np.where(eligible, _cat_or_nan(["value"]), np.nan),
-        "ch_style_reversal": np.where(eligible, _cat_or_nan(["reversal"]), np.nan),
-        "ch_style_lowvol": np.where(eligible, _cat_or_nan(["volatility"]), np.nan),
-        "ch_style_pv_liq": np.where(eligible, _cat_or_nan(["price_volume", "liquidity"]), np.nan),
-        "ch_cgir_i2i": cgir_scores,
+        "ch_factor_composite": np.where(has_finite_score, debiased_all / 100.0, np.nan),
+        "ch_style_value": np.where(has_finite_score, _cat_or_nan(["value"]), np.nan),
+        "ch_style_reversal": np.where(has_finite_score, _cat_or_nan(["reversal"]), np.nan),
+        "ch_style_lowvol": np.where(has_finite_score, _cat_or_nan(["volatility"]), np.nan),
+        "ch_style_pv_liq": np.where(has_finite_score, _cat_or_nan(["price_volume", "liquidity"]), np.nan),
+        "ch_cgir_i2i": np.where(has_finite_score, cgir_scores, np.nan),
     }
 
     # Resolve priorities & quotas across the 6 channels.
@@ -582,6 +642,22 @@ def recommend_stocks(
             improve_dim=resolved_improve_dim,
             universe_size=universe_size,
             recall_pool_size=0,
+            snapshot_id=snap_id,
+            _diagnostics={
+                "eligible": eligible,
+                "raw_score_all": raw_score_all,
+                "debiased_all": debiased_all,
+                "crowding_pen": crowding_pen,
+                "recalled_set": set(),
+                "selected_global": [],
+                "obs_panel": obs_panel,
+                "last_t": last_t,
+                "pref": frozen_pref,
+                "pool": tuple(factors),
+                "snapshot": snapshot,
+                "neutralize": bool(neutralize),
+                "lookback_days": int(lookback_days),
+            },
         )
 
     # Fine ranking score blends grounded debiased score (+ CGIR boost if anchor is active).
@@ -665,6 +741,8 @@ def recommend_stocks(
         g_idx = int(recalled_idx[loc_i])
         per_f: List[Tuple[float, str]] = []
         for pf in factors:
+            if abs(float(pf.weight)) <= 1e-12:
+                continue
             p_val = factor_pct_map[pf.factor_id][g_idx]
             if np.isfinite(p_val):
                 per_f.append((float(p_val), f"{pf.name}(分位 {p_val * 100.0:.0f}%)"))
@@ -742,6 +820,7 @@ def recommend_stocks(
         portfolio_return=port_ret,
         market_return=market_ret,
         portfolio_excess_return=port_exc,
+        snapshot_id=snap_id,
         _diagnostics={
             "eligible": eligible,
             "raw_score_all": raw_score_all,
@@ -751,7 +830,11 @@ def recommend_stocks(
             "selected_global": [int(recalled_idx[loc_i]) for loc_i in selected_local],
             "obs_panel": obs_panel,
             "last_t": last_t,
-            "pref": pref,
+            "pref": frozen_pref,
+            "pool": tuple(factors),
+            "snapshot": snapshot,
+            "neutralize": bool(neutralize),
+            "lookback_days": int(lookback_days),
         },
     )
 
@@ -783,8 +866,9 @@ def explain_why_not_recommended(
         }
 
     reasons: List[str] = []
+    st_obs = obs_panel.is_st_daily[last_t] if obs_panel.is_st_daily is not None else obs_panel.is_st
     if not bool(diag["eligible"][idx]):
-        if bool(obs_panel.is_st[idx]):
+        if bool(st_obs[idx]):
             reasons.append("触发 ST/退市风险过滤")
         if bool(obs_panel.is_suspended[last_t, idx]):
             reasons.append("当日停牌不可买入")
@@ -845,28 +929,31 @@ def counterfactual_reweight(
     new_improve_dim: Optional[str] = None,
     new_mmr_lambda: Optional[float] = None,
     pool: Optional[Sequence[PoolFactor]] = None,
+    snapshot: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Real recomputed what-if counterfactual: genuinely re-run retrieval + scoring + MMR under new weights."""
-    old_pref: UserPreference = base_result._diagnostics["pref"]
-    new_pref = UserPreference(
+    """Real recomputed what-if counterfactual: genuinely re-run retrieval + scoring + MMR preserving all other settings."""
+    if pool is not None and snapshot is not None:
+        raise ValueError("Pass either `pool` or `snapshot`, not both.")
+    diag = base_result._diagnostics
+    old_pref: UserPreference = diag["pref"]
+    new_pref = replace(
+        old_pref,
         style=new_style,
-        anchor_symbol=old_pref.anchor_symbol,
         improve_dim=new_improve_dim if new_improve_dim is not None else old_pref.improve_dim,
-        cgir_weights=old_pref.cgir_weights,
-        preferred_industries=old_pref.preferred_industries,
-        excluded_industries=old_pref.excluded_industries,
-        max_per_industry=old_pref.max_per_industry,
         mmr_lambda=old_pref.mmr_lambda if new_mmr_lambda is None else float(new_mmr_lambda),
-        crowding_penalty_alpha=old_pref.effective_crowding_alpha,
-        top_k=old_pref.top_k,
-        recall_budget=old_pref.recall_budget,
+        channel_priorities=dict(old_pref.channel_priorities) if old_pref.channel_priorities is not None else None,
     )
+    eff_snapshot = snapshot if snapshot is not None else (None if pool is not None else diag.get("snapshot"))
+    eff_pool = pool if pool is not None else (None if eff_snapshot is not None else diag.get("pool"))
     new_res = recommend_stocks(
         panel,
-        pool=pool,
+        pool=eff_pool,
+        snapshot=eff_snapshot,
         as_of_date=base_result.as_of_date,
         preference=new_pref,
+        neutralize=bool(diag.get("neutralize", True)),
         reveal_horizon=base_result.eval_horizon_days,
+        lookback_days=int(diag.get("lookback_days", 120)),
     )
     old_ranks = {r.ts_code: (r.rank, r.name) for r in base_result.recommendations}
     new_ranks = {r.ts_code: (r.rank, r.name) for r in new_res.recommendations}
@@ -892,4 +979,402 @@ def counterfactual_reweight(
             f"移出 {len(dropped)} 只（{', '.join(dropped) or '无'}），保留 {len(retained)} 只，"
             f"组合平均相关性由 {base_result.avg_pairwise_corr:.3f} 变为 {new_res.avg_pairwise_corr:.3f}。"
         ),
+    }
+
+
+def counterfactual_ablate_factor(
+    panel: MarketPanel,
+    *,
+    factor_id: str,
+    symbol: Optional[str] = None,
+    preference: Optional[UserPreference] = None,
+    snapshot: Optional[Any] = None,
+    pool: Optional[Sequence[PoolFactor]] = None,
+    as_of_date: Optional[str] = None,
+    neutralize: bool = True,
+    lookback_days: int = 120,
+    reveal_horizon: int = 0,
+) -> Dict[str, Any]:
+    """Strict single-variable leave-one-factor-out counterfactual on a fixed snapshot/pool and frozen preferences.
+
+    Holds `as_of_date`, `UserPreference`, resolved CGIR `improve_dim`, channel controls, MMR lambda,
+    and all remaining factor weights strictly constant while removing ONLY `factor_id`.
+    """
+    if pool is not None and snapshot is not None:
+        raise ValueError("Pass either `pool` or `snapshot`, not both.")
+    if snapshot is not None:
+        eff_date = resolve_snapshot_date(panel, snapshot, as_of_date)
+        full_pool = tuple(snapshot.factors)
+        snap_id: Optional[str] = str(snapshot.snapshot_id)
+    else:
+        full_pool = tuple(pool) if pool is not None else tuple(default_starter_pool())
+        eff_date = str(panel.dates[panel.date_index(as_of_date)])
+        snap_id = None
+
+    matches = [f for f in full_pool if f.factor_id == factor_id]
+    if len(matches) != 1:
+        raise ValueError(f"Factor {factor_id!r} is not uniquely present in the active pool at {eff_date}.")
+    target_pf = matches[0]
+    without_pool = tuple(f for f in full_pool if f.factor_id != factor_id)
+
+    pref = preference or UserPreference()
+    full_rec = recommend_stocks(
+        panel,
+        pool=full_pool,
+        as_of_date=eff_date,
+        preference=pref,
+        neutralize=neutralize,
+        reveal_horizon=reveal_horizon,
+        lookback_days=lookback_days,
+    )
+    full_card = (
+        score_stock(
+            panel,
+            symbol,
+            pool=full_pool,
+            as_of_date=eff_date,
+            neutralize=neutralize,
+            reveal_horizon=reveal_horizon,
+            lookback_days=lookback_days,
+        )
+        if symbol
+        else None
+    )
+
+    # Freeze exact preference INCLUDING resolved CGIR improve_dim so removing a factor never silently retargets CGIR!
+    frozen_pref = replace(
+        pref,
+        improve_dim=full_rec.improve_dim,
+        channel_priorities=dict(pref.channel_priorities) if pref.channel_priorities is not None else None,
+    )
+
+    if abs(float(target_pf.weight)) <= 1e-12:
+        score_block = None
+        if full_card is not None:
+            score_block = {
+                "ts_code": full_card.ts_code,
+                "name": full_card.name,
+                "full": float(full_card.score),
+                "without": float(full_card.score),
+                "delta_points": 0.0,
+                "insufficient_evidence": full_card.n_factors_active == 0,
+            }
+        retained_list = [
+            {"ts_code": r.ts_code, "name": r.name, "rank_full": r.rank, "rank_without": r.rank, "rank_gain": 0}
+            for r in full_rec.recommendations
+        ]
+        return {
+            "status": "inactive",
+            "factor_id": target_pf.factor_id,
+            "factor_name": target_pf.name,
+            "factor_weight": 0.0,
+            "snapshot_id": snap_id,
+            "as_of_date": eff_date,
+            "cgir_target_eliminated": False,
+            "score": score_block,
+            "recommendation": {
+                "style": frozen_pref.style,
+                "top_k": frozen_pref.top_k,
+                "anchor_symbol": full_rec.anchor_symbol,
+                "improve_dim": full_rec.improve_dim,
+                "entered_with_factor": [],
+                "dropped_with_factor": [],
+                "retained": retained_list,
+                "overlap_at_k": 1.0 if full_rec.recommendations else 1.0,
+                "avg_corr_full": round(full_rec.avg_pairwise_corr, 4),
+                "avg_corr_without": round(full_rec.avg_pairwise_corr, 4),
+            },
+            "summary": f"因子 {target_pf.name}（{target_pf.factor_id}）在 {eff_date} 权重为 0（未激活），移除后评分与推荐列表无变化。",
+        }
+
+    remaining_active = [f for f in without_pool if abs(float(f.weight)) > 1e-12]
+    if not remaining_active:
+        raise ValueError(f"Cannot ablate {factor_id!r}: it is the final active factor in the pool.")
+
+    remaining_cats = {f.category for f in remaining_active}
+    cgir_target_eliminated = bool(
+        full_rec.anchor_symbol is not None
+        and full_rec.improve_dim is not None
+        and full_rec.improve_dim not in remaining_cats
+    )
+
+    without_rec = recommend_stocks(
+        panel,
+        pool=without_pool,
+        as_of_date=eff_date,
+        preference=frozen_pref,
+        neutralize=neutralize,
+        reveal_horizon=reveal_horizon,
+        lookback_days=lookback_days,
+    )
+    without_card = (
+        score_stock(
+            panel,
+            symbol,
+            pool=without_pool,
+            as_of_date=eff_date,
+            neutralize=neutralize,
+            reveal_horizon=reveal_horizon,
+            lookback_days=lookback_days,
+        )
+        if symbol
+        else None
+    )
+
+    score_block = None
+    if full_card is not None and without_card is not None:
+        insufficient = (full_card.n_factors_active == 0) or (without_card.n_factors_active == 0)
+        delta_pts = None if insufficient else float(full_card.score - without_card.score)
+        score_block = {
+            "ts_code": full_card.ts_code,
+            "name": full_card.name,
+            "full": float(full_card.score),
+            "without": None if without_card.n_factors_active == 0 else float(without_card.score),
+            "delta_points": None if delta_pts is None else round(delta_pts, 6),
+            "n_active_full": full_card.n_factors_active,
+            "n_active_without": without_card.n_factors_active,
+            "insufficient_evidence": insufficient,
+        }
+
+    full_ranks = {r.ts_code: (r.rank, r.name) for r in full_rec.recommendations}
+    wo_ranks = {r.ts_code: (r.rank, r.name) for r in without_rec.recommendations}
+
+    # Sign convention: "entered_with_factor" = stocks present WITH the factor that drop out WITHOUT it.
+    entered_with = [
+        {"ts_code": code, "name": nm, "rank_full": rk}
+        for code, (rk, nm) in full_ranks.items()
+        if code not in wo_ranks
+    ]
+    dropped_with = [
+        {"ts_code": code, "name": nm, "rank_without": rk}
+        for code, (rk, nm) in wo_ranks.items()
+        if code not in full_ranks
+    ]
+    retained = [
+        {
+            "ts_code": code,
+            "name": nm,
+            "rank_full": rk,
+            "rank_without": wo_ranks[code][0],
+            "rank_gain": int(wo_ranks[code][0] - rk),  # positive => higher rank WITH the factor
+        }
+        for code, (rk, nm) in full_ranks.items()
+        if code in wo_ranks
+    ]
+    denom_k = max(len(full_ranks), len(wo_ranks), 1)
+    overlap = len(retained) / float(denom_k) if (full_ranks or wo_ranks) else 1.0
+
+    reveal_delta = None
+    if (
+        reveal_horizon > 0
+        and full_rec.portfolio_excess_return is not None
+        and without_rec.portfolio_excess_return is not None
+    ):
+        reveal_delta = {
+            "horizon_days": int(reveal_horizon),
+            "full_excess_pct": round(full_rec.portfolio_excess_return * 100.0, 2),
+            "without_excess_pct": round(without_rec.portfolio_excess_return * 100.0, 2),
+            "delta_excess_pct": round((full_rec.portfolio_excess_return - without_rec.portfolio_excess_return) * 100.0, 2),
+        }
+
+    score_msg = ""
+    if score_block is not None:
+        if score_block["insufficient_evidence"]:
+            score_msg = f"个股 {score_block['name']} 移除该因子后缺少有效暴露；"
+        else:
+            score_msg = (
+                f"个股 {score_block['name']}（{score_block['ts_code']}）评分 "
+                f"{score_block['without']:.2f} → {score_block['full']:.2f}"
+                f"（边际贡献 {score_block['delta_points']:+.2f} 分）；"
+            )
+    summary = (
+        f"单因子剥离反事实（{target_pf.name} / {target_pf.factor_id}，权重 {target_pf.weight:+.3f}，日期 {eff_date}）："
+        f"{score_msg}"
+        f"Top-{frozen_pref.top_k} 重合度 {overlap * 100.0:.0f}%（因该因子新入选 {len(entered_with)} 只、替代移出 {len(dropped_with)} 只，保留 {len(retained)} 只）。"
+    )
+    return {
+        "status": "ok",
+        "factor_id": target_pf.factor_id,
+        "factor_name": target_pf.name,
+        "factor_weight": round(float(target_pf.weight), 4),
+        "snapshot_id": snap_id,
+        "as_of_date": eff_date,
+        "cgir_target_eliminated": cgir_target_eliminated,
+        "score": score_block,
+        "recommendation": {
+            "style": frozen_pref.style,
+            "top_k": frozen_pref.top_k,
+            "anchor_symbol": full_rec.anchor_symbol,
+            "improve_dim": full_rec.improve_dim,
+            "entered_with_factor": entered_with,
+            "dropped_with_factor": dropped_with,
+            "retained": retained,
+            "overlap_at_k": round(overlap, 4),
+            "avg_corr_full": round(full_rec.avg_pairwise_corr, 4),
+            "avg_corr_without": round(without_rec.avg_pairwise_corr, 4),
+        },
+        "reveal": reveal_delta,
+        "summary": summary,
+    }
+
+
+def evaluate_pit_pool_ablation_long_only(
+    panel: MarketPanel,
+    store: Any,
+    *,
+    factor_id: str,
+    oos_start_idx: int,
+    oos_end_idx: Optional[int] = None,
+    bt_cfg: Optional[BacktestConfig] = None,
+    window: int = 60,
+    min_obs: int = 20,
+    shrinkage: float = 20.0,
+    include_starters: bool = True,
+    evaluation_key: Optional[str] = None,
+    neutralize: bool = True,
+) -> Dict[str, Any]:
+    """Strictly walk-forward PIT Long-Only portfolio attribution comparing Snapshot(D) with vs without `factor_id`.
+
+    For every OOS trading date `D`, queries `store.get_pool_snapshot(D)` (never applying final weights
+    retrospectively!), builds causal cross-sectional rank composites, and runs identical buffered
+    swing Long-Only backtests via `backtest_factor_matrix` (without double neutralization).
+    """
+    end_idx = panel.n_days if oos_end_idx is None else min(int(oos_end_idx), panel.n_days)
+    if oos_start_idx < 0 or end_idx - oos_start_idx < 6:
+        raise ValueError(f"Invalid OOS window [{oos_start_idx}, {end_idx}) for panel n_days={panel.n_days}.")
+
+    lo_cfg = bt_cfg or BacktestConfig(
+        execution_delay=1,
+        rebalance_period=5,
+        hold_buffer_ratio=0.5,
+        top_k_long_only=20,
+        commission_buy_bps=5.0,
+        commission_sell_bps=15.0,
+        neutralize_industry_and_cap=False,
+    )
+    # Component signals are already neutralized per-day before compositing; never double-neutralize!
+    exec_cfg = replace(lo_cfg, neutralize_industry_and_cap=False, eval_start_idx=0)
+
+    # Pre-collect snapshots for each OOS date D strictly <= D.
+    oos_dates = [str(panel.dates[d]) for d in range(oos_start_idx, end_idx)]
+    snapshots = [
+        store.get_pool_snapshot(
+            d,
+            window=window,
+            min_obs=min_obs,
+            shrinkage=shrinkage,
+            include_starters=include_starters,
+            evaluation_key=evaluation_key,
+        )
+        for d in oos_dates
+    ]
+
+    # Validate factor_id exists either in OOS snapshots, starters, or ledger (reject completely unknown IDs).
+    known_ids = {pf.factor_id for snap in snapshots for pf in snap.factors}
+    if factor_id not in known_ids:
+        exists_in_store = (
+            store.conn.execute("SELECT 1 FROM factors WHERE factor_id = ?", (factor_id,)).fetchone() is not None
+            if hasattr(store, "conn")
+            else False
+        )
+        if not exists_in_store:
+            raise ValueError(f"Unknown factor_id {factor_id!r}: not found in OOS snapshots or ledger.")
+
+    # Evaluate ONLY active expressions on causal prefix [0 : end_idx) (skip inactive zero-weight factors).
+    prefix_panel = panel.slice_by_indices(0, end_idx)
+    uniq_exprs = sorted(
+        {pf.expression for snap in snapshots for pf in snap.factors if abs(float(pf.weight)) > 1e-12}
+    )
+    expr_mats = {expr: evaluate_expression(expr, prefix_panel) for expr in uniq_exprs}
+
+    n_oos = end_idx - oos_start_idx
+    n_stocks = panel.n_stocks
+    full_comp = np.full((n_oos, n_stocks), np.nan, dtype=np.float64)
+    wo_comp = np.full((n_oos, n_stocks), np.nan, dtype=np.float64)
+    log_mv = prefix_panel.fields.get("log_mv")
+    active_by_day = np.zeros(n_oos, dtype=bool)
+
+    for rel_t, snap in enumerate(snapshots):
+        abs_t = oos_start_idx + rel_t
+        st_day = prefix_panel.is_st_daily[abs_t] if prefix_panel.is_st_daily is not None else prefix_panel.is_st
+        um = (~prefix_panel.is_suspended[abs_t]) & (~st_day) & (~prefix_panel.is_new_listing[abs_t])
+
+        num_f = np.zeros(n_stocks, dtype=np.float64)
+        den_f = np.zeros(n_stocks, dtype=np.float64)
+        num_w = np.zeros(n_stocks, dtype=np.float64)
+        den_w = np.zeros(n_stocks, dtype=np.float64)
+        active_today = False
+
+        for pf in snap.factors:
+            abs_w = abs(float(pf.weight))
+            if abs_w <= 1e-12:
+                continue
+            raw_row = expr_mats[pf.expression][abs_t : abs_t + 1]
+            if neutralize:
+                masked_in = np.where(um[None, :], raw_row, np.nan)
+                day_vec = neutralize_cross_section(
+                    masked_in,
+                    prefix_panel.industries,
+                    None if log_mv is None else log_mv[abs_t : abs_t + 1],
+                )[0]
+            else:
+                day_vec = np.where(um, raw_row[0], np.nan)
+            pct = pd.Series(day_vec).rank(pct=True, method="average").to_numpy(dtype=np.float64)
+            signed_pct = (pct - 0.5) if pf.weight >= 0.0 else (0.5 - pct)
+            ok = np.isfinite(signed_pct)
+            num_f = np.where(ok, num_f + abs_w * signed_pct, num_f)
+            den_f = np.where(ok, den_f + abs_w, den_f)
+            if pf.factor_id == factor_id:
+                active_today = bool(np.any(ok))
+            else:
+                num_w = np.where(ok, num_w + abs_w * signed_pct, num_w)
+                den_w = np.where(ok, den_w + abs_w, den_w)
+
+        active_by_day[rel_t] = active_today
+        with np.errstate(divide="ignore", invalid="ignore"):
+            full_comp[rel_t] = np.where(den_f > 0.0, num_f / den_f, np.nan)
+            wo_comp[rel_t] = np.where(den_w > 0.0, num_w / den_w, np.nan)
+
+    oos_panel = panel.slice_by_indices(oos_start_idx, end_idx)
+    bt_full = backtest_factor_matrix(full_comp, oos_panel, expression=f"<pit_full:{factor_id}>", config=exec_cfg)
+    bt_wo = backtest_factor_matrix(wo_comp, oos_panel, expression=f"<pit_without:{factor_id}>", config=exec_cfg)
+    # Count active days strictly over realizable signal dates `[0 : bt_full.n_days)` (never terminal unrealizable rows!).
+    n_days_active = int(np.sum(active_by_day[: bt_full.n_days]))
+
+    def _lo_summary(bt: Any) -> Dict[str, float]:
+        assert bt.long_only_daily_returns is not None
+        r = np.nan_to_num(bt.long_only_daily_returns, nan=0.0)
+        std = float(np.std(r, ddof=1)) if r.size > 1 else 0.0
+        lo_sh = float(np.mean(r) / std * np.sqrt(exec_cfg.annualization_days)) if std > 1e-12 else 0.0
+        return {
+            "ann_return_pct": round(float(bt.long_only_ann_return) * 100.0, 2),
+            "sharpe": round(lo_sh, 3),
+            "excess_ann_return_pct": round(float(bt.excess_ann_return) * 100.0, 2),
+            "excess_sharpe": round(float(bt.excess_sharpe), 3),
+            "mdd_pct": round(abs(float(bt.long_only_max_drawdown)) * 100.0, 2),
+            "turnover": round(float(bt.long_only_avg_daily_turnover), 4),
+            "blocked_buys": int(bt.blocked_buys),
+            "blocked_sells": int(bt.blocked_sells),
+        }
+
+    f_m = _lo_summary(bt_full)
+    w_m = _lo_summary(bt_wo)
+    return {
+        "factor_id": factor_id,
+        "oos_window": [oos_dates[0], oos_dates[-1]],
+        "n_oos_days": int(bt_full.n_days),
+        "n_days_factor_active": int(n_days_active),
+        "rebalance_period": int(exec_cfg.rebalance_period),
+        "hold_buffer_ratio": float(exec_cfg.hold_buffer_ratio),
+        "full": f_m,
+        "without": w_m,
+        "delta": {
+            "ann_return_pct": round(f_m["ann_return_pct"] - w_m["ann_return_pct"], 2),
+            "sharpe": round(f_m["sharpe"] - w_m["sharpe"], 3),
+            "excess_ann_return_pct": round(f_m["excess_ann_return_pct"] - w_m["excess_ann_return_pct"], 2),
+            "excess_sharpe": round(f_m["excess_sharpe"] - w_m["excess_sharpe"], 3),
+            # Positive mdd delta means higher drawdown with the factor; negative means drawdown reduction.
+            "mdd_pct": round(f_m["mdd_pct"] - w_m["mdd_pct"], 2),
+            "turnover": round(f_m["turnover"] - w_m["turnover"], 4),
+        },
     }

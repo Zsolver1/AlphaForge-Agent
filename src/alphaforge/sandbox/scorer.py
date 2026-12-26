@@ -10,7 +10,7 @@ import pandas as pd
 
 from alphaforge.sandbox.backtester import neutralize_cross_section
 from alphaforge.sandbox.dsl import evaluate_expression
-from alphaforge.sandbox.panel import MarketPanel
+from alphaforge.sandbox.panel import MarketPanel, normalize_trade_date
 
 
 @dataclass(frozen=True)
@@ -71,6 +71,7 @@ class StockScorecard:
     risk_flags: Tuple[str, ...]
     contributions: List[FactorContribution] = field(default_factory=list)
     time_machine: Optional[TimeMachineOutcome] = None
+    snapshot_id: Optional[str] = None
 
     @property
     def score_band(self) -> Tuple[float, float]:
@@ -81,7 +82,7 @@ class StockScorecard:
 
     def to_dict(self) -> Dict[str, Any]:
         lo, hi = self.score_band
-        return {
+        out: Dict[str, Any] = {
             "ts_code": self.ts_code,
             "name": self.name,
             "industry": self.industry,
@@ -133,6 +134,22 @@ class StockScorecard:
                 "excess_vs_industry_pct": round(self.time_machine.excess_vs_industry * 100.0, 2),
             },
         }
+        if self.snapshot_id is not None:
+            out["snapshot_id"] = self.snapshot_id
+            out["all_contributions"] = [
+                {
+                    "factor_id": c.factor_id,
+                    "name": c.name,
+                    "category": c.category,
+                    "expression": c.expression,
+                    "weight": round(float(c.weight), 4),
+                    "percentile": None if c.percentile is None else round(c.percentile * 100.0, 1),
+                    "signed_points": round(c.signed_points, 2),
+                    "historical_rank_ic": None if c.historical_rank_ic is None else round(float(c.historical_rank_ic), 5),
+                }
+                for c in self.contributions
+            ]
+        return out
 
 
 def default_starter_pool() -> List[PoolFactor]:
@@ -183,20 +200,50 @@ def default_starter_pool() -> List[PoolFactor]:
     ]
 
 
+def resolve_snapshot_date(panel: MarketPanel, snapshot: Any, as_of_date: Optional[str]) -> str:
+    """Resolve and strictly verify that `snapshot.as_of_date` exists in `panel` and matches the requested trading date."""
+    snap_date = normalize_trade_date(str(snapshot.as_of_date))
+    if as_of_date is None or (isinstance(as_of_date, str) and as_of_date.strip().lower() in {"", "latest"}):
+        resolved = str(panel.dates[panel.date_index(snap_date)])
+    else:
+        resolved = str(panel.dates[panel.date_index(as_of_date)])
+    if resolved != snap_date:
+        raise ValueError(
+            f"snapshot.as_of_date ({snap_date}) does not match resolved panel trading date ({resolved})."
+        )
+    return resolved
+
+
 def score_stock(
     panel: MarketPanel,
     symbol: str,
     *,
     pool: Optional[Sequence[PoolFactor]] = None,
+    snapshot: Optional[Any] = None,
     as_of_date: Optional[str] = None,
     neutralize: bool = True,
     reveal_horizon: int = 0,
     lookback_days: int = 120,
 ) -> StockScorecard:
     """Score a stock on `as_of_date` using strict physical Time-Machine truncation (zero lookahead)."""
-    factors = list(pool) if pool is not None else default_starter_pool()
+    if pool is not None and snapshot is not None:
+        raise ValueError("Pass either `pool` or `snapshot`, not both.")
+    snap_id: Optional[str] = None
+    if snapshot is not None:
+        as_of_date = resolve_snapshot_date(panel, snapshot, as_of_date)
+        factors = list(snapshot.factors)
+        snap_id = str(snapshot.snapshot_id)
+    else:
+        factors = list(pool) if pool is not None else default_starter_pool()
     if not factors:
         raise ValueError("Factor pool cannot be empty.")
+    seen_fids: set[str] = set()
+    for pf in factors:
+        if pf.factor_id in seen_fids:
+            raise ValueError(f"Duplicate factor_id in pool: {pf.factor_id!r}")
+        if not np.isfinite(float(pf.weight)):
+            raise ValueError(f"Non-finite weight for factor {pf.factor_id!r}: {pf.weight!r}")
+        seen_fids.add(pf.factor_id)
 
     target_idx = panel.symbol_index(symbol)
     as_of_idx = panel.date_index(as_of_date)
@@ -207,9 +254,10 @@ def score_stock(
     obs_panel = panel.slice_by_indices(start_idx, as_of_idx + 1)
     last_t = obs_panel.n_days - 1
 
+    st_obs = obs_panel.is_st_daily[last_t] if obs_panel.is_st_daily is not None else obs_panel.is_st
     universe_mask = (
         (~obs_panel.is_suspended[last_t])
-        & (~obs_panel.is_st)
+        & (~st_obs)
         & (~obs_panel.is_new_listing[last_t])
     )
     # Keep target stock visible even if flagged ST/suspended so we can report its risk flags clearly.
@@ -225,6 +273,24 @@ def score_stock(
 
     log_mv = obs_panel.fields.get("log_mv")
     for pf in factors:
+        w = abs(float(pf.weight))
+        is_active_factor = w > 1e-12
+        if not is_active_factor:
+            contributions.append(
+                FactorContribution(
+                    factor_id=pf.factor_id,
+                    name=pf.name,
+                    category=pf.category,
+                    expression=pf.expression,
+                    weight=pf.weight,
+                    raw_value=None,
+                    percentile=None,
+                    signed_points=0.0,
+                    historical_rank_ic=pf.historical_rank_ic,
+                )
+            )
+            continue
+
         mat = evaluate_expression(pf.expression, obs_panel)
         if neutralize:
             # Neutralize only the final observed day slice (strictly causal).
@@ -241,7 +307,6 @@ def score_stock(
         pct_vec = pd.Series(masked_day).rank(pct=True, method="average").to_numpy(dtype=np.float64)
 
         valid_i = np.isfinite(pct_vec)
-        w = abs(float(pf.weight))
         signed_pct = pct_vec if pf.weight >= 0.0 else (1.0 - pct_vec)
         weighted_pct = np.where(valid_i, weighted_pct + w * signed_pct, weighted_pct)
         weight_sum = np.where(valid_i, weight_sum + w, weight_sum)
@@ -328,7 +393,7 @@ def score_stock(
 
     # Hard A-share tradability & signal risk flags.
     risk_flags: List[str] = []
-    if bool(obs_panel.is_st[target_idx]):
+    if bool(st_obs[target_idx]):
         risk_flags.append("ST_RISK_STOCK")
     if bool(obs_panel.is_suspended[last_t, target_idx]):
         risk_flags.append("SUSPENDED")
@@ -340,7 +405,8 @@ def score_stock(
         risk_flags.append("NEW_LISTING_UNDER_60D")
     if uncertainty >= 15.0:
         risk_flags.append("HIGH_FACTOR_DISPERSION")
-    if len(factor_pcts_target) < max(1, len(factors) // 2):
+    active_pool_count = sum(1 for f in factors if abs(float(f.weight)) > 1e-12)
+    if len(factor_pcts_target) < max(1, active_pool_count // 2):
         risk_flags.append("LOW_FACTOR_COVERAGE")
 
     raw_close = float(obs_panel.fields["raw_close"][last_t, target_idx])
@@ -360,7 +426,9 @@ def score_stock(
                 all_ret = np.where((e_p > 0.0) & (x_p > 0.0), x_p / e_p - 1.0, np.nan)
             if np.isfinite(all_ret[target_idx]):
                 s_ret = float(all_ret[target_idx])
-                m_mask = np.isfinite(all_ret) & (~panel.is_st)
+                # Use strictly point-in-time ST status at decision date (never future end-of-panel ST status!).
+                st_at_asof = panel.is_st_daily[as_of_idx] if panel.is_st_daily is not None else panel.is_st
+                m_mask = np.isfinite(all_ret) & (~st_at_asof)
                 m_ret = float(np.mean(all_ret[m_mask])) if np.any(m_mask) else 0.0
                 i_mask = m_mask & (panel.industries == ind_name)
                 i_ret = float(np.mean(all_ret[i_mask])) if np.any(i_mask) else m_ret
@@ -392,4 +460,5 @@ def score_stock(
         risk_flags=tuple(risk_flags),
         contributions=final_contribs,
         time_machine=tm_outcome,
+        snapshot_id=snap_id,
     )
