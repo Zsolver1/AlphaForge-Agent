@@ -14,7 +14,7 @@
 
 </div>
 
-![AlphaForge-Agent Dark Fintech Cockpit](docs/assets/cockpit_preview.jpg)
+![AlphaForge-Agent Dark Fintech Cockpit](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/cockpit_preview.jpg)
 
 ---
 
@@ -37,7 +37,7 @@
 
 每一项个股得分、置信区间、行业排名与逐因子加减分归因均由真实 A 股截面矩阵确定性算出，并支持任意历史日期**零前视时光机盲测**与一键右侧 **CGIR 扬长补短荐股**：
 
-![Grounded Stock Scoring and CGIR Active Recommendation Showcase](docs/assets/scoring_showcase.jpg)
+![Grounded Stock Scoring and CGIR Active Recommendation Showcase](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/scoring_showcase.jpg)
 
 - **实时反事实实验室**：内置 *为什么推第 1 名* / *为什么不推指定股票* / *切换低波动权重如何重排* 三类工具，点击后真实改权重重算排序，拒绝空话解释。
 - **零 API 锁定**：原生兼容本地开源模型（`Qwen3.5` / `Qwen3` / vLLM / Ollama）及任意 OpenAI 兼容接口，同时提供标准 **FastMCP Server** 供外部 Agent 直接调用。
@@ -84,7 +84,7 @@ flowchart LR
 
 基于两年真实 A 股行情（500 活跃标的，严格时间切分留出 OOS 窗口），在 **`τ-bench` / `ToolSandbox` / `FActScore` / `Qlib`** 等业界无饱和基准上，与 **5 个公开主流框架（`Direct-RAG` / `ReAct` / `Reflexion` / `AlphaAgent` / `RD-Agent(Q)`）** 及全市场遍历检索基线进行同底座公平对照：
 
-![AlphaForge-Agent Benchmark Highlights Dashboard](docs/assets/benchmark_dashboard.jpg)
+![AlphaForge-Agent Benchmark Highlights Dashboard](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/benchmark_dashboard.jpg)
 
 <details>
 <summary><b>展开查看完整 OOS 评测明细表（全部来自真实可复现脚本）</b></summary>
