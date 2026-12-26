@@ -63,29 +63,39 @@ def _hard_reward_scalar(spec: Dict[str, Any], ep: Any, panel: MarketPanel, is_pa
     if spec["task_type"] == "forge_factor":
         bts = ep.artifacts.get("backtests") or []
         reps = ep.artifacts.get("repairs") or []
-        if not bts:
+        if not bts and not reps:
             return 0.0, "format_or_tool_error"
         best_r = 0.0
         fail_tag = "ok"
+
+        def _score_cand(icir: float, mc: float, to: float, from_repair: bool) -> Tuple[float, str]:
+            # Strict 0.70 correlation-wall discipline: cap walled un-repaired factors at <= 0.20 to break SFT mode collapse!
+            if mc >= 0.70:
+                return min(0.20, 0.05 + icir / 25.0), "correlation_repair"
+            if to > 0.65:
+                return min(0.45, 0.25 + min(0.20, icir / 10.0)), "rejected_turnover"
+            r = 0.45 + min(0.35, icir / 5.0) + 0.12 + (0.08 if from_repair else 0.08 * max(0.0, 0.70 - mc) / 0.70)
+            return min(1.0, r), "ok"
+
         for bt in bts:
             m = bt["metrics"]
             d = bt["diagnosis"]
-            icir = abs(float(m["icir"]))
-            mc = float(d["max_corr"])
-            to = float(m["turnover"])
-            r = 0.20 + min(0.35, icir / 6.0) + (0.25 if mc < 0.70 else 0.0) + (0.20 if to <= 0.65 else 0.0)
-            r -= 0.30 * max(0.0, mc - 0.70) + 0.20 * max(0.0, to - 0.65)
+            r, ft = _score_cand(abs(float(m["icir"])), float(d["max_corr"]), float(m["turnover"]), from_repair=False)
             if r > best_r:
-                best_r = r
-                if mc >= 0.70:
-                    fail_tag = "correlation_repair"
-                elif to > 0.65:
-                    fail_tag = "rejected_turnover"
-                else:
-                    fail_tag = "ok"
-        if any(bool((rp.get("best") or {}).get("rescued")) for rp in reps):
-            best_r = min(1.0, best_r + 0.25)
-            fail_tag = "ok"
+                best_r, fail_tag = r, ft
+
+        for rp in reps:
+            b = rp.get("best") or {}
+            if b:
+                r, ft = _score_cand(
+                    abs(float(b.get("icir", 0.0))),
+                    float(b.get("max_corr_to_pool", 1.0)),
+                    float(b.get("turnover", 1.0)),
+                    from_repair=True,
+                )
+                if r > best_r:
+                    best_r, fail_tag = r, ft
+
         return round(max(0.0, min(1.0, best_r)), 4), fail_tag
 
     audit = evaluate_hard_agent_episode(ep, spec, panel)
@@ -362,8 +372,8 @@ def run_multi_round_rsi_grpo(
     for r in range(1, rsi_rounds + 1):
         t_r0 = time.perf_counter()
         is_dates = list(is_panel.dates[75:])
-        # Round-specific mixed hard tasks (seed shifts per round for genuine multi-round exploration!)
-        r_tasks = build_hard_agent_suite(is_panel, dates_pool=is_dates, n_implicit_rec=4, n_adversarial=4, n_multihop=4, seed=500 + r * 37) + build_crowded_pool_factor_suite(n_tasks=8)
+        # Round-specific mixed hard tasks (prioritize crowded-pool wall breaking + hard-agent pass^3 stability!)
+        r_tasks = build_crowded_pool_factor_suite(n_tasks=10) + build_hard_agent_suite(is_panel, dates_pool=is_dates, n_implicit_rec=4, n_adversarial=3, n_multihop=3, seed=500 + r * 37)
         updates_done = 0
         total_groups = 0
         failure_counts: Dict[str, int] = {}
@@ -392,7 +402,7 @@ def run_multi_round_rsi_grpo(
                     policy,
                     task_type=spec["task_type"],
                     use_skills=True,
-                    temperature=0.75,
+                    temperature=0.85,
                     capture_logps=True,
                     record_trace=False,
                     update_skill_stats=True,  # Real online Empirical-Bayes skill reliability tracking!
@@ -405,6 +415,16 @@ def run_multi_round_rsi_grpo(
                     for bt in ep.artifacts.get("backtests") or []:
                         if bt["diagnosis"]["stage"] == "qualified":
                             good_factors.append(bt)
+                    for rp in ep.artifacts.get("repairs") or []:
+                        b = rp.get("best") or {}
+                        if b.get("rescued") and b.get("expression"):
+                            good_factors.append(
+                                {
+                                    "factor_id": rp.get("rescued_factor_id", "repaired"),
+                                    "expression": b["expression"],
+                                    "metrics": {"icir": b.get("icir", 0.0)},
+                                }
+                            )
 
             rewards = np.asarray([x for _, x in group_eps], dtype=np.float64)
             std_r = float(np.std(rewards))
@@ -756,8 +776,8 @@ def main() -> None:
     table2_rows: List[Dict[str, Any]] = []
     if args.resume and report_path.exists():
         prev = json.loads(report_path.read_text(encoding="utf-8"))
-        table1_rows = list(prev.get("table1_hard_agent_oos24") or [])
-        table2_rows = list(prev.get("table2_crowded_pool_oos12") or [])
+        table1_rows = list(prev.get("table1_hard_agent_oos18") or prev.get("table1_hard_agent_oos24") or [])
+        table2_rows = list(prev.get("table2_crowded_pool_oos10") or prev.get("table2_crowded_pool_oos12") or [])
         print(
             f"[RESUME] Loaded existing Table1={[r['method'] for r in table1_rows]} Table2={[r['method'] for r in table2_rows]}",
             flush=True,
@@ -773,8 +793,8 @@ def main() -> None:
                 "val": [str(val_dates[0]), str(val_dates[-1]), len(val_dates)],
                 "oos": [str(oos_dates[0]), str(oos_dates[-1]), len(oos_dates)],
             },
-            "table1_hard_agent_oos24": table1_rows,
-            "table2_crowded_pool_oos12": table2_rows,
+            "table1_hard_agent_oos18": table1_rows,
+            "table2_crowded_pool_oos10": table2_rows,
             "rsi_evolution": rsi_info or {},
         }
         report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -940,13 +960,18 @@ def main() -> None:
     sft_stats = run_sft_training(pol, hard_sft_examples, epochs=2, lr=1.0e-4, grad_accum=4, out_dir=hard_sft_dir)
     print(f"[HARD-SFT DONE] {json.dumps(sft_stats)}", flush=True)
 
-    # Evaluate AlphaForge-HardSFT (before Multi-Round RSI GRPO)
-    t1_sft, t2_sft = _run_alphaforge_eval(
-        pol, panel, is_panel, oos_panel, skills, hard_oos_tasks, crowd_oos_tasks, cached_crowded_bts, bt_cfg, pool_is_rets, "AlphaForge-SFT + SkillHarness"
-    )
-    table1_rows.append(t1_sft)
-    table2_rows.append(t2_sft)
-    _save_partial({"hard_sft_stats": sft_stats})
+    # Evaluate AlphaForge-HardSFT only if not already recorded in --resume report.
+    if "AlphaForge-SFT + SkillHarness" not in done_t1 or "AlphaForge-SFT + SkillHarness" not in done_t2:
+        t1_sft, t2_sft = _run_alphaforge_eval(
+            pol, panel, is_panel, oos_panel, skills, hard_oos_tasks, crowd_oos_tasks, cached_crowded_bts, bt_cfg, pool_is_rets, "AlphaForge-SFT + SkillHarness"
+        )
+        if "AlphaForge-SFT + SkillHarness" not in done_t1:
+            table1_rows.append(t1_sft)
+        if "AlphaForge-SFT + SkillHarness" not in done_t2:
+            table2_rows.append(t2_sft)
+        _save_partial({"hard_sft_stats": sft_stats})
+    else:
+        print("[RESUME] Skipping AlphaForge-SFT + SkillHarness eval (already saved in report).", flush=True)
 
     # Multi-Round RSI (Round 1 -> Round 2)
     rsi_dir = out_root / "rsi_grpo_lora"

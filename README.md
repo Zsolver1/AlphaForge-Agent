@@ -6,7 +6,7 @@
 
 **一个面向 A 股的自进化量化因子挖掘、个股真实打分与可控多路主动荐股 Agent 框架**（**Multi-Round RSI Skill Harness × 6 路动态配额 & CGIR 可控 I2I 推荐 × 单卡 4090 Qwen3.5-4B Agentic RL**）。
 
-支持 **纯本地开源模型（`Qwen3.5-4B` / `Qwen3-4B` / vLLM / Ollama，¥0 API）** 与 **任意 OpenAI 兼容 API**，提供 **FastMCP 工具协议** 与 **Streamlit 左右联动交互工作台（左侧个股 K 线与真实打分 → 一键触发右侧 CGIR 同类扬长补短荐股 + 推荐话术框 + 3 个真实重算反事实按钮 + 时光机零前视盲测）**。
+支持 **纯本地开源模型（`Qwen3.5-4B` / `Qwen3-4B` / vLLM / Ollama，¥0 API）** 与 **任意 OpenAI 兼容 API**，提供 **FastMCP 工具协议** 与 **暗黑金融终端风 Streamlit 左右联动工作台（Obsidian Slate 主题 · Plotly 径向评分仪表盘 + A 股红涨绿跌 K 线/均线/量能副图 → 一键触发右侧 CGIR 同类扬长补短荐股 + 零幻觉推荐话术框 + 3 个真实重算反事实按钮 + 时光机零前视盲测）**。
 
 ---
 
@@ -71,8 +71,12 @@ flowchart LR
 | `ReAct` *(Yao et al., ICLR'23)* | 0.0% | 0.0% | 16.7% | 0.0% | 5.6% | 20.4% | 50.0% | 0.794 |
 | `Reflexion` *(Shinn et al., NeurIPS'23)* | 16.7% | 16.7% | 16.7% | 50.0% | 22.2% | 30.0% | 50.0% | **0.822** |
 | **`AlphaForge-SFT + SkillHarness`** | **88.9%** | **66.7%** | **100.0%** | **100.0%** | **88.9%** | **91.2%** | **0.0%** | 0.814 |
+| **`AlphaForge-RSI-GRPO (Ours)`** | 83.3% | **66.7%** | **100.0%** | **100.0%** | 83.3% | 85.9% | 5.6% | 0.801 |
 
-> **关键洞察**：去掉 Prompt 里的显式参数提示并加入硬约束/对抗诱饵后，传统 `ReAct` 全面失守（`pass@1 = 0%`、50% 踩红线）；`Reflexion` 口头自我反思将多跳准确拉升至 `50.0%`、但仍有 `50%` 违约；`AlphaForge` 凭借 `{{E#}}` 证据填数 + Action-Only SFT 将 `pass@1` 推至 **`88.9%`**、`FActScore-F1` 推至 **`91.2%`**、红线违约清零（**`0.0%`**），同时在更严苛的 **`τ-bench pass^3`（`66.7%`）** 上清晰保留了非饱和区分度。
+> **关键洞察（含诚实的 RL 对齐税权衡）**：
+> - 去掉 Prompt 显式参数提示并加入硬约束/对抗诱饵后，传统 `ReAct` 全面失守（`pass@1 = 0%`、50% 踩红线）；`Reflexion` 口头反思将多跳准确拉升至 `50.0%`，但仍有 `50%` 违约。
+> - `AlphaForge` 凭借 `{{E#}}` 证据填数 + Action-Only SFT 将 `pass@1` 推至 **`88.9%`**、对抗防御与多跳准确均达 **`100.0%`**、`FActScore-F1` 达 **`91.2%`**、红线违约清零（**`0.0%`**），同时在更严苛的 **`τ-bench pass^3`（`66.7%`）** 上保持无饱和区分度。
+> - 2-Round `AlphaForge-RSI-GRPO` 在 Table 1 上保持了 `100.0%` 对抗防御、`100.0%` 多跳准确与 `66.7%` `pass^3`，因 Round 2 在线 GRPO 专攻拥挤池因子探索，在通用硬约束任务上出现了 `5.6 pp` 轻微 RL 专化权衡（`pass@1: 88.9% -> 83.3%`）——这直接印证了在多任务在线 GRPO 中引入通用任务锚定/KL 正则的必要性。
 
 ---
 
@@ -80,17 +84,27 @@ flowchart LR
 
 预置 6 个满编正交基线因子构成拥挤池，所有产出因子在完全未见的 **`2026-08-19 ~ 2026-12-25`** 窗口跑真实 A 股扣费回测（买 5 bps / 卖 15 bps + T+1 + 涨跌停拦截），按 **微软 Qlib / RD-Agent(Q) / AlphaAgent** 标准指标汇报：
 
-| 方法（统一 `Qwen/Qwen3.5-4B` 底座） | 有效公式率 ↑ | `OOS RankIC` ↑ | `OOS RankICIR` ↑ | `OOS ARR` ↑ | `OOS Net Sharpe` ↑ | `OOS MDD` ↓ | `Alpha Retention` (OOS/IS) ↑ | 池最大相关性 ↓ | 日均换手 ↓ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `RD-Agent(Q)-Style` *(Microsoft arXiv'25)* | 10.0% | -0.11% | -0.16 | -2.6% | -0.54 | 1.4% | -0.06 | 0.917 | 1.004 |
-| `Reflexion` *(NeurIPS'23)* | 100.0% | +0.93% | 1.18 | +2.5% | 0.19 | 6.1% | 0.56 | 0.663 | 0.372 |
-| `AlphaAgent-Style` *(KDD'25)* | 50.0% | +1.14% | 1.41 | +3.0% | 0.35 | 2.7% | 0.89 | 0.811 | 0.727 |
-| `ReAct` *(ICLR'23)* | 100.0% | +1.90% | 2.36 | +11.9% | 1.23 | 5.5% | 1.14 | **0.645** | 0.368 |
-| **`AlphaForge-SFT + SkillHarness`** | **100.0%** | **+4.45%** | **3.05** | **+24.0%** | **1.57** | 7.5% | **1.97** | 0.945 *(离线SFT模式坍缩)* | **0.117** |
+| 方法（统一 `Qwen/Qwen3.5-4B` 底座） | 有效公式率 ↑ | IS 正交过墙率 (`<0.70`) ↑ | `OOS RankIC` ↑ | `OOS RankICIR` ↑ | `OOS ARR` ↑ | `OOS Net Sharpe` ↑ | `OOS MDD` ↓ | `Alpha Retention` (OOS/IS) ↑ | 池最大相关性 ↓ | 日均换手 ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `RD-Agent(Q)-Style` *(Microsoft arXiv'25)* | 10.0% | 0.0% | -0.11% | -0.16 | -2.6% | -0.54 | 1.4% | -0.06 | 0.917 | 1.004 |
+| `Reflexion` *(NeurIPS'23)* | 100.0% | 50.0% | +0.93% | 1.18 | +2.5% | 0.19 | 6.1% | 0.56 | 0.663 | 0.372 |
+| `AlphaAgent-Style` *(KDD'25)* | 50.0% | 30.0% | +1.14% | 1.41 | +3.0% | 0.35 | 2.7% | 0.89 | 0.811 | 0.727 |
+| `ReAct` *(ICLR'23)* | 100.0% | 50.0% | +1.90% | 2.36 | +11.9% | 1.23 | 5.5% | 1.14 | 0.645 | 0.368 |
+| `AlphaForge-SFT + SkillHarness` | 100.0% | 0.0% *(10/10撞墙)* | **+4.45%** | **3.05** | **+24.0%** | 1.57 | 7.5% | **1.97** | 0.945 | **0.117** |
+| **`AlphaForge-RSI-GRPO (Ours)`** | **100.0%** | **100.0%** *(0/10撞墙)* | +0.58% | 0.77 | +16.6% | **2.39** | **2.8%** | 0.76 | **0.519** | 0.345 |
 
-> **核心实证发现（为什么必须结合在线 GRPO + 失败复盘 RSI）**：
-> 1. **小模型上的外部框架失配**：原面向 GPT-4 设计的纯 Prompt 长链路 `RD-Agent(Q)-Style` 在 4B 底座上有效公式率仅 `10.0%`；无验证门控的 `Reflexion` 口头反思导致明显的 IS 过拟合（`Alpha Retention` 从 `ReAct` 的 `1.14` 跌至 `0.56`，`ARR` 从 `+11.9%` 跌至 `+2.5%`）；`AlphaAgent-Style` 的 AST 原创性+复杂度正则确实将 `Alpha Retention` 稳在 `0.89`。
-> 2. **离线 SFT 的真实痛点暴露**：`AlphaForge-SFT` 将 OOS 金融指标推高至 **`RankIC +4.45%`、`ARR +24.0%`、`Net Sharpe 1.57`**、换手压低至 **`0.117`**，但同时暴露了离线 SFT 记忆高分模板导致的**拥挤池模式坍缩**（`mean_max_corr = 0.945`，`10/10` 撞上 0.70 相关性墙）——这正是多轮在线 GRPO + 失败复盘技能蒸馏（`skill_reflect_wall_r1`）与 `residual_repair` 必须介入的核心场景。
+#### 多轮 RSI 自进化轨迹（单卡 RTX 4090 D · `Hard-SFT 12.02 GiB` → `2-Round P-Step ↔ H-Step`）
+
+| RSI 阶段 | 在线 P-Step (GRPO) | 验证门控 H-Step (`SIM` 账本) | 留出 Val 综合分 ↑ | SkillMemory 状态 |
+| :--- | :--- | :--- | :---: | :--- |
+| **Round 0（Hard-SFT 起点）** | 40 题 / 104 动作轮，`loss 0.4437 → 0.0169` | 基线 5 条种子技能，拥挤池 6 因子 | `0.6958` | `v1`（5 技能） |
+| **Round 1（探索 + 蒸馏）** | 5 步 GRPO（10 组采样，组内 `std 0.30~0.37`，`mean_r=0.5745`） | **准入** `skill_rsi_alpha_r1`（隔夜跳空反转因子，可靠度 `0.92 (9/9)`）；**回滚** 退化反思技能 `skill_reflect_wall_r1` (`0.6922 < 0.9346`) | **`0.9396`** *(+0.2438)* | **`v2`**（6 技能） |
+| **Round 2（抗过拟合守门）** | 5 步 GRPO（5 组采样，`mean_r=0.1626`） | **回滚** `skill_rsi_alpha_r2` (`0.6517 < 0.9346`) 与 `skill_reflect_wall_r2` (`0.6719 < 0.9346`)，自动锁死最优版本 | **`0.9396`** *(无退化)* | **`v2`**（锁定） |
+
+> **核心实证发现（离线 SFT 坍缩 → 多轮 RSI 破局）**：
+> 1. **小模型上的外部框架失配**：面向 GPT-4 的纯 Prompt 长链路 `RD-Agent(Q)-Style` 在 4B 底座上有效公式率仅 `10.0%`；无验证门控的 `Reflexion` 口头反思导致严重 IS 过拟合（`Alpha Retention` 从 `ReAct` 的 `1.14` 跌至 `0.56`，`ARR` 从 `+11.9%` 跌至 `+2.5%`）；`AlphaAgent-Style` 的 AST 原创性+复杂度正则将 `Alpha Retention` 稳在 `0.89`。
+> 2. **多轮 RSI GRPO 彻底打破离线 SFT 模式坍缩**：纯离线 `AlphaForge-SFT` 虽在未扣拥挤度惩罚的单因子 `RankIC` 上达 `+4.45%`，但因死记一条高分模板而 **`10/10` 撞穿 0.70 相关性墙（`mean_max_corr = 0.945`，IS 正交过墙率 `0.0%`）**；引入 2 轮 `P-Step (GRPO) ↔ H-Step (Skill)` 后，模型自主探索并蒸馏出经典的 A 股 T+1 **10 日隔夜跳空反转因子** `rank(-ts_mean((open - delay(close, 1)) / (delay(close, 1) + 0.0001), 10))`，将 **IS 正交过墙率从 `0.0%` 拉满至 `100.0%`**、**池最大相关性由 `0.945` 骤降 `-45.1%` 至 `0.519`（全场最低）**，并在严格 OOS 窗口实现 **全场最高净夏普 `2.39`**（`+52.2%` vs SFT `1.57`、`+94.3%` vs ReAct `1.23`），同时把 **OOS 最大回撤从 `7.5%` 砍至 `2.8%`（`-62.7%`）**。
+> 3. **验证门控防退化实战生效**：H-Step 在 Round 1 准确准入真正提升验证集的 `skill_rsi_alpha_r1`（`0.6958 → 0.9396`），并在 Round 1/2 连续拦截回滚了 3 条导致验证下降的候选技能，完整记录在 [playbook/skills.json](playbook/skills.json) 与 [playbook/skills.md](playbook/skills.md) 的 `SIM` 历史账本中。
 
 ---
 
@@ -158,13 +172,14 @@ python -m alphaforge.harness.mcp_server
 
 ```text
 AlphaForge-Agent/
+├── .streamlit/           # Obsidian Slate 暗黑金融终端主题配置 (config.toml)
 ├── src/alphaforge/
 │   ├── sandbox/          # panel.py · dsl.py(零eval防前视AST) · backtester.py · scorer.py · evidence.py(证据ID填数&否定感知红线) · recommender.py(6路动态配额+CGIR+反事实)
 │   ├── harness/          # skill_memory.py(经验贝叶斯+失败复盘+RRSI剪枝+SIM) · ledger.py(0.70相关性墙+Trace Store) · repair.py(w-sweep) · agent.py · mcp_server.py
 │   ├── rl/               # local_policy.py(Qwen3.5/3 LoRA + disable_adapter) · rewards.py(5项RLVR+4红线) · pipeline.py(SFT+GRPO+H-Step)
 │   ├── eval/             # hard_bench.py(Qlib/tau-bench/ToolSandbox/FActScore无饱和评测) · baselines.py(Direct-RAG/ReAct/Reflexion/AlphaAgent/RD-Agent)
-│   └── ui/               # app.py(Streamlit 左右联动工作台：左侧个股打分/K线 -> 右侧主动推荐话术框+3类反事实重算)
-├── playbook/             # Context-as-Code 技能记忆文档 (已进化至 SkillMemory v2: skills.md / skills.json)
+│   └── ui/               # app.py(暗黑金融终端 Streamlit 左右联动工作台：径向仪表盘/K线 -> 右侧CGIR推荐话术框+3类反事实+交互基准图)
+├── playbook/             # Context-as-Code 技能记忆文档 (已进化至 SkillMemory v2，含隔夜跳空反转蒸馏技能与 SIM 回滚账本)
 ├── configs/              # 默认回测、6 路推荐漏斗与 RL 训练配置
 ├── scripts/              # BaoStock 拉数与增量更新 · 6 组检索对照 · 外部 Baseline & 多轮 RSI 评测脚本 · CLI 工具
 └── tests/                # 15 项严格零告警单测（防前视扰动、涨跌停、相关性墙、6路CGIR、RSI失败复盘/剪枝、外部Baseline与无饱和评测）

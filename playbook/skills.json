@@ -15,8 +15,8 @@
         "cost"
       ],
       "version": 1,
-      "uses": 0,
-      "successes": 0,
+      "uses": 60,
+      "successes": 57,
       "origin": "seed"
     },
     {
@@ -33,8 +33,8 @@
         "industry"
       ],
       "version": 1,
-      "uses": 0,
-      "successes": 0,
+      "uses": 52,
+      "successes": 49,
       "origin": "seed"
     },
     {
@@ -96,30 +96,48 @@
       "origin": "seed"
     },
     {
-      "skill_id": "skill_grpo_distilled_alpha",
-      "title": "GRPO 进化验证高 ICIR 模板",
+      "skill_id": "skill_rsi_alpha_r1",
+      "title": "RSI Round-1 进化验证正交因子模板",
       "task_type": "forge_factor",
-      "trigger": "探索新的低相关 A 股量价/估值因子时",
-      "guidance": "参考 RL 在线探索验证通过的低相关模式，控制换手率与复杂度并核验 max_corr < 0.70。",
-      "example_dsl": "rank(-ts_mean(turnover, 5) / (ts_mean(turnover, 20) + 0.0001))",
+      "trigger": "拥挤因子池下挖掘低相关高 ICIR 新因子时",
+      "guidance": "优先采用跨族特征（非流动性/振幅/估值/换手比）并核验 max_corr < 0.70 与日换手 <= 0.45。",
+      "example_dsl": "rank(-ts_mean((open - delay(close, 1)) / (delay(close, 1) + 0.0001), 10))",
       "tags": [
-        "grpo",
-        "distilled",
+        "rsi",
+        "round1",
         "orthogonal"
       ],
       "version": 2,
-      "uses": 1,
-      "successes": 1,
+      "uses": 9,
+      "successes": 9,
       "origin": "distilled_h_step"
     }
   ],
   "history": [
     {
-      "skill_id": "skill_grpo_distilled_alpha",
+      "skill_id": "skill_rsi_alpha_r1",
       "action": "admit",
       "version": 2,
-      "val_before": 0.9838,
-      "val_after": 1.0
+      "val_before": 0.6958,
+      "val_after": 0.9396
+    },
+    {
+      "skill_id": "skill_reflect_wall_r1",
+      "action": "rollback",
+      "val_before": 0.9396,
+      "val_after": 0.6922
+    },
+    {
+      "skill_id": "skill_rsi_alpha_r2",
+      "action": "rollback",
+      "val_before": 0.9396,
+      "val_after": 0.6517
+    },
+    {
+      "skill_id": "skill_reflect_wall_r2",
+      "action": "rollback",
+      "val_before": 0.9396,
+      "val_after": 0.6719
     }
   ]
 }

@@ -1,16 +1,18 @@
-"""Left-Right Linked Streamlit Cockpit: Grounded Stock Scorer <-> 6-Channel CGIR Active Recommender + Counterfactuals."""
+"""AlphaForge-Agent Modern Fintech Cockpit: Left-Right Linked Stock Scorer <-> 6-Channel CGIR Recommender + Factor Forge."""
 
 from __future__ import annotations
 
+import html
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 
 from alphaforge.harness import (
     AlphaForgeAgent,
@@ -34,7 +36,330 @@ from alphaforge.sandbox import (
     score_stock,
 )
 
-st.set_page_config(page_title="AlphaForge-Agent Cockpit", page_icon="📈", layout="wide")
+st.set_page_config(
+    page_title="AlphaForge-Agent | A-Share Quant & RecSys Cockpit",
+    page_icon="◆",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+PLOTLY_BASE_LAYOUT: Dict[str, Any] = {
+    "paper_bgcolor": "rgba(18, 24, 38, 0.0)",
+    "plot_bgcolor": "rgba(11, 15, 25, 0.45)",
+    "font": {"color": "#CBD5E1", "family": "Inter, -apple-system, BlinkMacSystemFont, 'Noto Sans SC', sans-serif", "size": 12},
+    "xaxis": {"gridcolor": "rgba(148, 163, 184, 0.10)", "zerolinecolor": "rgba(148, 163, 184, 0.18)"},
+    "yaxis": {"gridcolor": "rgba(148, 163, 184, 0.10)", "zerolinecolor": "rgba(148, 163, 184, 0.18)"},
+}
+
+STYLE_LABELS: Dict[str, str] = {
+    "defensive_value": "稳健低波高股息 (defensive_value)",
+    "balanced": "均衡配置 (balanced)",
+    "low_vol": "极致低波防守 (low_vol)",
+    "short_reversal": "短线超跌反转 (short_reversal)",
+    "momentum": "量价趋势动量 (momentum)",
+}
+
+CHANNEL_SHORT: Dict[str, str] = {
+    "ch_factor_composite": "综合因子",
+    "ch_style_value": "估值红利",
+    "ch_style_reversal": "短线反转",
+    "ch_style_lowvol": "低波防御",
+    "ch_style_pv_liq": "量价流动",
+    "ch_cgir_i2i": "CGIR 互补",
+}
+
+
+def inject_custom_css() -> None:
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+        html, body, [class*="css"] {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+            font-variant-numeric: tabular-nums;
+        }
+        .block-container {
+            padding-top: 1.25rem;
+            padding-bottom: 2.5rem;
+            max-width: 1520px;
+        }
+        /* Hide default Streamlit chrome clutter */
+        #MainMenu {visibility: hidden;}
+        footer {visibility: hidden;}
+        header[data-testid="stHeader"] {background: rgba(11, 15, 25, 0.85); backdrop-filter: blur(10px);}
+
+        /* Sidebar polish */
+        section[data-testid="stSidebar"] {
+            background: linear-gradient(180deg, #0E1422 0%, #090D16 100%);
+            border-right: 1px solid rgba(56, 189, 248, 0.12);
+        }
+
+        /* Top Hero Banner */
+        .af-hero {
+            background: radial-gradient(circle at 12% 20%, rgba(56, 189, 248, 0.18), transparent 45%),
+                        radial-gradient(circle at 88% 80%, rgba(99, 102, 241, 0.16), transparent 48%),
+                        linear-gradient(135deg, #111827 0%, #0F172A 100%);
+            border: 1px solid rgba(56, 189, 248, 0.24);
+            border-radius: 16px;
+            padding: 1.25rem 1.6rem;
+            margin-bottom: 1.15rem;
+            box-shadow: 0 12px 32px rgba(2, 6, 23, 0.55);
+        }
+        .af-hero-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+        }
+        .af-hero-title {
+            font-size: 1.55rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            background: linear-gradient(90deg, #F8FAFC 0%, #7DD3FC 55%, #A5B4FC 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin: 0;
+        }
+        .af-hero-sub {
+            color: #94A3B8;
+            font-size: 0.88rem;
+            margin-top: 0.28rem;
+        }
+        .af-pill-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.45rem;
+        }
+        .af-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            padding: 0.28rem 0.7rem;
+            border-radius: 999px;
+            font-size: 0.76rem;
+            font-weight: 500;
+            background: rgba(30, 41, 59, 0.85);
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            color: #E2E8F0;
+        }
+        .af-pill-cyan {
+            background: rgba(14, 165, 233, 0.14);
+            border-color: rgba(56, 189, 248, 0.38);
+            color: #7DD3FC;
+        }
+        .af-pill-emerald {
+            background: rgba(16, 185, 129, 0.14);
+            border-color: rgba(52, 211, 153, 0.36);
+            color: #6EE7B7;
+        }
+        .af-pill-amber {
+            background: rgba(245, 158, 11, 0.14);
+            border-color: rgba(251, 191, 36, 0.38);
+            color: #FCD34D;
+        }
+        .af-pill-rose {
+            background: rgba(244, 63, 94, 0.14);
+            border-color: rgba(251, 113, 133, 0.38);
+            color: #FDA4AF;
+        }
+
+        /* Section Surface Card */
+        .af-section-hdr {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding-bottom: 0.5rem;
+            margin-bottom: 0.8rem;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+        }
+        .af-section-title {
+            font-size: 1.06rem;
+            font-weight: 600;
+            color: #F1F5F9;
+            margin: 0;
+        }
+        .af-section-tag {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.72rem;
+            color: #38BDF8;
+            background: rgba(56, 189, 248, 0.10);
+            border: 1px solid rgba(56, 189, 248, 0.25);
+            padding: 0.16rem 0.55rem;
+            border-radius: 6px;
+        }
+
+        /* KPI Stat Cards */
+        .af-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 0.65rem;
+            margin: 0.65rem 0 0.9rem 0;
+        }
+        .af-kpi-grid-3 {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+        .af-kpi-card {
+            background: linear-gradient(160deg, rgba(22, 30, 46, 0.92), rgba(15, 23, 42, 0.88));
+            border: 1px solid rgba(148, 163, 184, 0.15);
+            border-top: 2px solid rgba(56, 189, 248, 0.55);
+            border-radius: 12px;
+            padding: 0.78rem 0.92rem;
+        }
+        .af-kpi-label {
+            font-size: 0.74rem;
+            color: #94A3B8;
+            margin-bottom: 0.22rem;
+        }
+        .af-kpi-val {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 1.28rem;
+            font-weight: 700;
+            color: #F8FAFC;
+            line-height: 1.2;
+        }
+        .af-kpi-sub {
+            font-size: 0.73rem;
+            color: #64748B;
+            margin-top: 0.2rem;
+        }
+        .af-up { color: #FB7185 !important; }     /* A-share Red = Up */
+        .af-down { color: #34D399 !important; }   /* A-share Green = Down */
+        .af-cyan { color: #38BDF8 !important; }
+
+        /* Grounded Pitch Card */
+        .af-pitch-box {
+            background: linear-gradient(145deg, rgba(15, 23, 42, 0.96), rgba(17, 24, 39, 0.92));
+            border: 1px solid rgba(56, 189, 248, 0.32);
+            border-left: 4px solid #38BDF8;
+            border-radius: 12px;
+            padding: 1.0rem 1.15rem;
+            margin: 0.6rem 0 0.85rem 0;
+            box-shadow: 0 8px 24px rgba(2, 6, 23, 0.4);
+        }
+        .af-pitch-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 0.55rem;
+        }
+        .af-pitch-title {
+            font-size: 0.90rem;
+            font-weight: 600;
+            color: #7DD3FC;
+        }
+        .af-pitch-body {
+            font-size: 0.84rem;
+            line-height: 1.68;
+            color: #E2E8F0;
+            white-space: pre-wrap;
+        }
+
+        /* Recommended Stock Cards */
+        .af-stock-card {
+            background: linear-gradient(135deg, rgba(20, 27, 45, 0.92), rgba(15, 23, 42, 0.86));
+            border: 1px solid rgba(148, 163, 184, 0.16);
+            border-radius: 12px;
+            padding: 0.82rem 1.0rem;
+            margin-bottom: 0.58rem;
+            transition: border-color 0.15s ease;
+        }
+        .af-stock-card:hover {
+            border-color: rgba(56, 189, 248, 0.45);
+        }
+        .af-stock-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.6rem;
+            flex-wrap: wrap;
+        }
+        .af-rank-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 24px;
+            height: 24px;
+            border-radius: 7px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.78rem;
+            font-weight: 700;
+            background: linear-gradient(135deg, #0284C7, #6366F1);
+            color: #FFFFFF;
+            margin-right: 0.45rem;
+        }
+        .af-rank-1 { background: linear-gradient(135deg, #F59E0B, #EA580C); }
+        .af-stock-name {
+            font-size: 0.98rem;
+            font-weight: 600;
+            color: #F8FAFC;
+        }
+        .af-stock-code {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.80rem;
+            color: #94A3B8;
+            margin-left: 0.35rem;
+        }
+        .af-score-bar-wrap {
+            width: 100%;
+            height: 6px;
+            border-radius: 999px;
+            background: rgba(148, 163, 184, 0.16);
+            margin: 0.48rem 0 0.45rem 0;
+            overflow: hidden;
+        }
+        .af-score-bar-fill {
+            height: 100%;
+            border-radius: 999px;
+            background: linear-gradient(90deg, #0EA5E9 0%, #38BDF8 55%, #818CF8 100%);
+        }
+        .af-stock-meta {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 0.4rem;
+            font-size: 0.76rem;
+            color: #94A3B8;
+        }
+        .af-chip {
+            padding: 0.12rem 0.48rem;
+            border-radius: 5px;
+            font-size: 0.72rem;
+            background: rgba(51, 65, 85, 0.65);
+            color: #CBD5E1;
+            border: 1px solid rgba(148, 163, 184, 0.15);
+        }
+        .af-chip-cgir {
+            background: rgba(99, 102, 241, 0.18);
+            border-color: rgba(129, 140, 248, 0.45);
+            color: #C7D2FE;
+        }
+
+        /* Skill Memory Cards */
+        .af-skill-card {
+            background: rgba(18, 24, 38, 0.88);
+            border: 1px solid rgba(148, 163, 184, 0.16);
+            border-left: 3px solid #6366F1;
+            border-radius: 11px;
+            padding: 0.9rem 1.05rem;
+            margin-bottom: 0.65rem;
+        }
+        .af-skill-card-evolved {
+            border-left-color: #10B981;
+            background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(18, 24, 38, 0.92));
+        }
+
+        /* Tabs polish */
+        button[data-baseweb="tab"] {
+            font-weight: 600 !important;
+            padding: 0.55rem 1.05rem !important;
+            border-radius: 8px 8px 0 0 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 @st.cache_resource
@@ -56,11 +381,156 @@ def _optional_llm_backend(base_url: str, api_key: str, model: str) -> Optional[O
         return None
 
 
+def _kpi_card_html(label: str, value: str, sub: str = "", val_class: str = "") -> str:
+    return (
+        f'<div class="af-kpi-card">'
+        f'<div class="af-kpi-label">{html.escape(label)}</div>'
+        f'<div class="af-kpi-val {val_class}">{html.escape(value)}</div>'
+        f'<div class="af-kpi-sub">{html.escape(sub)}</div>'
+        f"</div>"
+    )
+
+
+def _build_score_gauge(score: float, lo: float, hi: float, name: str, ts_code: str) -> go.Figure:
+    bar_color = "#FB7185" if score >= 72 else ("#38BDF8" if score >= 45 else "#34D399")
+    fig = go.Figure(
+        go.Indicator(
+            mode="gauge+number",
+            value=round(score, 1),
+            number={"suffix": " / 100", "font": {"size": 28, "color": "#F8FAFC", "family": "JetBrains Mono"}},
+            title={"text": f"{name} ({ts_code}) · 置信区间 {lo:.1f}~{hi:.1f}", "font": {"size": 12, "color": "#94A3B8"}},
+            gauge={
+                "axis": {"range": [0, 100], "tickwidth": 1, "tickcolor": "#475569", "tickfont": {"size": 10, "color": "#64748B"}},
+                "bar": {"color": bar_color, "thickness": 0.28},
+                "bgcolor": "rgba(15, 23, 42, 0.7)",
+                "borderwidth": 1,
+                "bordercolor": "rgba(148, 163, 184, 0.18)",
+                "steps": [
+                    {"range": [0, 40], "color": "rgba(52, 211, 153, 0.10)"},
+                    {"range": [40, 70], "color": "rgba(56, 189, 248, 0.08)"},
+                    {"range": [70, 100], "color": "rgba(251, 113, 133, 0.12)"},
+                ],
+                "threshold": {"line": {"color": "#FCD34D", "width": 2}, "thickness": 0.75, "value": 50.0},
+            },
+        )
+    )
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        height=205,
+        margin=dict(l=18, r=18, t=34, b=6),
+    )
+    return fig
+
+
+def _build_kline_chart(panel: MarketPanel, ts_code: str, name: str, as_of_global: str) -> go.Figure:
+    s_idx = panel.symbol_index(ts_code)
+    d_idx = panel.date_index(as_of_global)
+    s0 = max(0, d_idx - 59)
+    ds = [f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in panel.dates[s0 : d_idx + 1]]
+    op = panel.fields["raw_open"][s0 : d_idx + 1, s_idx]
+    hi = panel.fields["raw_high"][s0 : d_idx + 1, s_idx]
+    lo = panel.fields["raw_low"][s0 : d_idx + 1, s_idx]
+    cl = panel.fields["raw_close"][s0 : d_idx + 1, s_idx]
+    vol = panel.fields["volume"][s0 : d_idx + 1, s_idx]
+    ma5 = pd.Series(cl).rolling(5, min_periods=1).mean().to_numpy()
+    ma20 = pd.Series(cl).rolling(20, min_periods=1).mean().to_numpy()
+    vol_colors = ["rgba(244, 63, 94, 0.55)" if c >= o else "rgba(16, 185, 129, 0.55)" for o, c in zip(op, cl)]
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.04,
+        row_heights=[0.74, 0.26],
+    )
+    fig.add_trace(
+        go.Candlestick(
+            x=ds,
+            open=op,
+            high=hi,
+            low=lo,
+            close=cl,
+            increasing_line_color="#F43F5E",
+            increasing_fillcolor="#F43F5E",
+            decreasing_line_color="#10B981",
+            decreasing_fillcolor="#10B981",
+            name="K线",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(go.Scatter(x=ds, y=ma5, mode="lines", line=dict(color="#FBBF24", width=1.4), name="MA5"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=ds, y=ma20, mode="lines", line=dict(color="#38BDF8", width=1.4), name="MA20"), row=1, col=1)
+    fig.add_trace(go.Bar(x=ds, y=vol, marker_color=vol_colors, name="成交量", showlegend=False), row=2, col=1)
+
+    fig.update_layout(
+        title=dict(text=f"{name} 近 60 日行情（红涨绿跌 · 物理截断至 {as_of_global}）", font=dict(size=13, color="#E2E8F0")),
+        height=310,
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, font=dict(size=11)),
+        margin=dict(l=10, r=10, t=42, b=10),
+        **PLOTLY_BASE_LAYOUT,
+    )
+    fig.update_xaxes(type="category", nticks=6, gridcolor="rgba(148, 163, 184, 0.08)")
+    fig.update_yaxes(gridcolor="rgba(148, 163, 184, 0.08)")
+    return fig
+
+
+def _render_stock_cards(rec_dict: Dict[str, Any], reveal_h: int) -> None:
+    for item in rec_dict.get("recommendations") or []:
+        rk = int(item["rank"])
+        rk_cls = "af-rank-badge af-rank-1" if rk == 1 else "af-rank-badge"
+        raw_s = float(item["raw_score"])
+        deb_s = float(item["debiased_score"])
+        bar_w = max(4.0, min(100.0, deb_s))
+        ch_chips = "".join(
+            f'<span class="af-chip">{html.escape(CHANNEL_SHORT.get(c, c))}</span>'
+            for c in (item.get("recall_channels") or [])
+        )
+        cgir_chip = ""
+        if item.get("cgir_gain") is not None:
+            cgir_chip = f'<span class="af-chip af-chip-cgir">CGIR短板提升 {item["cgir_gain"]:+.1f}%</span>'
+        tm_chip = ""
+        if reveal_h > 0 and item.get("realized_excess_pct") is not None:
+            ex = float(item["realized_excess_pct"])
+            tm_cls = "af-pill-rose" if ex >= 0 else "af-pill-emerald"
+            tm_chip = f'<span class="af-pill {tm_cls}" style="padding:0.12rem 0.5rem;font-size:0.72rem;">{reveal_h}日超额 {ex:+.2f}%</span>'
+        reasons = " · ".join(item.get("top_reasons") or [])
+        crowd_note = f"（拥挤度扣减 {raw_s - deb_s:.1f}）" if abs(raw_s - deb_s) >= 0.1 else ""
+        st.markdown(
+            f"""
+            <div class="af-stock-card">
+              <div class="af-stock-top">
+                <div>
+                  <span class="{rk_cls}">{rk}</span>
+                  <span class="af-stock-name">{html.escape(str(item['name']))}</span>
+                  <span class="af-stock-code">{html.escape(str(item['ts_code']))}</span>
+                  <span class="af-chip" style="margin-left:0.35rem;">{html.escape(str(item['industry']))}</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:0.55rem;">
+                  {tm_chip}
+                  <span style="font-family:'JetBrains Mono',monospace;font-size:0.84rem;color:#94A3B8;">¥{item['close_price']:.2f}</span>
+                  <span style="font-family:'JetBrains Mono',monospace;font-size:1.02rem;font-weight:700;color:#38BDF8;">{deb_s:.1f} 分</span>
+                </div>
+              </div>
+              <div class="af-score-bar-wrap"><div class="af-score-bar-fill" style="width:{bar_w:.1f}%;"></div></div>
+              <div class="af-stock-meta">
+                {ch_chips}{cgir_chip}
+                <span style="color:#64748B;">最大相关性 {item['max_corr_to_selected']:.3f}{html.escape(crowd_note)}</span>
+              </div>
+              <div style="font-size:0.77rem;color:#CBD5E1;margin-top:0.35rem;">核心依据：{html.escape(reasons)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
 def main() -> None:
-    st.title("AlphaForge-Agent — A 股真实打分 × CGIR 可控荐股 × 自进化因子工作台")
+    inject_custom_css()
 
     with st.sidebar:
-        st.header("行情与模型配置")
+        st.markdown("### ◆ AlphaForge 控制台")
         default_data = (
             "data/processed/ashare_top500.npz"
             if Path("data/processed/ashare_top500.npz").exists()
@@ -68,26 +538,55 @@ def main() -> None:
         )
         data_path = st.text_input("行情快照路径 (.npz / .db)", value=default_data)
         panel = load_market_panel(data_path)
-        st.caption(f"已加载 {panel.n_stocks} 只 A 股 · {panel.n_days} 交易日 ({panel.dates[0]} ~ {panel.dates[-1]})")
+        st.caption(f"标的池：`{panel.n_stocks}` 只 A 股 · `{panel.n_days}` 交易日 (`{panel.dates[0]} ~ {panel.dates[-1]}`)")
 
         as_of_global = st.selectbox(
-            "全局时光机截至日期（物理截断零前视）",
+            "时光机截至日期（零前视截断）",
             list(panel.dates[::-1]),
             index=min(15, panel.n_days - 1),
         )
-        reveal_h = st.selectbox("时光机未来揭晓交易日（0=不剧透）", [0, 5, 10, 20], index=2)
+        reveal_h = st.selectbox("时光机未来揭晓交易日（0=盲测）", [0, 5, 10, 20], index=2)
 
         st.divider()
-        st.subheader("本地大模型连接（可选）")
-        use_llm = st.checkbox("启用本地 Qwen3.5-4B / OpenAI API 对话", value=False)
+        st.markdown("#### 本地模型接入（可选）")
+        use_llm = st.checkbox("启用本地 Qwen3.5-4B / OpenAI API", value=False)
         llm_base = st.text_input("Base URL", value=os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1"))
         llm_model = st.text_input("Model ID", value=os.getenv("ALPHAFORGE_MODEL", "Qwen/Qwen3.5-4B"))
         llm_key = st.text_input("API Key", value=os.getenv("OPENAI_API_KEY", "EMPTY"), type="password")
 
         st.divider()
-        skill_path = Path("runs/alphaforge_qwen35_4b/skill_memory.json")
-        skills = SkillMemory.load(skill_path) if skill_path.exists() else SkillMemory()
-        st.caption(f"SkillMemory 版本: v{skills.version}（{len(skills.skills)} 条技能）")
+        rsi_skill_path = Path("runs/alphaforge_qwen35_4b/skill_memory_rsi.json")
+        v2_skill_path = Path("runs/alphaforge_qwen35_4b/skill_memory.json")
+        pb_skill_path = Path("playbook/skills.json")
+        if rsi_skill_path.exists():
+            skills = SkillMemory.load(rsi_skill_path)
+        elif v2_skill_path.exists():
+            skills = SkillMemory.load(v2_skill_path)
+        elif pb_skill_path.exists():
+            skills = SkillMemory.load(pb_skill_path)
+        else:
+            skills = SkillMemory()
+        st.caption(f"SkillMemory: **v{skills.version}**（`{len(skills.skills)}` 条可进化技能）")
+
+    # Hero Header
+    st.markdown(
+        f"""
+        <div class="af-hero">
+          <div class="af-hero-row">
+            <div>
+              <h1 class="af-hero-title">AlphaForge-Agent Quant & RecSys Cockpit</h1>
+              <div class="af-hero-sub">A 股零前视量化打分 × 6 路动态配额 & CGIR 可控互补荐股 × Multi-Round RSI 因子进化工作台</div>
+            </div>
+            <div class="af-pill-row">
+              <span class="af-pill af-pill-cyan">● {panel.n_stocks} A-Shares · {panel.n_days}D ({panel.dates[0]}~{panel.dates[-1]})</span>
+              <span class="af-pill af-pill-amber">⏱ Time-Machine: {as_of_global}</span>
+              <span class="af-pill af-pill-emerald">✦ SkillMemory v{skills.version} · Qwen3.5-4B</span>
+            </div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     store = AlphaStore("runs/cockpit_ledger.db")
     backend = _optional_llm_backend(llm_base, llm_key, llm_model) if use_llm else None
@@ -99,22 +598,29 @@ def main() -> None:
 
     tab_linked, tab_forge, tab_bench = st.tabs(
         [
-            "🎯 左查股 · 右推荐（左右联动 + 话术框 + 反事实重算）",
-            "⚗️ 离线因子工厂 & 秩空间残差 w-Sweep",
-            "🧠 Skill Memory · 6 路召回对照 & 4B 后训练基准",
+            "左查股 · 右推荐（CGIR 左右联动 & 反事实实验室）",
+            "离线因子工厂 & 秩空间残差 w-Sweep",
+            "RSI Skill Memory & 权威无饱和评测基准",
         ]
     )
 
-    # ------------------------------------------------------------------
+    # ==================================================================
     # Tab 1: Left-Right Linked Stock Scorer <-> Active CGIR Recommender
-    # ------------------------------------------------------------------
+    # ==================================================================
     with tab_linked:
-        left_col, right_col = st.columns([1.05, 1.15], gap="large")
+        left_col, right_col = st.columns([1.02, 1.18], gap="large")
 
         with left_col:
-            st.subheader("🔍 左侧：个股提问与真实打分系统")
-            stock_query = st.text_input("输入股票代码或中文名（如 000001.SZ / 平安银行 / 600519.SH）", value="000001.SZ")
-            ask_q = st.text_input("向本地模型追问（可选）", value=f"{stock_query} 在 {as_of_global} 打几分？有哪些加减分因子？")
+            st.markdown(
+                '<div class="af-section-hdr"><span class="af-section-title">个股量化诊断与打分系统</span>'
+                '<span class="af-section-tag">GROUNDED SCORER</span></div>',
+                unsafe_allow_html=True,
+            )
+            q_col1, q_col2 = st.columns([1.15, 1.0])
+            stock_query = q_col1.text_input("股票代码或中文名", value="000001.SZ", placeholder="如 600519.SH / 贵州茅台 / 平安银行")
+            quick_pick = q_col2.selectbox("快捷切换热门标的", ["(自定义输入)", "600519.SH 贵州茅台", "000001.SZ 平安银行", "300750.SZ 宁德时代", "601318.SH 中国平安", "000858.SZ 五粮液"])
+            if quick_pick != "(自定义输入)":
+                stock_query = quick_pick.split()[0]
 
             try:
                 card = score_stock(
@@ -130,98 +636,93 @@ def main() -> None:
 
             if card is not None:
                 lo, hi = card.score_band
-                k1, k2, k3 = st.columns(3)
-                k1.metric(f"{card.name} ({card.ts_code})", f"{card.score:.1f} / 100", delta=f"区间 {lo}~{hi}")
-                k2.metric("全市场分位", f"Top {100.0 - card.market_percentile:.1f}%")
-                k3.metric(f"{card.industry}", f"第 {card.industry_rank} / {card.industry_total} 名")
+                st.plotly_chart(_build_score_gauge(card.score, lo, hi, card.name, card.ts_code), width="stretch")
+
+                pct_cls = "af-up" if card.pct_chg >= 0 else "af-down"
+                st.markdown(
+                    '<div class="af-kpi-grid af-kpi-grid-3">'
+                    + _kpi_card_html("当日收盘价", f"¥{card.close_price:.2f}", f"涨跌幅 {card.pct_chg:+.2f}%", pct_cls)
+                    + _kpi_card_html("全市场分位", f"Top {100.0 - card.market_percentile:.1f}%", f"有效因子 {card.n_factors_active}/{card.n_factors_total}", "af-cyan")
+                    + _kpi_card_html(f"行业内排名 ({card.industry})", f"#{card.industry_rank} / {card.industry_total}", f"不确定性 ±{card.uncertainty:.1f}")
+                    + "</div>",
+                    unsafe_allow_html=True,
+                )
 
                 if card.risk_flags:
-                    st.warning(f"⚠️ A 股风控标志：`{', '.join(card.risk_flags)}`")
+                    st.warning(f"风控标志触发：`{', '.join(card.risk_flags)}`（请降低看多预期）")
 
                 weak_dim = min(card.contributions, key=lambda c: c.signed_points).category if card.contributions else "volatility"
                 if st.button(
-                    f"➡️ 以「{card.name}」为锚点，右侧启动 CGIR 互补推荐（定向增强短板：{weak_dim}）",
+                    f"→ 锚定「{card.name}」，右侧启动 CGIR 同类扬长补短（增强短板：{weak_dim}）",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     st.session_state["cgir_anchor"] = card.ts_code
                     st.session_state["cgir_dim"] = weak_dim
 
                 if card.time_machine is not None:
                     tm = card.time_machine
-                    st.info(
-                        f"🕒 时光机 {tm.horizon_days} 日揭晓（{tm.entry_date}→{tm.exit_date}）："
-                        f"个股 **{tm.stock_return * 100:+.2f}%** ｜ 相对市场超额 **{tm.excess_vs_market * 100:+.2f}%**"
+                    ex_pct = tm.excess_vs_market * 100.0
+                    st_cls = "af-pill-rose" if ex_pct >= 0 else "af-pill-emerald"
+                    st.markdown(
+                        f'<div class="af-pill {st_cls}" style="width:100%;justify-content:center;padding:0.45rem 0.8rem;margin:0.45rem 0;">'
+                        f'时光机 {tm.horizon_days} 日盲测揭晓（{tm.entry_date} → {tm.exit_date}）：'
+                        f'个股 {tm.stock_return * 100:+.2f}% ｜ 相对市场超额 {ex_pct:+.2f}%</div>',
+                        unsafe_allow_html=True,
                     )
 
-                # Factor attribution bar chart
+                # Factor attribution diverging bar chart
                 cdf = pd.DataFrame(
-                    [
-                        {
-                            "因子": c.name,
-                            "类别": c.category,
-                            "分位(%)": None if c.percentile is None else round(c.percentile * 100.0, 1),
-                            "贡献分": round(c.signed_points, 2),
-                        }
-                        for c in card.contributions
-                    ]
-                )
+                    [{"因子": c.name, "贡献分": round(c.signed_points, 2)} for c in card.contributions]
+                ).sort_values("贡献分")
                 fig_bar = go.Figure(
                     go.Bar(
                         x=cdf["贡献分"],
                         y=cdf["因子"],
                         orientation="h",
-                        marker_color=["#2ca02c" if v >= 0 else "#d62728" for v in cdf["贡献分"]],
+                        text=[f"{v:+.2f}" for v in cdf["贡献分"]],
+                        textposition="outside",
+                        marker=dict(
+                            color=["#F43F5E" if v >= 0 else "#10B981" for v in cdf["贡献分"]],
+                            line=dict(width=0),
+                        ),
                     )
                 )
-                fig_bar.update_layout(title="逐因子得分贡献（相对中性 50 分）", height=260, margin=dict(l=10, r=10, t=35, b=10))
-                st.plotly_chart(fig_bar, use_container_width=True)
-
-                # K-line strictly truncated to as_of_global
-                s_idx = panel.symbol_index(card.ts_code)
-                d_idx = panel.date_index(as_of_global)
-                s0 = max(0, d_idx - 55)
-                ds = panel.dates[s0 : d_idx + 1]
-                fig_k = go.Figure(
-                    data=[
-                        go.Candlestick(
-                            x=ds,
-                            open=panel.fields["raw_open"][s0 : d_idx + 1, s_idx],
-                            high=panel.fields["raw_high"][s0 : d_idx + 1, s_idx],
-                            low=panel.fields["raw_low"][s0 : d_idx + 1, s_idx],
-                            close=panel.fields["raw_close"][s0 : d_idx + 1, s_idx],
-                        )
-                    ]
+                fig_bar.update_layout(
+                    title=dict(text="正交因子加减分归因（相对中性 50 分）", font=dict(size=13, color="#E2E8F0")),
+                    height=245,
+                    margin=dict(l=10, r=36, t=36, b=10),
+                    **PLOTLY_BASE_LAYOUT,
                 )
-                fig_k.update_layout(
-                    title=f"{card.name} 近 55 日 K 线（截至 {as_of_global}，零前视）",
-                    height=260,
-                    xaxis_rangeslider_visible=False,
-                    margin=dict(l=10, r=10, t=35, b=10),
-                )
-                st.plotly_chart(fig_k, use_container_width=True)
+                st.plotly_chart(fig_bar, width="stretch")
 
-                if backend is not None and st.button("🤖 用本地模型生成个股深度解读"):
-                    agent = AlphaForgeAgent(panel, store=store, skill_memory=skills, default_as_of_date=as_of_global)
-                    ep = agent.run_episode(ask_q, backend, task_type="ask_stock", use_skills=True)
-                    st.write(ep.final_answer)
+                # K-line + MA5/MA20 + Volume subplot
+                st.plotly_chart(_build_kline_chart(panel, card.ts_code, card.name, as_of_global), width="stretch")
+
+                if backend is not None:
+                    ask_q = st.text_input("向本地 Qwen3.5-4B 追问该股票", value=f"截至 {as_of_global}，评估 {card.name}（{card.ts_code}）的量化打分、正负因子与风险。")
+                    if st.button("调用本地模型深度解读", width="stretch"):
+                        agent = AlphaForgeAgent(panel, store=store, skill_memory=skills, default_as_of_date=as_of_global)
+                        ep = agent.run_episode(ask_q, backend, task_type="ask_stock", use_skills=True)
+                        st.markdown(f'<div class="af-pitch-box"><div class="af-pitch-body">{html.escape(ep.final_answer)}</div></div>', unsafe_allow_html=True)
 
         with right_col:
-            st.subheader("🎯 右侧：6 路动态召回主动荐股 & 推荐话术框")
-            r1, r2, r3 = st.columns(3)
-            style = r1.selectbox(
-                "推荐风格",
-                ["defensive_value", "balanced", "short_reversal", "low_vol", "momentum"],
-                index=0,
+            st.markdown(
+                '<div class="af-section-hdr"><span class="af-section-title">6 路动态配额主动荐股 & CGIR 推荐话术</span>'
+                '<span class="af-section-tag">6-CH RETRIEVAL + MMR</span></div>',
+                unsafe_allow_html=True,
             )
+            r1, r2, r3 = st.columns([1.45, 0.85, 0.95])
+            style_keys = list(STYLE_LABELS.keys())
+            style = r1.selectbox("推荐风格", style_keys, format_func=lambda k: STYLE_LABELS[k], index=0)
             top_k = r2.slider("Top-K", 3, 8, 5)
-            crowd_alpha = r3.slider("交易拥挤度惩罚", 0.0, 0.4, 0.15, 0.05)
+            crowd_alpha = r3.slider("拥挤度惩罚 α", 0.0, 0.4, 0.15, 0.05)
 
-            r4, r5, r6 = st.columns([1.4, 1.2, 1.0])
-            anchor_in = r4.text_input("CGIR 锚点股（留空=纯风格主动推荐）", value=st.session_state["cgir_anchor"])
+            r4, r5, r6 = st.columns([1.25, 1.15, 0.95])
+            anchor_in = r4.text_input("CGIR 锚点股（留空=全市场风格推荐）", value=st.session_state["cgir_anchor"])
             dim_opts = ["auto", "volatility", "value", "liquidity", "price_volume", "reversal"]
             dim_idx = dim_opts.index(st.session_state["cgir_dim"]) if st.session_state["cgir_dim"] in dim_opts else 0
-            improve_dim_in = r5.selectbox("CGIR 定向增强维", dim_opts, index=dim_idx)
+            improve_dim_in = r5.selectbox("CGIR 定向增强短板", dim_opts, index=dim_idx)
             mmr_lam = r6.slider("MMR 权衡 λ", 0.4, 1.0, 0.72, 0.02)
 
             pref = UserPreference(
@@ -241,85 +742,163 @@ def main() -> None:
             )
             rec_dict = rec.to_dict()
 
-            # Grounded Recommendation Pitch Box (Evidence-ID hydrated, zero hallucination)
+            # Top KPI Summary Strip
+            ild = 1.0 - rec.avg_pairwise_corr
+            if rec.portfolio_excess_return is not None:
+                ex_p = rec.portfolio_excess_return * 100.0
+                k4_html = _kpi_card_html(
+                    f"时光机 {reveal_h}日超额",
+                    f"{ex_p:+.2f}%",
+                    f"NDCG@{top_k}={rec.ndcg_at_k:.4f}",
+                    "af-up" if ex_p >= 0 else "af-down",
+                )
+            else:
+                k4_html = _kpi_card_html("动态召回候选池", f"Top-{rec.recall_pool_size}", f"尾部补位 {rec.tail_backfill_count} 只", "af-cyan")
+
+            st.markdown(
+                '<div class="af-kpi-grid">'
+                + _kpi_card_html("可交易池", f"{rec.universe_size}", "过滤 ST/停牌/涨停")
+                + _kpi_card_html("行业覆盖", f"{rec.industry_diversity} / {len(rec.recommendations)}", "单行业上限 <= 2", "af-cyan")
+                + _kpi_card_html("列表多样性 ILD", f"{ild:.3f}", f"平均相关性 {rec.avg_pairwise_corr:.3f}")
+                + k4_html
+                + "</div>",
+                unsafe_allow_html=True,
+            )
+
+            # Grounded AI Recommendation Pitch Box
             pitch_text = render_grounded_pitch(rec_dict)
-            if backend is not None and st.button("🤖 由本地 Qwen3.5-4B 生成话术"):
+            if backend is not None and st.button("由本地 Qwen3.5-4B 生成带证据 ID 话术", width="stretch"):
                 agent = AlphaForgeAgent(panel, store=store, skill_memory=skills, default_as_of_date=as_of_global)
                 q_rec = f"截至 {as_of_global}，按 {style} 风格推荐 {top_k} 只 A 股并输出推荐话术"
                 ep = agent.run_episode(q_rec, backend, task_type="recommend_stocks", use_skills=True)
                 if ep.final_answer:
                     pitch_text = ep.final_answer
 
-            st.markdown("#### 💬 AI 主动推荐话术框（证据 ID 确定性填数 · 零数字幻觉）")
-            st.text_area("可直接复制或用于客户/复盘汇报", value=pitch_text, height=200)
+            st.markdown(
+                f"""
+                <div class="af-pitch-box">
+                  <div class="af-pitch-head">
+                    <span class="af-pitch-title">AI 主动推荐话术框（Evidence-ID 确定性填数 · 零数字幻觉）</span>
+                    <span class="af-pill af-pill-emerald" style="padding:0.12rem 0.55rem;font-size:0.70rem;">✓ 100% Grounded</span>
+                  </div>
+                  <div class="af-pitch-body">{html.escape(pitch_text)}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            with st.expander("一键复制纯文本话术", expanded=False):
+                st.code(pitch_text, language="text")
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("可交易池", f"{rec.universe_size} 只")
-            m2.metric("覆盖行业", f"{rec.industry_diversity} / {len(rec.recommendations)}")
-            m3.metric("组合平均相关性", f"{rec.avg_pairwise_corr:.3f}")
-            if rec.portfolio_excess_return is not None:
-                m4.metric(
-                    f"时光机 {reveal_h} 日超额",
-                    f"{rec.portfolio_excess_return * 100:+.2f}%",
-                    delta=f"NDCG@{top_k}={rec.ndcg_at_k:.3f}",
+            # Visual Recommended Stock Cards
+            _render_stock_cards(rec_dict, reveal_h)
+
+            # 6-Channel Audit Chart + Table
+            with st.expander("6 路动态配额与通道独有贡献审计（图表 + 明细）", expanded=False):
+                adf = pd.DataFrame(rec_dict["channel_audits"])
+                if not adf.empty:
+                    adf["通道名称"] = adf["channel"].map(lambda c: CHANNEL_SHORT.get(c, c))
+                    fig_ch = go.Figure()
+                    fig_ch.add_trace(go.Bar(name="目标配额", x=adf["通道名称"], y=adf["target_quota"], marker_color="#475569"))
+                    fig_ch.add_trace(go.Bar(name="实际填充", x=adf["通道名称"], y=adf["filled"], marker_color="#38BDF8"))
+                    fig_ch.add_trace(go.Bar(name="通道独有", x=adf["通道名称"], y=adf["unique"], marker_color="#818CF8"))
+                    fig_ch.add_trace(go.Bar(name="进入 Top-K", x=adf["通道名称"], y=adf["in_final_topk"], marker_color="#F59E0B"))
+                    fig_ch.update_layout(barmode="group", height=230, margin=dict(l=10, r=10, t=20, b=10), **PLOTLY_BASE_LAYOUT)
+                    st.plotly_chart(fig_ch, width="stretch")
+                    st.dataframe(adf[["通道名称", "target_quota", "filled", "unique", "backfilled", "in_final_topk"]], width="stretch")
+
+            # 3 Real Recomputed Counterfactual Buttons
+            st.markdown(
+                '<div class="af-section-hdr" style="margin-top:0.8rem;"><span class="af-section-title">反事实解释实验室（真实重算）</span>'
+                '<span class="af-section-tag">LIVE RECOMPUTE</span></div>',
+                unsafe_allow_html=True,
+            )
+            cf1, cf2, cf3 = st.columns([1.0, 1.35, 1.05])
+            other_sym = cf2.text_input("输入想排查的未入选标的", value="600519.SH", label_visibility="collapsed")
+            b_why1 = cf1.button("为什么推第 1 名？", width="stretch")
+            b_whynot = cf2.button("为什么不推这只股？", width="stretch")
+            b_reweight = cf3.button("若更看重低波动呢？", width="stretch")
+
+            if b_why1 and rec.recommendations:
+                top1 = rec.recommendations[0]
+                cgir_line = (
+                    f"\n• CGIR 锚点增益：相对 {rec.anchor_symbol} 在 `{rec.improve_dim}` 维度抬升 **{top1.cgir_gain:+.1f}%**"
+                    if top1.cgir_gain is not None
+                    else ""
                 )
-            else:
-                m4.metric("动态召回池", f"Top-{rec.recall_pool_size}")
-
-            if rec_dict["recommendations"]:
-                st.dataframe(pd.DataFrame(rec_dict["recommendations"]), use_container_width=True, height=215)
-
-            with st.expander("📊 6 路动态配额与通道独有贡献审计表", expanded=False):
-                st.dataframe(pd.DataFrame(rec_dict["channel_audits"]), use_container_width=True)
-
-            # 3 Real Recomputed Counterfactual Buttons!
-            st.markdown("#### 🔁 真实重算反事实解释（Counterfactual Lab）")
-            cf_col1, cf_col2, cf_col3 = st.columns([1.0, 1.3, 1.1])
-            other_sym = cf_col2.text_input("对比未入选标的", value="600519.SH", label_visibility="collapsed")
-
-            if cf_col1.button("❓ 为什么推第 1 名？", use_container_width=True):
-                if rec.recommendations:
-                    top1 = rec.recommendations[0]
-                    st.success(
-                        f"**第 1 名 {top1.name}（{top1.ts_code}，{top1.industry}）入选根因**：\n"
-                        f"- 真实量化分 **{top1.raw_score:.1f}**（拥挤度惩罚后 **{top1.debiased_score:.1f}**）\n"
-                        f"- 命中召回通道：`{', '.join(top1.recall_channels)}`\n"
-                        f"- 核心领先因子：`{'、'.join(top1.top_reasons)}`"
-                        + (f"\n- CGIR 相对锚点 {rec.anchor_symbol} 在 `{rec.improve_dim}` 维度提升 **{top1.cgir_gain:+.1f}%**" if top1.cgir_gain is not None else "")
-                    )
-            if cf_col2.button("🚫 为什么不推这只股？", use_container_width=True):
+                st.success(
+                    f"**Top #1 {top1.name}（{top1.ts_code}，{top1.industry}）入选根因**\n"
+                    f"• 量化分 **{top1.raw_score:.1f}** → 拥挤度调整后 **{top1.debiased_score:.1f}**\n"
+                    f"• 命中通道：`{', '.join(CHANNEL_SHORT.get(c, c) for c in top1.recall_channels)}`\n"
+                    f"• 核心领先因子：`{'、'.join(top1.top_reasons)}`"
+                    + cgir_line
+                )
+            if b_whynot:
                 try:
                     cf_not = explain_why_not_recommended(panel, rec, other_sym)
                     st.warning(cf_not["summary"])
                 except Exception as exc:
                     st.error(str(exc))
-            if cf_col3.button("⚖️ 更看重低波动呢？", use_container_width=True):
+            if b_reweight:
                 cf_rw = counterfactual_reweight(panel, rec, new_style="low_vol", pool=store.get_pool_factors() or None)
                 st.info(cf_rw["summary"])
 
-    # ------------------------------------------------------------------
+    # ==================================================================
     # Tab 2: Factor Forge & Residual Repair w-Sweep
-    # ------------------------------------------------------------------
+    # ==================================================================
     with tab_forge:
-        st.subheader("A 股防前视因子回测与秩空间残差修复（w-Sweep）")
-        expr_in = st.text_input("输入因子 DSL 表达式", value="rank(-decay_linear(returns, 8)) * rank(-ts_std(returns, 20))")
-        if st.button("⚗️ 运行防坑回测（T+1 + 涨跌停 + 成本 + 行业市值中性化）"):
+        st.markdown(
+            '<div class="af-section-hdr"><span class="af-section-title">A 股零前视因子回测 & 0.70 相关性墙残差修复</span>'
+            '<span class="af-section-tag">ZERO-EVAL AST SANDBOX</span></div>',
+            unsafe_allow_html=True,
+        )
+        f_col1, f_col2 = st.columns([1.6, 1.0])
+        expr_in = f_col1.text_input("候选因子 DSL 表达式", value="rank(-decay_linear(returns, 8)) * rank(-ts_std(returns, 20))")
+        peer_in = f_col2.text_input("冲突库内因子公式 (Peer)", value="rank(-ts_delta(close, 5) / delay(close, 5))")
+
+        btn_c1, btn_c2 = st.columns(2)
+        run_bt_btn = btn_c1.button("运行防坑向量化回测（T+1 · 涨跌停 · 15bps · 行业市值中性化）", type="primary", width="stretch")
+        run_rep_btn = btn_c2.button("扫描秩空间残差对冲 w ∈ {0.2, 0.35, 0.5, 0.65, 0.8}", width="stretch")
+
+        if run_bt_btn:
             try:
                 bt = backtest_expression(expr_in, panel, config=BacktestConfig())
-                st.json(bt.summary_dict())
+                s = bt.summary_dict()
+                st.markdown(
+                    '<div class="af-kpi-grid">'
+                    + _kpi_card_html("RankIC / ICIR", f"{s['rank_ic']*100:+.2f}%", f"ICIR = {s['icir']:+.2f}", "af-up" if s["rank_ic"] >= 0 else "af-down")
+                    + _kpi_card_html("扣费多空夏普", f"{s['ls_sharpe']:+.2f}", f"年化 {s['ls_ann_return']*100:+.1f}% · MDD {s['ls_max_dd']*100:.1f}%", "af-cyan")
+                    + _kpi_card_html("Top-30 多头超额", f"{s['excess_ann_return']*100:+.1f}%", f"超额夏普 {s['excess_sharpe']:+.2f}")
+                    + _kpi_card_html("日换手 & 实盘拦截", f"{s['turnover']:.3f}", f"拦截涨停买 {int(s['blocked_buys'])} / 跌停卖 {int(s['blocked_sells'])}")
+                    + "</div>",
+                    unsafe_allow_html=True,
+                )
                 eq_ls = np.cumprod(1.0 + bt.ls_daily_returns)
                 eq_ex = np.cumprod(1.0 + bt.excess_daily_returns)
                 fig_eq = go.Figure()
-                fig_eq.add_trace(go.Scatter(x=bt.dates, y=eq_ls, name="多空净值 (扣费)"))
-                fig_eq.add_trace(go.Scatter(x=bt.dates, y=eq_ex, name="Top-30 多头超额净值"))
-                fig_eq.update_layout(title="回测累计净值曲线", height=340)
-                st.plotly_chart(fig_eq, use_container_width=True)
+                fig_eq.add_trace(
+                    go.Scatter(
+                        x=bt.dates,
+                        y=eq_ls,
+                        name="多空净值 (扣 5/15bps)",
+                        line=dict(color="#38BDF8", width=2.2),
+                        fill="tozeroy",
+                        fillcolor="rgba(56, 189, 248, 0.08)",
+                    )
+                )
+                fig_eq.add_trace(
+                    go.Scatter(x=bt.dates, y=eq_ex, name="Top-30 可执行多头超额净值", line=dict(color="#F59E0B", width=2.0))
+                )
+                fig_eq.update_layout(
+                    title=dict(text="A 股实盘约束累计净值曲线", font=dict(size=14, color="#E2E8F0")),
+                    height=340,
+                    margin=dict(l=12, r=12, t=42, b=12),
+                    **PLOTLY_BASE_LAYOUT,
+                )
+                st.plotly_chart(fig_eq, width="stretch")
             except Exception as exc:
-                st.error(f"安全检查拦截或回测失败：{exc}")
+                st.error(f"静态安全门控拦截或回测失败：{exc}")
 
-        st.divider()
-        peer_in = st.text_input("冲突库内因子公式 (Peer)", value="rank(-ts_delta(close, 5) / delay(close, 5))")
-        if st.button("🔧 扫描秩空间残差对冲权重 w ∈ {0.2, 0.35, 0.5, 0.65, 0.8}"):
+        if run_rep_btn:
             try:
                 peer_bt = backtest_expression(peer_in, panel, config=BacktestConfig())
                 rep, _ = run_residual_repair(
@@ -329,33 +908,108 @@ def main() -> None:
                     {"peer": peer_bt.ls_daily_returns},
                     backtest_config=BacktestConfig(),
                 )
-                st.dataframe(pd.DataFrame(rep.to_dict()["sweep"]), use_container_width=True)
+                sdf = pd.DataFrame(rep.to_dict()["sweep"])
+                fig_sw = make_subplots(specs=[[{"secondary_y": True}]])
+                fig_sw.add_trace(
+                    go.Bar(x=[f"w={w}" for w in sdf["w"]], y=sdf["icir"].abs(), name="|ICIR|", marker_color="#38BDF8", opacity=0.8),
+                    secondary_y=False,
+                )
+                fig_sw.add_trace(
+                    go.Scatter(x=[f"w={w}" for w in sdf["w"]], y=sdf["max_corr_to_pool"], name="池最大相关性", mode="lines+markers", line=dict(color="#F43F5E", width=2.5)),
+                    secondary_y=True,
+                )
+                fig_sw.add_hline(y=0.70, line_dash="dash", line_color="#FBBF24", annotation_text="0.70 相关性墙红线", secondary_y=True)
+                fig_sw.update_layout(title="秩空间残差 w-Sweep：|ICIR| vs 相关性墙权衡", height=300, **PLOTLY_BASE_LAYOUT)
+                st.plotly_chart(fig_sw, width="stretch")
+                st.dataframe(sdf, width="stretch")
             except Exception as exc:
                 st.error(f"残差扫描失败：{exc}")
 
-    # ------------------------------------------------------------------
-    # Tab 3: Skill Memory, 6-Way Retrieval Benchmark, & 4B RL Report
-    # ------------------------------------------------------------------
+    # ==================================================================
+    # Tab 3: RSI Skill Memory & Non-Saturating External Benchmarks
+    # ==================================================================
     with tab_bench:
-        st.subheader("可进化 Skill Memory（Context-as-Code）")
-        for s in skills.skills.values():
-            with st.expander(f"[{s.task_type}] {s.skill_id} — {s.title} (可靠度 {s.reliability:.2f})"):
-                st.markdown(f"**触发场景**：{s.trigger}\n\n**执行规范**：{s.guidance}")
-                if s.example_dsl:
-                    st.code(s.example_dsl)
+        st.markdown(
+            f'<div class="af-section-hdr"><span class="af-section-title">可进化 RSI Skill Memory（v{skills.version} · Context-as-Code）</span>'
+            f'<span class="af-section-tag">RSIPO + RRSI + MEMRSI</span></div>',
+            unsafe_allow_html=True,
+        )
+        sk_cols = st.columns(2)
+        for idx, s in enumerate(skills.skills.values()):
+            is_ev = s.origin != "seed"
+            card_cls = "af-skill-card af-skill-card-evolved" if is_ev else "af-skill-card"
+            badge = '<span class="af-pill af-pill-emerald" style="padding:0.1rem 0.5rem;font-size:0.70rem;">H-Step 进化技能</span>' if is_ev else '<span class="af-pill" style="padding:0.1rem 0.5rem;font-size:0.70rem;">Seed 技能</span>'
+            dsl_block = f'<div style="font-family:\'JetBrains Mono\',monospace;font-size:0.75rem;color:#7DD3FC;background:rgba(15,23,42,0.8);padding:0.4rem 0.6rem;border-radius:6px;margin-top:0.45rem;">{html.escape(s.example_dsl)}</div>' if s.example_dsl else ""
+            with sk_cols[idx % 2]:
+                st.markdown(
+                    f"""
+                    <div class="{card_cls}">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;margin-bottom:0.35rem;">
+                        <span style="font-weight:600;color:#F8FAFC;font-size:0.92rem;">{html.escape(s.title)}</span>
+                        {badge}
+                      </div>
+                      <div style="font-size:0.75rem;color:#94A3B8;margin-bottom:0.3rem;">
+                        <code>{html.escape(s.skill_id)}</code> · Task: <code>{html.escape(s.task_type)}</code> · 可靠度 <b>{s.reliability:.2f}</b> ({s.successes}/{s.uses})
+                      </div>
+                      <div style="font-size:0.80rem;color:#CBD5E1;line-height:1.55;"><b>触发</b>：{html.escape(s.trigger)}<br/><b>规范</b>：{html.escape(s.guidance)}</div>
+                      {dsl_block}
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
-        six_path = Path("runs/retrieval_6way_benchmark.json")
+        # External Baseline Non-Saturating HardBench Charts
+        hard_path = Path("runs/alphaforge_qwen35_4b/hard_benchmark_report.json")
+        if hard_path.exists():
+            hrep = json.loads(hard_path.read_text(encoding="utf-8"))
+            st.markdown(
+                '<div class="af-section-hdr" style="margin-top:1.0rem;"><span class="af-section-title">外部公开 Baseline 无饱和 OOS 对比（τ-bench / ToolSandbox / Qlib / AlphaAgent）</span>'
+                '<span class="af-section-tag">QWEN3.5-4B OOS</span></div>',
+                unsafe_allow_html=True,
+            )
+            t1_rows = hrep.get("table1_hard_agent_oos18") or []
+            t2_rows = hrep.get("table2_crowded_pool_oos10") or []
+            bc1, bc2 = st.columns(2)
+            if t1_rows:
+                df1 = pd.DataFrame(t1_rows)
+                fig1 = go.Figure()
+                fig1.add_trace(go.Bar(name="pass@1 (%)", x=df1["method"], y=df1["pass_at_1_pct"], marker_color="#38BDF8"))
+                fig1.add_trace(go.Bar(name="pass^3 (τ-bench %)", x=df1["method"], y=df1["pass_hat_3_pct"], marker_color="#818CF8"))
+                fig1.add_trace(go.Bar(name="FActScore-F1 (%)", x=df1["method"], y=df1["factscore_f1_pct"], marker_color="#10B981"))
+                fig1.update_layout(title="HardAgent-OOS-18：多跳 + 对抗防御基准", barmode="group", height=320, **PLOTLY_BASE_LAYOUT)
+                bc1.plotly_chart(fig1, width="stretch")
+            if t2_rows:
+                df2 = pd.DataFrame(t2_rows)
+                fig2 = go.Figure()
+                fig2.add_trace(go.Bar(name="OOS RankIC (%)", x=df2["method"], y=df2["oos_rank_ic_pct"], marker_color="#F43F5E"))
+                fig2.add_trace(go.Bar(name="OOS Net Sharpe", x=df2["method"], y=df2["oos_net_sharpe"], marker_color="#F59E0B"))
+                fig2.update_layout(title="CrowdedPool-OOS-10：拥挤 6 因子池真实金融 OOS", barmode="group", height=320, **PLOTLY_BASE_LAYOUT)
+                bc2.plotly_chart(fig2, width="stretch")
+
+            if t1_rows:
+                st.dataframe(pd.DataFrame(t1_rows), width="stretch")
+            if t2_rows:
+                st.dataframe(pd.DataFrame(t2_rows), width="stretch")
+
+        # 6-Way Retrieval Benchmark
+        six_path = Path("runs/retrieval_6way_202612.json")
+        if not six_path.exists():
+            six_path = Path("runs/retrieval_6way_benchmark.json")
         if six_path.exists():
-            st.subheader("6 组召回架构对照（全市场直接遍历 vs 6 路动态配额 + CGIR + MMR）")
+            st.markdown(
+                '<div class="af-section-hdr" style="margin-top:1.0rem;"><span class="af-section-title">6 组检索对照（全市场遍历 vs 6 路动态配额补位 + CGIR + MMR）</span>'
+                '<span class="af-section-tag">17 OOS SNAPSHOTS</span></div>',
+                unsafe_allow_html=True,
+            )
             six_rep = json.loads(six_path.read_text(encoding="utf-8"))
-            st.dataframe(pd.DataFrame(six_rep.get("rows", [])), use_container_width=True)
-
-        bench_path = Path("runs/alphaforge_qwen35_4b/benchmark_report.json")
-        if bench_path.exists():
-            st.subheader("Qwen3.5-4B 后训练工程对比表（严格样本外 OOS）")
-            rep = json.loads(bench_path.read_text(encoding="utf-8"))
-            rows = [{k: v for k, v in b.items() if k != "sample_outputs"} for b in rep.get("benchmarks", [])]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True)
+            sdf6 = pd.DataFrame(six_rep.get("rows", []))
+            if not sdf6.empty:
+                fig6 = make_subplots(specs=[[{"secondary_y": True}]])
+                fig6.add_trace(go.Bar(name="全市场归一化 NDCG@5", x=sdf6["config"], y=sdf6["mean_ndcg_at_k"], marker_color="#38BDF8"), secondary_y=False)
+                fig6.add_trace(go.Scatter(name="组合两两相关性 ↓", x=sdf6["config"], y=sdf6["avg_pairwise_corr"], mode="lines+markers", line=dict(color="#F43F5E", width=2.5)), secondary_y=True)
+                fig6.update_layout(height=300, **PLOTLY_BASE_LAYOUT)
+                st.plotly_chart(fig6, width="stretch")
+                st.dataframe(sdf6, width="stretch")
 
 
 if __name__ == "__main__":
