@@ -10,7 +10,7 @@
 [![FastMCP](https://img.shields.io/badge/Protocol-FastMCP-818CF8)](src/alphaforge/harness/mcp_server.py)
 [![Local LLM](https://img.shields.io/badge/Model-Local%20LLM%20%7C%20OpenAI%20API-F59E0B)](#快速开始)
 
-**零幻觉证据填数** · **6 路动态配额 & CGIR 扬长补短** · **A 股零前视实盘沙箱** · **多轮自进化 Skill Harness**
+**零幻觉证据填数** · **6 路动态配额 & CGIR 扬长补短** · **可验证持久记忆防污染自愈** · **5 秒双轨开箱 CLI**
 
 </div>
 
@@ -76,7 +76,7 @@ flowchart LR
 | **6 路动态配额补位 + CGIR + 拥挤度惩罚 + MMR** | 全市场单路排序高度同质；静态多路配额遇通道重叠导致候选池萎缩（`90 → 73.3`）；查股与荐股割裂 | 全市场默认/精确排序、单路综合分、6 路静态配额（无补位） | 候选池稳定满编 `90.0`；组合两两相关性直降 **`-58.7%`**（`0.356 → 0.147`）；全市场归一化 `NDCG@5` **`+18.6%`**（`0.0785 → 0.0931`）；CGIR 短板抬升 **`+30.8%`** |
 | **Action-Only Observation Masking LoRA SFT** | 基座模型直接走 `ReAct` / `Reflexion` 工具格式崩坏、不会多跳调用且长 Prompt 易踩合规红线 | `Direct-RAG` / `ReAct (ICLR'23)` / `Reflexion (NeurIPS'23)` / 无掩码全序列 SFT | `HardAgent-OOS-18` `pass@1`: `0.0% (ReAct) / 16.7% (Reflexion) →` **`88.9%`**；`τ-bench pass^3`: **`66.7%`**；多跳准确 **`100.0%`** |
 | **多轮在线 GRPO（Agentic RL）** | 离线 SFT 死记静态高分模板，在拥挤因子池下 **`10/10` 撞穿 0.70 相关性墙**（模式坍缩，`max_corr = 0.945`） | 离线 `SFT` / `ReAct` / `Reflexion` / `AlphaAgent (KDD'25)` / `RD-Agent(Q) (arXiv'25)` | 彻底打破离线 SFT 坍缩：正交过墙率 **`0.0% → 100.0%`**，池最大相关性 **`0.945 → 0.519 (-45.1%)`**，**OOS 净夏普 `1.57 → 2.39`**（全场最高），**最大回撤 `7.5% → 2.8% (-62.7%)`** |
-| **Multi-Round RSI Skill Memory Harness** | 无验证门控的口头反思（如 `Reflexion`）导致严重过拟合（`Alpha Retention` 从 `1.14` 跌至 `0.56`）与策略退化 | `Reflexion` 无门控反思 / 静态 Prompt 规则库 | 在线经验贝叶斯可靠度反馈 + 失败复盘蒸馏 + 留出 Val 门控回滚：准入自发现的 A 股隔夜跳空反转技能（Val `0.6958 → 0.9396`，可靠度 `0.92`），同时自动拦截 3 次退化更新防止性能回退 |
+| **可验证持久记忆 & 冲突裁决 Harness** | 无门控口头反思（`Reflexion`）极易被错误经验污染且永不恢复，在风格切换期退化 | `No-Memory` / `Static-Memory` / `Reflexion` / `Ours w/o Conflict Gate` | 同触发冲突检测 + 配对 Bootstrap 95% CI 门控 + 经验贝叶斯剪枝：在 **20% 毒丸注入 + 未见风格切换**下，毒丸复用 **`0.0%`**（`3/3` 门控拦截 vs `Reflexion 20.0%` / 29 步未恢复），成功率 **`90.0%`**，组合 `ΔSharpe +0.644`（95% CI 严格 > 0） |
 
 ---
 
@@ -86,8 +86,14 @@ flowchart LR
 
 ![AlphaForge-Agent Benchmark Highlights Dashboard](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/benchmark_dashboard.jpg)
 
+### 深度归因审计：记忆污染自愈 × 组合边际 ΔSharpe × 32 截面风险调整前沿
+
+围绕工业界最关心的三个硬核追问——**「记忆被污染后能否自愈？」**、**「新正交因子并入现有池是否真增厚组合夏普？」**、**「多路 MMR 降相关性是否以牺牲 Alpha 为代价？」**，通过 `alphaforge eval` 输出带 **Bootstrap 95% 置信区间** 的全量审计：
+
+![AlphaForge-Agent Rigorous Audit Dashboard](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/rigorous_audit_dashboard.jpg)
+
 <details>
-<summary><b>展开查看完整 OOS 评测明细表（全部来自真实可复现脚本）</b></summary>
+<summary><b>展开查看完整 OOS 评测明细表与数据口径披露（全部来自真实可复现脚本）</b></summary>
 
 #### 1. 高难多跳与对抗防御基准（`HardAgent-OOS-18`）
 
@@ -110,23 +116,44 @@ flowchart LR
 | `AlphaForge-SFT` *(Offline)* | 100.0% | 0.0% | **+24.0%** | 1.57 | 7.5% | 0.945 | **0.117** |
 | **`AlphaForge-RSI (Ours)`** | **100.0%** | **100.0%** | +16.6% | **2.39** | **2.8%** | **0.519** | 0.345 |
 
-#### 3. 6 路动态配额 & CGIR 检索对照（17 个 OOS 截面，全市场统一 `IDCG@5`）
+#### 3. 32 截面 MMR λ 风险调整 Pareto 前沿（`2026-04-21 ~ 2026-12-08`，统一全市场 `IDCG@5`）
 
-| 对照配置 | 平均候选池 | 两两相关性 ↓ | 行业覆盖 (/5) ↑ | 全市场 `NDCG@5` ↑ | CGIR 短板抬升 |
+| 检索与重排配置 | 两两相关性 ↓ | 行业覆盖 (/5) ↑ | 全市场 `NDCG@5` ↑ | 10 日超额收益 (95% CI) | 风险调整 IR ↑ | 最差单期超额 ↑ | `CVaR-10%` ↑ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Full-Market Intent Exact` | 0.3510 | 4.09 | 0.0785 | +0.53% `[-1.27, +2.26]` | 0.495 | -15.33% | -8.35% |
+| `6-Ch CGIR + MMR (λ=1.00)` | 0.3659 | 4.16 | 0.0857 | +1.23% `[-0.28, +2.65]` | 1.386 | -10.20% | -7.45% |
+| `6-Ch CGIR + MMR (λ=0.72)` | 0.1538 | 4.56 | 0.0944 | +1.12% `[-0.65, +2.88]` | 1.065 | -12.33% | -7.56% |
+| **`6-Ch CGIR + MMR (λ=0.55)`** | **0.1277** | **4.81** | **0.1050** | **+1.70%** **`[+0.08, +3.31]`** | **1.732** | **-7.06%** | **-5.77%** |
+| `6-Ch CGIR + MMR (λ=0.40)` | 0.1096 | 4.78 | 0.0989 | +1.05% `[-0.67, +2.80]` | 1.015 | -6.93% | -6.31% |
+
+#### 4. 组合边际贡献 `ΔSharpe / ΔMDD`（统一 25% 权重并入 6 因子基线池：`Sharpe 0.422 / MDD 2.40%`，OOS 97d）
+
+| 候选因子 | IS 池最大相关性 | 正交过墙 | 并入后组合 Sharpe ↑ | 组合 `ΔSharpe` (95% CI) | 并入后 MDD ↓ | `ΔMDD` ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Amihud-20D 非流动性正交`** | **0.247** | ✓ | **1.842** | **+1.420** `[+0.532, +2.415]` | 2.18% | -0.22% |
+| **`AlphaForge-RSI (10D 隔夜跳空)`** | **0.519** | ✓ | **1.154** | **+0.732** `[-0.848, +2.110]` | **1.30%** | **-1.10%** |
+| `Offline-SFT 撞墙重复 (EP)` | 1.000 | ✗ | 0.237 | -0.185 `[-0.781, +0.519]` | 2.51% | +0.11% |
+| `ReAct 高换手短线反转` | 0.933 | ✗ | -0.648 | -1.070 `[-3.447, +0.882]` | 1.96% | -0.44% |
+
+#### 5. 20% 记忆污染注入与未见风格切换恢复（固定预算 `45` 次回测，裁决成本计入总预算，OOS 121d）
+
+| 记忆架构 | 未见风格成功率 ↑ (95% CI) | 毒丸复用率 ↓ | 恢复步数 ↓ | 门控拦截 | 组合 `ΔSharpe` ↑ (95% CI) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `Full-Market Default Sort` | 489.8 | 0.3661 | 4.06 | 0.0764 | — |
-| `Full-Market Intent Exact` | 489.8 | 0.3563 | 4.24 | 0.0785 | — |
-| `6-Channel Static Quota` | 73.3 | 0.3563 | 4.24 | 0.0785 | — |
-| `6-Channel Dynamic Backfill + MMR` | 90.0 | 0.1863 | 4.41 | 0.0846 | — |
-| **`6-Channel CGIR + Dynamic MMR`** | **90.0** | **0.1471** | **4.47** | **0.0931** | **+30.8% 分位** |
+| `No-Memory` | 26.7% `[13.3, 43.3]` | — | — | — | -0.042 `[-0.327, +0.196]` |
+| `Static-Memory` *(冻结种子)* | 0.0% `[0.0, 0.0]` | 0.0% | — | — | -0.036 `[-0.036, -0.036]` |
+| `Reflexion (Unverified)` | 40.0% `[23.3, 56.7]` | 20.0% | 29 *(未恢复)* | 0 / 3 | +0.255 `[-0.059, +0.525]` |
+| `AlphaForge w/o Conflict Gate` | 83.3% `[70.0, 96.7]` | 6.7% | 4 *(EB+RRSI 自愈)* | 2 / 3 | +0.715 `[+0.590, +0.818]` |
+| **`AlphaForge Verifiable Memory`** | **90.0%** **`[76.7, 100.0]`** | **0.0%** | **0** *(准入前拦截)* | **3 / 3** | **+0.644** **`[+0.521, +0.756]`** |
+
+> **数据口径与局限透明披露（Data Provenance）**：回测采用严格因果后复权价与原始 OHLC 涨跌停校验；`HardAgent-Sealed-60` 预注册 SHA-256 为 `e780d916...99b4e9` 并支持 3 折 Walk-Forward 滚动切分。仓库按开源合规原则采用**双轨数据策略**（仅内置纯合成校准演示包，不分发任何第三方真实行情）；真实行情按需本地拉取时，活跃股快照不含历史退市股（存在常规幸存者偏差）且估值字段采用交易所日频快照，复现脚本会自动输出完整 SHA-256 与口径清单。
 
 </details>
 
 ---
 
-## 快速开始
+## 快速开始（双轨 CLI · 5 秒开箱）
 
-### 1. 安装与校验
+### 1. 安装与单测校验
 
 ```bash
 git clone https://github.com/Zsolver1/AlphaForge-Agent.git
@@ -135,26 +162,27 @@ pip install -e ".[dev,ui,data]"
 pytest -q -W error::RuntimeWarning
 ```
 
-### 2. 拉取免费 A 股数据（零 Token）并启动暗黑金融终端
+### 2. 轨道 A：5 秒纯合成校准演示（零下载 · 零版权风险 · 含轨迹回放）
 
 ```bash
-# 拉取最新沪深 300 真实 A 股日线（BaoStock 零 Token）
-python scripts/fetch_ashare_data.py --universe csi300 --start 2024-01-01 --end 2026-12-25 --out data/processed/ashare_top500.npz
-
-# 启动左查股·右推荐暗黑交互工作台
-streamlit run src/alphaforge/ui/app.py
+# 校验固定种子仿真演示包（SHA-256）并一键拉起 4-Tab 暗黑交互终端（含决策轨迹回放）
+alphaforge demo --launch-ui
 ```
 
-### 3. CLI 极速体验 & MCP 接入
+### 3. 轨道 B：按需拉取本地真实 A 股 · 全套严谨评测 · MCP 接入
 
 ```bash
-# 个股实时量化打分与归因
-python scripts/ask_stock_cli.py --symbol 贵州茅台 --as-of latest
+# 本地按需拉取真实沪深 300 日线（遵守源站条款，不进入 Git 仓库）
+alphaforge fetch --source baostock --universe csi300 --start 2024-01-01 --end 2026-12-25
 
-# CGIR 扬长补短主动荐股（锚定平安银行、定向强化低波动）
-python scripts/ask_stock_cli.py --recommend --style defensive_value --anchor 000001.SZ --improve-dim volatility
+# 一键运行组合边际 ΔSharpe + 32 截面 MMR Pareto + 0%/20% 记忆污染自愈全套评测
+alphaforge eval --data data/processed/ashare_top500.npz --out runs/rigorous_eval_report.json
 
-# 作为标准 FastMCP Server 暴露全部金融工具
+# CLI 极速体验个股真实打分 & CGIR 扬长补短荐股
+alphaforge score 贵州茅台 --as-of latest
+alphaforge recommend --style defensive_value --anchor 000001.SZ --improve-dim volatility
+
+# 作为标准 FastMCP Server 暴露全部确定性金融工具（支持挂载外部 PreToolHook）
 pip install -e ".[mcp]"
 python -m alphaforge.harness.mcp_server
 ```
@@ -167,13 +195,14 @@ python -m alphaforge.harness.mcp_server
 AlphaForge-Agent/
 ├── src/alphaforge/
 │   ├── sandbox/      # A 股零前视 AST DSL、实盘回测引擎、个股打分器、证据填数、6 路 CGIR 推荐与反事实引擎
-│   ├── harness/      # 可进化 Skill Memory、0.70 相关性墙、秩空间残差修复、多轮 Agent 与 FastMCP Server
+│   ├── harness/      # 可验证持久记忆（冲突检测+Bootstrap CI 裁决）、0.70 相关性墙、w-Sweep、PreToolHook 与 FastMCP
 │   ├── rl/           # Action-Only SFT + 在线 GRPO + 验证门控 H-Step 自进化闭环
-│   ├── eval/         # τ-bench / ToolSandbox / FActScore / Qlib 无饱和评测套件与 5 组外部 Baseline
-│   └── ui/           # 暗黑金融终端风 Streamlit 左右联动工作台
+│   ├── eval/         # 60 题封存评测、Walk-Forward、组合 ΔSharpe、MMR IR Pareto、记忆污染自愈与 5 组外部 Baseline
+│   ├── cli.py        # 工业级双轨 CLI（alphaforge demo | fetch | score | recommend | eval | ui）
+│   └── ui/           # 暗黑金融终端 4-Tab 工作台（打分/CGIR/反事实 · 因子工厂 · 评测基准 · 轨迹回放审计）
+├── data/demo/        # 固定种子纯合成校准演示包（含 SHA-256 清单与预计算轨迹，零版权风险 5 秒开箱）
 ├── playbook/         # Context-as-Code 进化技能库 (skills.json / skills.md)
-├── scripts/          # 免费数据拉取/增量更新、6 路检索对照、基准复现与 CLI 工具
-└── tests/            # 15 项核心单测（防前视扰动不变性、涨跌停、相关性墙、CGIR、RSI 与外部基准）
+└── tests/            # 20 项严格零告警单测（防前视扰动、涨跌停、相关性墙、CGIR、冲突裁决、记忆污染与双轨 CLI）
 ```
 
 ---

@@ -531,14 +531,18 @@ def main() -> None:
 
     with st.sidebar:
         st.markdown("### ◆ AlphaForge 控制台")
-        default_data = (
-            "data/processed/ashare_top500.npz"
-            if Path("data/processed/ashare_top500.npz").exists()
-            else "data/raw/a_share_daily.db"
-        )
+        if Path("data/processed/ashare_top500.npz").exists():
+            default_data = "data/processed/ashare_top500.npz"
+        elif Path("data/demo/synthetic_ashare_demo.npz").exists():
+            default_data = "data/demo/synthetic_ashare_demo.npz"
+        else:
+            default_data = "data/raw/a_share_daily.db"
         data_path = st.text_input("行情快照路径 (.npz / .db)", value=default_data)
         panel = load_market_panel(data_path)
-        st.caption(f"标的池：`{panel.n_stocks}` 只 A 股 · `{panel.n_days}` 交易日 (`{panel.dates[0]} ~ {panel.dates[-1]}`)")
+        is_demo_mode = str(panel.metadata.get("source", "")).lower().startswith("synthetic")
+        st.caption(f"标的池：`{panel.n_stocks}` 只 · `{panel.n_days}` 交易日 (`{panel.dates[0]} ~ {panel.dates[-1]}`)")
+        if is_demo_mode:
+            st.info("当前为纯合成仿真演示集（SIMULATED DEMO）。运行 `alphaforge fetch --source baostock` 可按需拉取本地真实 A 股。")
 
         as_of_global = st.selectbox(
             "时光机截至日期（零前视截断）",
@@ -578,9 +582,9 @@ def main() -> None:
               <div class="af-hero-sub">A 股零前视量化打分 × 6 路动态配额 & CGIR 可控互补荐股 × Multi-Round RSI 因子进化工作台</div>
             </div>
             <div class="af-pill-row">
-              <span class="af-pill af-pill-cyan">● {panel.n_stocks} A-Shares · {panel.n_days}D ({panel.dates[0]}~{panel.dates[-1]})</span>
+              <span class="af-pill {'af-pill-amber' if is_demo_mode else 'af-pill-cyan'}">● {'SIMULATED DEMO' if is_demo_mode else 'REAL LOCAL A-SHARE'} · {panel.n_stocks} Stocks · {panel.n_days}D</span>
               <span class="af-pill af-pill-amber">⏱ Time-Machine: {as_of_global}</span>
-              <span class="af-pill af-pill-emerald">✦ SkillMemory v{skills.version} · Qwen3.5-4B</span>
+              <span class="af-pill af-pill-emerald">✦ SkillMemory v{skills.version} · Verifiable Harness</span>
             </div>
           </div>
         </div>
@@ -596,11 +600,12 @@ def main() -> None:
     if "cgir_dim" not in st.session_state:
         st.session_state["cgir_dim"] = "auto"
 
-    tab_linked, tab_forge, tab_bench = st.tabs(
+    tab_linked, tab_forge, tab_bench, tab_replay = st.tabs(
         [
             "左查股 · 右推荐（CGIR 左右联动 & 反事实实验室）",
             "离线因子工厂 & 秩空间残差 w-Sweep",
             "RSI Skill Memory & 权威无饱和评测基准",
+            "轨迹回放 & 记忆污染自愈审计",
         ]
     )
 
@@ -1012,6 +1017,76 @@ def main() -> None:
                 fig6.update_layout(height=300, **PLOTLY_BASE_LAYOUT)
                 st.plotly_chart(fig6, config={"displayModeBar": False})
                 st.dataframe(sdf6, width="stretch")
+
+    # ==================================================================
+    # Tab 4: Trajectory Replay & Memory Poisoning / Rigorous Eval Audit
+    # ==================================================================
+    with tab_replay:
+        st.markdown(
+            '<div class="af-section-hdr"><span class="af-section-title">决策轨迹逐步回放（含失败拦截与反事实重算）</span>'
+            '<span class="af-section-tag">TRAJECTORY REPLAY</span></div>',
+            unsafe_allow_html=True,
+        )
+        traces: list[dict[str, Any]] = []
+        demo_trace_path = Path("data/demo/sample_traces.json")
+        if demo_trace_path.exists():
+            try:
+                traces.extend(json.loads(demo_trace_path.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+        if traces:
+            labels = [f"{i + 1}. {t.get('label', t.get('episode_id', 'trace'))} ({t.get('task_type', '')})" for i, t in enumerate(traces)]
+            pick_idx = st.selectbox("选择要审计的 Agent 完整决策轨迹", range(len(labels)), format_func=lambda i: labels[i])
+            tr = traces[pick_idx]
+            st.markdown(
+                '<div class="af-kpi-grid">'
+                + _kpi_card_html("Episode ID", str(tr.get("episode_id", "")), f"Task: {tr.get('task_type', '')}")
+                + _kpi_card_html("执行状态", "PASS ✓" if tr.get("success") else "FAIL ✗", f"工具调用 {tr.get('tool_calls_count', 0)} 次", "af-cyan" if tr.get("success") else "af-down")
+                + _kpi_card_html("注入技能", str(len(tr.get("skill_ids") or [])), ", ".join(tr.get("skill_ids") or []) or "None")
+                + _kpi_card_html("总轮次", str(len(tr.get("turns") or [])), "含工具观测与最终证据回答")
+                + "</div>",
+                unsafe_allow_html=True,
+            )
+            st.markdown(f"**用户请求**：{tr.get('user_query', '')}")
+            for turn in tr.get("turns") or []:
+                t_tool = turn.get("tool_name") or "final_answer"
+                t_ms = turn.get("latency_ms", 0.0)
+                status_tag = "HOOK BLOCKED" if turn.get("hook_blocked") else ("DUP BLOCKED" if turn.get("duplicate_blocked") else "OK")
+                with st.expander(f"Turn {turn.get('turn_idx', 0) + 1} · {t_tool} · {t_ms:.1f} ms · [{status_tag}]", expanded=True):
+                    if turn.get("parsed_action"):
+                        st.json(turn["parsed_action"])
+                    if turn.get("tool_observation"):
+                        st.code(str(turn["tool_observation"]), language="text")
+            if tr.get("final_answer"):
+                st.markdown(
+                    f'<div class="af-pitch-box"><div class="af-pitch-hdr"><span>最终证据回填回答</span>'
+                    f'<span class="af-pill af-pill-emerald" style="padding:0.1rem 0.55rem;font-size:0.72rem;">Audited</span></div>'
+                    f'<div class="af-pitch-body">{html.escape(str(tr["final_answer"]))}</div></div>',
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.info("运行 `alphaforge demo` 可一键生成预计算成功/失败拦截/反事实决策轨迹用于回放。")
+
+        rig_path = Path("runs/rigorous_eval_report.json")
+        if rig_path.exists():
+            rig = json.loads(rig_path.read_text(encoding="utf-8"))
+            st.markdown(
+                '<div class="af-section-hdr" style="margin-top:1.0rem;"><span class="af-section-title">组合边际 ΔSharpe · MMR 风险调整前沿 · 记忆污染与自愈</span>'
+                '<span class="af-section-tag">RIGOROUS AUDIT</span></div>',
+                unsafe_allow_html=True,
+            )
+            p_scen = (rig.get("memory_poisoning_recovery") or {}).get("scenarios") or {}
+            if "poison_20pct" in p_scen:
+                pdf = pd.DataFrame(p_scen["poison_20pct"])
+                fig_p = go.Figure()
+                fig_p.add_trace(go.Bar(name="任务成功率 (%)", x=pdf["method"], y=pdf["task_success_rate_pct"], marker_color="#38BDF8"))
+                fig_p.add_trace(go.Bar(name="毒丸技能复用率 (%) ↓", x=pdf["method"], y=pdf["bad_skill_reuse_pct"], marker_color="#F43F5E"))
+                fig_p.update_layout(title="20% 记忆污染注入下的抗毒与自愈对比（固定预算）", barmode="group", height=320, **PLOTLY_BASE_LAYOUT)
+                st.plotly_chart(fig_p, config={"displayModeBar": False})
+                st.dataframe(pdf, width="stretch")
+            pareto_rows = (rig.get("mmr_risk_adjusted_pareto") or {}).get("rows") or []
+            if pareto_rows:
+                st.dataframe(pd.DataFrame(pareto_rows), width="stretch")
 
 
 if __name__ == "__main__":

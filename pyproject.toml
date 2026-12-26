@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "alphaforge-agent"
 version = "0.1.0"
-description = "Self-evolving A-share factor mining & grounded stock-scoring agent with <2ms pre-execution gating, dual-lane explore/repair harness, and multi-turn Agentic RL."
+description = "Self-evolving A-share factor discovery, grounded stock scoring & controllable CGIR active recommender agent with verifiable persistent skill memory."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -46,6 +46,9 @@ dev = [
     "pytest>=8.2.0",
     "ruff>=0.6.0",
 ]
+
+[project.scripts]
+alphaforge = "alphaforge.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

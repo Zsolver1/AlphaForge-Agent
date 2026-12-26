@@ -1,0 +1,22 @@
+{
+  "mode": "SIMULATED_DEMO",
+  "seed": 202612,
+  "generator": "alphaforge.sandbox.panel.make_synthetic_panel(n_days=260, n_stocks=60, seed=202612)",
+  "notice": "Pure synthetic calibrated fixture for zero-config 5-second reproduction without third-party data redistribution.",
+  "files": {
+    "synthetic_ashare_demo.npz": {
+      "sha256": "4fef643c04d39ad7afd3e62ca85c7a17b5cc2b874dac2cae8008ce2a1964c64f",
+      "bytes": 1343051
+    },
+    "sample_traces.json": {
+      "sha256": "60e2e12e1a0679ad9a238bad525bba5026c37a948e047a3eb4c44dfb37fae842",
+      "bytes": 10091
+    }
+  },
+  "date_range": [
+    "20240102",
+    "20241230"
+  ],
+  "n_days": 260,
+  "n_stocks": 60
+}

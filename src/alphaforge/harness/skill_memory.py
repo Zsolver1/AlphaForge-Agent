@@ -13,6 +13,31 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
+
+def _paired_bootstrap_ci(
+    old_scores: Sequence[float],
+    new_scores: Sequence[float],
+    *,
+    n_boot: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> Tuple[float, float, float]:
+    """Return (mean_delta, ci_low, ci_high) for paired (new - old) scores."""
+    a = np.asarray(old_scores, dtype=np.float64)
+    b = np.asarray(new_scores, dtype=np.float64)
+    if a.shape != b.shape or a.size == 0:
+        return 0.0, 0.0, 0.0
+    diff = b - a
+    if diff.size == 1:
+        v = float(diff[0])
+        return v, v, v
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, diff.size, size=(n_boot, diff.size))
+    means = np.mean(diff[idx], axis=1)
+    return float(np.mean(diff)), float(np.quantile(means, alpha / 2.0)), float(np.quantile(means, 1.0 - alpha / 2.0))
+
 
 def _tokenize(text: str) -> List[str]:
     return re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]{1,2}", (text or "").lower())
@@ -193,6 +218,102 @@ class SkillMemory:
                     }
                 )
         return removed
+
+    def detect_conflicts(
+        self,
+        candidate: SkillCard,
+        *,
+        min_jaccard: float = 0.25,
+    ) -> List[Tuple[str, float]]:
+        """Detect incumbent skills sharing task_type and overlapping trigger/tag scope."""
+        c_toks = set(_tokenize(f"{candidate.title} {candidate.trigger} {' '.join(candidate.tags)}"))
+        if not c_toks:
+            return []
+        conflicts: List[Tuple[str, float]] = []
+        for sid, inc in self.skills.items():
+            if sid == candidate.skill_id or inc.task_type != candidate.task_type:
+                continue
+            i_toks = set(_tokenize(f"{inc.title} {inc.trigger} {' '.join(inc.tags)}"))
+            union = len(c_toks | i_toks)
+            if union == 0:
+                continue
+            jacc = len(c_toks & i_toks) / float(union)
+            if jacc >= min_jaccard:
+                conflicts.append((sid, round(jacc, 4)))
+        conflicts.sort(key=lambda x: (-x[1], x[0]))
+        return conflicts
+
+    def admit_with_conflict_arbitration(
+        self,
+        candidate: SkillCard,
+        *,
+        val_scores_old: Sequence[float],
+        val_scores_new: Sequence[float],
+        min_jaccard: float = 0.25,
+        n_boot: int = 2000,
+        seed: int = 42,
+        arbitration_cost_calls: int = 0,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Verifiable conflict-aware skill admission: replace conflicting skill ONLY if Bootstrap 95% CI lower bound > 0."""
+        conflicts = self.detect_conflicts(candidate, min_jaccard=min_jaccard)
+        mean_d, ci_lo, ci_hi = _paired_bootstrap_ci(
+            val_scores_old,
+            val_scores_new,
+            n_boot=n_boot,
+            alpha=0.05,
+            seed=seed,
+        )
+        audit = {
+            "candidate_id": candidate.skill_id,
+            "conflicts": conflicts,
+            "mean_delta": round(mean_d, 4),
+            "ci95": [round(ci_lo, 4), round(ci_hi, 4)],
+            "arbitration_cost_calls": int(arbitration_cost_calls),
+        }
+
+        if ci_lo <= 0.0:
+            self.history.append(
+                {
+                    "skill_id": candidate.skill_id,
+                    "action": "conflict_reject" if conflicts else "ci_reject",
+                    "conflicts": [c[0] for c in conflicts],
+                    "mean_delta": round(mean_d, 4),
+                    "ci95_low": round(ci_lo, 4),
+                    "ci95_high": round(ci_hi, 4),
+                    "arbitration_cost_calls": int(arbitration_cost_calls),
+                }
+            )
+            return (
+                False,
+                f"Rejected {candidate.skill_id}: paired Bootstrap 95% CI [{ci_lo:+.4f}, {ci_hi:+.4f}] does not strictly clear 0.",
+                audit,
+            )
+
+        self.version += 1
+        replaced_ids: List[str] = []
+        for inc_id, _ in conflicts:
+            if inc_id in self.skills and self.skills[inc_id].origin != "seed":
+                del self.skills[inc_id]
+                replaced_ids.append(inc_id)
+        candidate.version = self.version
+        self.skills[candidate.skill_id] = candidate
+        self.history.append(
+            {
+                "skill_id": candidate.skill_id,
+                "action": "conflict_replace" if replaced_ids else "ci_admit",
+                "version": self.version,
+                "replaced": replaced_ids,
+                "mean_delta": round(mean_d, 4),
+                "ci95_low": round(ci_lo, 4),
+                "ci95_high": round(ci_hi, 4),
+                "arbitration_cost_calls": int(arbitration_cost_calls),
+            }
+        )
+        return (
+            True,
+            f"Admitted {candidate.skill_id} at v{self.version} (Δ={mean_d:+.4f}, 95% CI [{ci_lo:+.4f}, {ci_hi:+.4f}], replaced={replaced_ids}).",
+            audit,
+        )
 
     def snapshot(self) -> Dict[str, Any]:
         return {

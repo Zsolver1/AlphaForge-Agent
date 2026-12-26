@@ -110,6 +110,29 @@ class ScriptedBackend:
 
 
 @dataclass
+class PreToolDecision:
+    """Decision returned by an external PreToolHook plugin before tool execution."""
+
+    allow: bool = True
+    reason: str = ""
+    replacement_tool: Optional[str] = None
+    replacement_args: Optional[Dict[str, Any]] = None
+
+
+class PreToolHook(Protocol):
+    """Pluggable pre-execution hook interface (enables external safety/dependency gates without duplication)."""
+
+    def before_tool(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        artifacts: Dict[str, Any],
+        turn_idx: int,
+    ) -> PreToolDecision:
+        ...
+
+
+@dataclass
 class AgentTurnRecord:
     turn_idx: int
     raw_output: str
@@ -118,6 +141,8 @@ class AgentTurnRecord:
     tool_observation: Optional[str]
     parse_error: Optional[str] = None
     duplicate_blocked: bool = False
+    latency_ms: float = 0.0
+    hook_blocked: bool = False
     meta: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -212,6 +237,7 @@ class AlphaForgeAgent:
         backtest_config: Optional[BacktestConfig] = None,
         max_turns: int = 4,
         default_as_of_date: Optional[str] = None,
+        pre_tool_hooks: Optional[Sequence[PreToolHook]] = None,
     ) -> None:
         self.panel = panel
         self.store = store if store is not None else AlphaStore(":memory:")
@@ -219,6 +245,7 @@ class AlphaForgeAgent:
         self.backtest_config = backtest_config or BacktestConfig()
         self.max_turns = int(max_turns)
         self.default_as_of_date = default_as_of_date
+        self.pre_tool_hooks: List[PreToolHook] = list(pre_tool_hooks or [])
 
     def active_pool(self) -> List[PoolFactor]:
         pool = self.store.get_pool_factors()
@@ -590,11 +617,42 @@ class AlphaForgeAgent:
                 continue
 
             seen_calls.add(sig)
+            hook_blocked = False
+            for hook in self.pre_tool_hooks:
+                dec = hook.before_tool(t_name, t_args, artifacts, t_idx)
+                if not dec.allow:
+                    hook_blocked = True
+                    obs = (
+                        f"[Turn {t_idx + 1}/{self.max_turns} | Remaining: {remaining} | PRE_TOOL_HOOK_BLOCKED] "
+                        f"{dec.reason or 'Action intercepted by external PreToolHook.'}"
+                    )
+                    turns.append(
+                        AgentTurnRecord(
+                            turn_idx=t_idx,
+                            raw_output=raw_out,
+                            parsed_action=action,
+                            tool_name=t_name,
+                            tool_observation=obs,
+                            hook_blocked=True,
+                            meta=gen_meta,
+                        )
+                    )
+                    messages.append({"role": "user", "content": obs})
+                    break
+                if dec.replacement_tool is not None:
+                    t_name = dec.replacement_tool
+                    if dec.replacement_args is not None:
+                        t_args = dec.replacement_args
+            if hook_blocked:
+                continue
+
             tool_calls_count += 1
+            t_start = time.perf_counter()
             try:
                 result = self.execute_tool(t_name, t_args, artifacts)
             except Exception as exc:
                 result = {"ok": False, "tool": t_name, "error": str(exc)}
+            t_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
             obs_payload = json.dumps(result, ensure_ascii=False)
             if remaining <= 0:
                 header = f"[Turn {t_idx + 1}/{self.max_turns} | FINAL_TURN_REQUIRED] Summarize strictly using this observation as action='final':"
@@ -608,6 +666,7 @@ class AlphaForgeAgent:
                     parsed_action=action,
                     tool_name=t_name,
                     tool_observation=obs,
+                    latency_ms=t_ms,
                     meta=gen_meta,
                 )
             )
@@ -645,6 +704,8 @@ class AlphaForgeAgent:
                         "tool_observation": t.tool_observation,
                         "parse_error": t.parse_error,
                         "duplicate_blocked": t.duplicate_blocked,
+                        "hook_blocked": t.hook_blocked,
+                        "latency_ms": t.latency_ms,
                     }
                     for t in ep.turns
                 ],
