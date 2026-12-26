@@ -247,13 +247,15 @@ class AlphaStore:
         hypothesis: str = "",
         parent_id: Optional[str] = None,
         auto_admit_if_qualified: bool = False,
+        fixed_factor_id: Optional[str] = None,
+        force_admit: bool = False,
     ) -> Tuple[str, FunnelDiagnosis, bool]:
         """Persist evaluated factor into deterministic lineage ledger and optionally admit to pool."""
         diag = self.diagnose_backtest(bt)
         epoch = self.current_epoch()
         raw_key = f"{bt.ast_hash}|{lane}|{parent_id or ''}|{time.time_ns()}"
-        factor_id = f"f_{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:10]}"
-        admitted = bool(auto_admit_if_qualified and diag.stage == "qualified")
+        factor_id = fixed_factor_id or f"f_{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:10]}"
+        admitted = True if force_admit else bool(auto_admit_if_qualified and diag.stage == "qualified")
 
         self.conn.execute(
             """

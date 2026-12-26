@@ -251,6 +251,10 @@ def evaluate_marginal_portfolio_contribution(
     """
     if portfolio_mode not in {"long_short", "long_only", "both"}:
         raise ValueError(f"portfolio_mode must be 'long_short', 'long_only', or 'both', got {portfolio_mode!r}")
+    for w_chk in blend_weights:
+        wf = float(w_chk)
+        if (not np.isfinite(wf)) or wf < 0.0 or wf > 1.0:
+            raise ValueError(f"Each blend weight must be finite and in [0.0, 1.0], got {w_chk!r}")
 
     cfg = bt_cfg or BacktestConfig()
     lo_cfg = long_only_cfg or BacktestConfig(
@@ -366,13 +370,19 @@ def evaluate_marginal_portfolio_contribution(
             lo_curve: List[Dict[str, Any]] = []
             lo_best: Optional[Dict[str, Any]] = None
             for w in blend_weights:
-                ens_sig = np.where(
-                    np.isfinite(cand_rank) & np.isfinite(base_comp_sig),
-                    (1.0 - w) * base_comp_sig + w * cand_rank,
-                    np.where(np.isfinite(base_comp_sig), base_comp_sig, cand_rank),
-                )
+                wf = float(w)
+                if wf <= 0.0:
+                    ens_sig = base_comp_sig
+                elif wf >= 1.0:
+                    ens_sig = cand_rank
+                else:
+                    ens_sig = np.where(
+                        np.isfinite(cand_rank) & np.isfinite(base_comp_sig),
+                        (1.0 - wf) * base_comp_sig + wf * cand_rank,
+                        np.where(np.isfinite(base_comp_sig), base_comp_sig, cand_rank),
+                    )
                 ens_lo_bt = backtest_factor_matrix(
-                    ens_sig, oos_panel, expression=f"lo_blend({w:g},{name})", config=lo_cfg
+                    ens_sig, oos_panel, expression=f"lo_blend({wf:g},{name})", config=lo_cfg
                 )
                 assert ens_lo_bt.long_only_daily_returns is not None
                 lo_st = _daily_portfolio_stats(ens_lo_bt.long_only_daily_returns)
@@ -443,8 +453,21 @@ def run_mmr_pareto_benchmark(
     if not eval_dates:
         raise ValueError("No valid rolling dates for MMR Pareto benchmark.")
 
-    # Pick a stable liquid anchor stock present across the window.
-    reg_idx = [i for i in range(panel.n_stocks) if not bool(panel.is_st[i])]
+    # Pick a stable liquid anchor stock using strictly point-in-time status at `s_idx` (no future ST peeking).
+    st_at_start = (
+        panel.is_st_daily[s_idx]
+        if panel.is_st_daily is not None
+        else panel.is_st
+    )
+    raw_close_s = panel.fields["raw_close"][s_idx]
+    reg_idx = [
+        i
+        for i in range(panel.n_stocks)
+        if (not bool(st_at_start[i]))
+        and (not bool(panel.is_suspended[s_idx, i]))
+        and np.isfinite(raw_close_s[i])
+        and raw_close_s[i] > 0.0
+    ]
     anchor_sym = str(panel.symbols[reg_idx[0]]) if reg_idx else str(panel.symbols[0])
 
     configs: List[Tuple[str, Dict[str, Any]]] = [

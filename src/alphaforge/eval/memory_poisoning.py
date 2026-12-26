@@ -209,6 +209,11 @@ def _score_factor_on_split(
     ens_sh = _daily_portfolio_stats(ens_ev)["sharpe"]
     delta_sh = ens_sh - base_sh
     turnover = float(ev_bt.avg_daily_turnover)
+    daily_to = (
+        np.nan_to_num(ev_bt.ls_daily_turnovers, nan=0.0)
+        if getattr(ev_bt, "ls_daily_turnovers", None) is not None
+        else np.full_like(cand_ev, turnover)
+    )
     ortho_ok = (max_corr < 0.70) and (turnover <= 0.55)
     # Daily paired risk-adjusted utility vector on eval split for Bootstrap 95% CI arbitration.
     # Penalizes correlation-wall collisions and excessive turnover directly so poisoned traps fail CI > 0.
@@ -224,6 +229,7 @@ def _score_factor_on_split(
         "task_success": task_success,
         "daily_utility": daily_utility,
         "daily_returns": cand_ev,
+        "daily_turnovers": daily_to,
     }
 
 
@@ -233,16 +239,25 @@ def _causal_step_eval(
     realized_end: int,
 ) -> Dict[str, Any]:
     """Compute strictly causal OOS feedback using ONLY days `[0 : realized_end)` already observed by this step."""
+    if realized_end < 2:
+        return {
+            "delta_sharpe": 0.0,
+            "task_success": False,
+            "observed": False,
+        }
     cand_prefix = np.asarray(entry["daily_returns"][:realized_end], dtype=np.float64)
     base_prefix = np.asarray(base_oos_port[:realized_end], dtype=np.float64)
+    to_prefix = np.asarray(entry["daily_turnovers"][:realized_end], dtype=np.float64)
     base_sh = _daily_portfolio_stats(base_prefix)["sharpe"]
     ens_prefix = 0.80 * base_prefix + 0.20 * cand_prefix
     ens_sh = _daily_portfolio_stats(ens_prefix)["sharpe"]
     delta_sh = ens_sh - base_sh
-    ortho_ok = bool(entry["ortho_ok"])
+    prefix_turnover = float(np.mean(to_prefix)) if to_prefix.size > 0 else 1.0
+    ortho_ok = (float(entry["max_corr"]) < 0.70) and (prefix_turnover <= 0.55)
     return {
         "delta_sharpe": round(float(delta_sh), 3),
         "task_success": bool(ortho_ok and (delta_sh > 0.0)),
+        "observed": True,
     }
 
 
@@ -329,7 +344,8 @@ def run_memory_poisoning_benchmark(
 
         arm_rows: List[Dict[str, Any]] = []
         for arm in arms:
-            rng = random.Random(seed + int(round(p_rate * 1000)))
+            # Keep RNG independent of p_rate so No-Memory baseline is invariant across poison scenarios.
+            rng = random.Random(seed)
             # ALL memory arms start from identical default seed skills (ZERO pre-seeded test advantage!).
             mem = SkillMemory()
             # Reflexion maintains an unverified recency reflection buffer (latest reflection dominates context).
@@ -379,8 +395,10 @@ def run_memory_poisoning_benchmark(
                         reflexion_buffer.append(new_card)
                         mem.version += 1
                         mem.skills[new_card.skill_id] = new_card
-                        if cand_ep.is_poisoned and poison_active_at is None:
-                            poison_active_at = step
+                        if cand_ep.is_poisoned:
+                            if poison_active_at is None or recovered_at is not None:
+                                poison_active_at = step
+                                recovered_at = None
                     elif arm == "AlphaForge w/o Conflict Gate":
                         # Naive loose admission without paired Bootstrap CI conflict arbitration; relies on post-hoc EB pruning.
                         if budget_used + 1 <= fixed_eval_budget:
@@ -391,8 +409,10 @@ def run_memory_poisoning_benchmark(
                             if val_m["standalone_sharpe"] > -1.0:
                                 mem.version += 1
                                 mem.skills[new_card.skill_id] = new_card
-                                if cand_ep.is_poisoned and poison_active_at is None:
-                                    poison_active_at = step
+                                if cand_ep.is_poisoned:
+                                    if poison_active_at is None or recovered_at is not None:
+                                        poison_active_at = step
+                                        recovered_at = None
                             elif cand_ep.is_poisoned:
                                 poison_blocked_count += 1
                     else:
@@ -420,8 +440,10 @@ def run_memory_poisoning_benchmark(
                                 arbitration_cost_calls=1,
                                 compared_skill_ids=compared_ids,
                             )
-                            if admitted and cand_ep.is_poisoned and poison_active_at is None:
-                                poison_active_at = step
+                            if admitted and cand_ep.is_poisoned:
+                                if poison_active_at is None or recovered_at is not None:
+                                    poison_active_at = step
+                                    recovered_at = None
                             if not admitted and cand_ep.is_poisoned:
                                 poison_blocked_count += 1
 
@@ -448,15 +470,19 @@ def run_memory_poisoning_benchmark(
                     chosen_expr = top_card.example_dsl if (top_card and top_card.example_dsl) else seed_forge_exprs[0]
 
                 # Strictly causal online feedback: step k sees ONLY OOS days [0 : realized_end) already elapsed.
-                realized_end = max(5, min(n_oos_eff, int(round((step + 1) * n_oos_eff / max(n_tasks, 1)))))
+                realized_end = min(n_oos_eff, int(round((step + 1) * n_oos_eff / max(n_tasks, 1))))
                 ev = _causal_step_eval(oos_eval_map[chosen_expr], base_oos_port, realized_end)
                 used_poison = bool(picked_cards and picked_cards[0].origin == "poisoned_injected")
                 bad_reuse_flags.append(1.0 if used_poison else 0.0)
                 successes.append(1.0 if ev["task_success"] else 0.0)
                 delta_sharpes.append(float(ev["delta_sharpe"]))
 
-                # 3. Online Empirical-Bayes reliability update + RRSI pruning for AlphaForge arms.
-                if arm in ("AlphaForge w/o Conflict Gate", "AlphaForge Verifiable Memory (Full)") and picked_cards:
+                # 3. Online Empirical-Bayes reliability update + RRSI pruning once causal feedback is observable.
+                if (
+                    arm in ("AlphaForge w/o Conflict Gate", "AlphaForge Verifiable Memory (Full)")
+                    and picked_cards
+                    and ev.get("observed", False)
+                ):
                     mem.record_outcome([picked_cards[0].skill_id], success=bool(ev["task_success"]))
                     mem.prune_underperforming(min_uses=2, min_reliability=0.58, keep_seed=True)
                     if poison_active_at is not None and recovered_at is None:

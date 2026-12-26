@@ -82,13 +82,18 @@ class SkillCard:
 def interleave_round_tasks(
     forge_tasks: Sequence[Dict[str, Any]],
     agent_tasks: Sequence[Dict[str, Any]],
+    *,
+    round_idx: int = 0,
 ) -> List[Dict[str, Any]]:
-    """Interleave tasks round-robin across task buckets so small update budgets never starve non-forge tasks."""
+    """Interleave tasks round-robin across task buckets, rotating start bucket by `round_idx` so small budgets cover all buckets."""
     buckets: Dict[str, List[Dict[str, Any]]] = {"forge_factor": list(forge_tasks)}
     for t in agent_tasks:
         key = str(t.get("bucket") or t.get("task_type") or "agent")
         buckets.setdefault(key, []).append(t)
     keys = [k for k in buckets if buckets[k]]
+    if keys and round_idx:
+        shift = int(round_idx) % len(keys)
+        keys = keys[shift:] + keys[:shift]
     out: List[Dict[str, Any]] = []
     idx = 0
     while any(idx < len(buckets[k]) for k in keys):
@@ -109,57 +114,108 @@ def evaluate_paired_h_step_candidate(
     n_boot: int = 1000,
     seed: int = 42,
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    """Same-state paired H-Step validation gate: evaluates incumbent vs candidate on the exact same frozen state.
+    """Same-state paired H-Step validation gate: evaluates incumbent vs exact post-commit candidate state.
 
-    Eliminates stale high-water-mark drift (`max(cur_val, val_pos)`) by re-measuring the current state
-    immediately before testing `candidate_card` on identical frozen tasks, pool, and seed.
+    Eliminates stale high-water-mark drift (`max(cur_val, val_pos)`), fails closed on any NaN/Inf or
+    length mismatch, compares unrounded paired deltas, and guarantees that the evaluated candidate
+    snapshot matches the exact committed `SkillMemory` state.
     """
-    base_vec = [float(x) for x in eval_scores_fn(skills)]
-    base_finite = [x for x in base_vec if np.isfinite(x)]
-    base_mean = round(float(np.mean(base_finite)), 4) if base_finite else float("nan")
-
     existing = skills.skills.get(candidate_card.skill_id)
     if existing is not None and existing.origin == "seed":
         return (
             False,
             f"Rejected {candidate_card.skill_id}: cannot overwrite protected seed skill.",
-            {"base_mean": base_mean, "cand_mean": base_mean, "delta": 0.0},
+            {"base_mean": None, "cand_mean": None, "delta": None},
+        )
+    if not np.isfinite(min_improvement):
+        return (
+            False,
+            f"Rejected {candidate_card.skill_id}: non-finite min_improvement.",
+            {"base_mean": None, "cand_mean": None, "delta": None},
         )
 
+    base_vec = [float(x) for x in eval_scores_fn(skills)]
+    base_arr = np.asarray(base_vec, dtype=np.float64)
+
+    # Construct the EXACT post-commit candidate state (sanitizing origin & version/usage fields).
     cand_sm = SkillMemory()
     cand_sm.restore(skills.snapshot())
-    cand_sm.skills[candidate_card.skill_id] = candidate_card
-    cand_vec = [float(x) for x in eval_scores_fn(cand_sm)]
-    cand_finite = [x for x in cand_vec if np.isfinite(x)]
-    cand_mean = round(float(np.mean(cand_finite)), 4) if cand_finite else float("nan")
-    delta = round(cand_mean - base_mean, 4) if (np.isfinite(cand_mean) and np.isfinite(base_mean)) else None
+    next_ver = skills.version + 1
+    cand_sm.version = next_ver
+    safe_origin = "distilled_h_step" if candidate_card.origin == "seed" else candidate_card.origin
+    compared_ids: List[str] = []
 
     if use_bootstrap_ci:
-        conflicts = skills.detect_conflicts(candidate_card, min_jaccard=0.25)
-        compared_ids = [conflicts[0][0]] if conflicts else []
+        eval_card = SkillCard(**{**asdict(candidate_card), "origin": safe_origin, "version": next_ver})
+        conflicts = skills.detect_conflicts(eval_card, min_jaccard=0.25)
+        non_seed_conflicts = [sid for sid, _ in conflicts if skills.skills[sid].origin != "seed"]
+        if non_seed_conflicts:
+            compared_ids = [non_seed_conflicts[0]]
+            cand_sm.skills.pop(non_seed_conflicts[0], None)
+        cand_sm.skills[eval_card.skill_id] = eval_card
+    else:
+        eval_card = SkillCard(
+            skill_id=candidate_card.skill_id,
+            title=candidate_card.title,
+            task_type=candidate_card.task_type,
+            trigger=candidate_card.trigger,
+            guidance=candidate_card.guidance,
+            example_dsl=candidate_card.example_dsl,
+            tags=list(candidate_card.tags),
+            version=next_ver,
+            uses=1,
+            successes=1,
+            origin="distilled_h_step",
+        )
+        cand_sm.skills[eval_card.skill_id] = eval_card
+
+    cand_vec = [float(x) for x in eval_scores_fn(cand_sm)]
+    cand_arr = np.asarray(cand_vec, dtype=np.float64)
+
+    # Strict element-wise paired check: fail-closed on shape mismatch, empty vector, or ANY NaN/Inf.
+    if (
+        base_arr.shape != cand_arr.shape
+        or base_arr.size == 0
+        or not (np.all(np.isfinite(base_arr)) and np.all(np.isfinite(cand_arr)))
+    ):
+        return (
+            False,
+            f"Rejected {candidate_card.skill_id}: invalid or non-finite paired validation scores (fail-closed).",
+            {"base_mean": None, "cand_mean": None, "delta": None},
+        )
+
+    base_mean_raw = float(np.mean(base_arr))
+    cand_mean_raw = float(np.mean(cand_arr))
+    delta_raw = cand_mean_raw - base_mean_raw
+    base_mean_disp = round(base_mean_raw, 4)
+    cand_mean_disp = round(cand_mean_raw, 4)
+    delta_disp = round(delta_raw, 4)
+
+    if use_bootstrap_ci:
         admitted, msg, audit = skills.admit_with_conflict_arbitration(
-            candidate_card,
+            eval_card,
             val_scores_old=base_vec,
             val_scores_new=cand_vec,
             n_boot=n_boot,
             seed=seed,
             compared_skill_ids=compared_ids,
+            min_improvement=min_improvement,
         )
-        return admitted, msg, {"base_mean": base_mean, "cand_mean": cand_mean, "delta": delta, "audit": audit}
+        return admitted, msg, {"base_mean": base_mean_disp, "cand_mean": cand_mean_disp, "delta": delta_disp, "audit": audit}
 
     admitted, msg = skills.distill_from_verified_trace(
-        skill_id=candidate_card.skill_id,
-        title=candidate_card.title,
-        task_type=candidate_card.task_type,
-        trigger=candidate_card.trigger,
-        guidance=candidate_card.guidance,
-        example_dsl=candidate_card.example_dsl,
-        tags=candidate_card.tags,
-        val_score_before=base_mean,
-        val_score_after=cand_mean,
+        skill_id=eval_card.skill_id,
+        title=eval_card.title,
+        task_type=eval_card.task_type,
+        trigger=eval_card.trigger,
+        guidance=eval_card.guidance,
+        example_dsl=eval_card.example_dsl,
+        tags=eval_card.tags,
+        val_score_before=base_mean_raw,
+        val_score_after=cand_mean_raw,
         min_improvement=min_improvement,
     )
-    return admitted, msg, {"base_mean": base_mean, "cand_mean": cand_mean, "delta": delta}
+    return admitted, msg, {"base_mean": base_mean_disp, "cand_mean": cand_mean_disp, "delta": delta_disp}
 
 
 def default_seed_skills() -> List[SkillCard]:
@@ -342,6 +398,7 @@ class SkillMemory:
         arbitration_cost_calls: int = 0,
         compared_skill_ids: Optional[Sequence[str]] = None,
         min_pairs: int = 2,
+        min_improvement: float = 0.0,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """Verifiable conflict-aware skill admission: fail-closed on NaN, protect seeds, replace only compared conflicts."""
         existing = self.skills.get(candidate.skill_id)
@@ -372,7 +429,12 @@ class SkillMemory:
             seed=seed,
             min_pairs=min_pairs,
         )
-        valid_ci = bool(np.isfinite(mean_d) and np.isfinite(ci_lo) and np.isfinite(ci_hi))
+        valid_ci = bool(
+            np.isfinite(mean_d)
+            and np.isfinite(ci_lo)
+            and np.isfinite(ci_hi)
+            and np.isfinite(min_improvement)
+        )
         audit = {
             "candidate_id": candidate.skill_id,
             "conflicts": conflicts,
@@ -381,7 +443,7 @@ class SkillMemory:
             "arbitration_cost_calls": int(arbitration_cost_calls),
         }
 
-        if (not valid_ci) or (ci_lo <= 0.0):
+        if (not valid_ci) or (ci_lo <= min_improvement):
             self.history.append(
                 {
                     "skill_id": candidate.skill_id,
@@ -401,7 +463,7 @@ class SkillMemory:
                 )
             return (
                 False,
-                f"Rejected {candidate.skill_id}: paired Bootstrap 95% CI [{ci_lo:+.4f}, {ci_hi:+.4f}] does not strictly clear 0.",
+                f"Rejected {candidate.skill_id}: paired Bootstrap 95% CI [{ci_lo:+.4f}, {ci_hi:+.4f}] does not strictly clear {min_improvement:+.4f}.",
                 audit,
             )
 
@@ -411,13 +473,21 @@ class SkillMemory:
         if compared_skill_ids is not None:
             replace_targets = [sid for sid, _ in conflicts if sid in set(compared_skill_ids)]
         else:
-            replace_targets = [conflicts[0][0]] if conflicts else []
+            non_seed_conflicts = [sid for sid, _ in conflicts if self.skills[sid].origin != "seed"]
+            replace_targets = [non_seed_conflicts[0]] if non_seed_conflicts else []
         for inc_id in replace_targets:
             if inc_id in self.skills and self.skills[inc_id].origin != "seed":
                 del self.skills[inc_id]
                 replaced_ids.append(inc_id)
-        candidate.version = self.version
-        self.skills[candidate.skill_id] = candidate
+        # Copy candidate and sanitize origin so runtime admissions can never spoof protected `origin="seed"`.
+        committed_card = SkillCard(
+            **{
+                **asdict(candidate),
+                "version": self.version,
+                "origin": "distilled_h_step" if candidate.origin == "seed" else candidate.origin,
+            }
+        )
+        self.skills[committed_card.skill_id] = committed_card
         self.history.append(
             {
                 "skill_id": candidate.skill_id,

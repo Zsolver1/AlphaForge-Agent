@@ -342,10 +342,12 @@ def cmd_ui(args: argparse.Namespace) -> int:
     if env_data:
         p = Path(env_data)
         if not p.exists():
-            if p.resolve() == DEMO_NPZ.resolve():
-                build_demo_bundle(DEMO_DIR)
-            else:
-                raise FileNotFoundError(f"Explicitly specified --data path does not exist: {p}")
+            raise FileNotFoundError(
+                f"Explicitly specified --data path does not exist: {p}. "
+                "Omit --data to use the default/demo snapshot, or run `alphaforge demo` / `alphaforge fetch` first."
+            )
+        if p.suffix.lower() not in {".npz", ".db"}:
+            raise ValueError(f"Unsupported --data extension {p.suffix!r} for {p}; expected '.npz' or '.db'.")
         env["ALPHAFORGE_DATA_PATH"] = str(p)
     cmd = [sys.executable, "-m", "streamlit", "run", str(app_file), "--server.port", str(args.port)]
     return subprocess.call(cmd, env=env)

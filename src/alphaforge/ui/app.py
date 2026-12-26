@@ -363,12 +363,17 @@ def inject_custom_css() -> None:
 
 
 @st.cache_resource
-def load_market_panel(data_path: str) -> MarketPanel:
+def load_market_panel(data_path: str, strict_explicit: bool = False) -> MarketPanel:
     p = Path(data_path)
-    if p.exists() and p.suffix == ".npz":
+    ext = p.suffix.lower()
+    if p.exists() and ext == ".npz":
         return load_panel_npz(p)
-    if p.exists() and p.suffix == ".db":
+    if p.exists() and ext == ".db":
         return load_panel_from_sqlite(p, top_n_liquid=500)
+    if strict_explicit:
+        if not p.exists():
+            raise FileNotFoundError(f"Configured market panel path does not exist: {p}")
+        raise ValueError(f"Unsupported market panel extension {p.suffix!r} for {p}; expected '.npz' or '.db'.")
     return make_synthetic_panel(n_days=220, n_stocks=80)
 
 
@@ -541,7 +546,7 @@ def main() -> None:
         else:
             default_data = "data/raw/a_share_daily.db"
         data_path = st.text_input("行情快照路径 (.npz / .db)", value=default_data)
-        panel = load_market_panel(data_path)
+        panel = load_market_panel(data_path, strict_explicit=bool(env_override) and data_path == env_override)
         is_demo_mode = str(panel.metadata.get("source", "")).lower().startswith("synthetic")
         st.caption(f"标的池：`{panel.n_stocks}` 只 · `{panel.n_days}` 交易日 (`{panel.dates[0]} ~ {panel.dates[-1]}`)")
         if is_demo_mode:

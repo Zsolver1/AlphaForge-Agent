@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from alphaforge import cli as cli_mod
+from alphaforge.eval.hard_bench import evaluate_crowded_factor_episode_oos
 from alphaforge.eval.memory_poisoning import _causal_step_eval, run_memory_poisoning_benchmark
 from alphaforge.eval.rigorous_eval import (
     _daily_portfolio_stats,
@@ -33,10 +34,12 @@ from alphaforge.harness import (
 from alphaforge.sandbox import (
     BacktestConfig,
     PoolFactor,
+    backtest_expression,
     backtest_factor_matrix,
     evaluate_expression,
     make_synthetic_panel,
 )
+from alphaforge.sandbox.backtester import _max_drawdown
 
 
 def test_factor_structure_hook_ast_isomorphism_speed_and_no_false_positives() -> None:
@@ -312,27 +315,44 @@ def test_rigorous_eval_sign_oriented_fees_mdd_and_buffered_long_only_delta_sharp
 
 
 def test_memory_poisoning_causal_step_feedback_and_exact_dose() -> None:
-    """Step-k online feedback never peeks past realized_end, and poison dose scales accurately with n_tasks."""
+    """Step-k online feedback never peeks past realized_end (returns OR turnovers), and poison dose scales accurately."""
     base_rets = np.linspace(0.001, 0.002, 20)
     cand_a = np.linspace(0.002, 0.003, 20)
     cand_b = cand_a.copy()
     cand_b[10:] = -0.50  # Violently poison future days >= 10!
-    ev_a = _causal_step_eval({"daily_returns": cand_a, "ortho_ok": True}, base_rets, realized_end=8)
-    ev_b = _causal_step_eval({"daily_returns": cand_b, "ortho_ok": True}, base_rets, realized_end=8)
-    assert ev_a == ev_b, "Mutating OOS days >= realized_end must leave step-k feedback identical!"
+    to_a = np.full(20, 0.25)
+    to_b = to_a.copy()
+    to_b[10:] = 2.00  # Violently poison future daily turnovers >= 10!
+    ev_a = _causal_step_eval(
+        {"daily_returns": cand_a, "daily_turnovers": to_a, "max_corr": 0.2}, base_rets, realized_end=8
+    )
+    ev_b = _causal_step_eval(
+        {"daily_returns": cand_b, "daily_turnovers": to_b, "max_corr": 0.2}, base_rets, realized_end=8
+    )
+    assert ev_a == ev_b and ev_a["observed"] is True, "Mutating OOS days >= realized_end must leave step-k feedback identical!"
+
+    # realized_end < 2 must defer feedback cleanly instead of peeking forward.
+    ev_early = _causal_step_eval(
+        {"daily_returns": cand_a, "daily_turnovers": to_a, "max_corr": 0.2}, base_rets, realized_end=1
+    )
+    assert ev_early["observed"] is False
 
     panel = make_synthetic_panel(n_days=130, n_stocks=30, seed=23)
     rep = run_memory_poisoning_benchmark(
         panel,
-        poison_rates=(0.20,),
+        poison_rates=(0.0, 0.20),
         n_tasks=10,
         fixed_eval_budget=18,
         seed=23,
     )
-    arms = {r["method"]: r for r in rep["scenarios"]["poison_20pct"]}
+    arms_0 = {r["method"]: r for r in rep["scenarios"]["poison_0pct"]}
+    arms_20 = {r["method"]: r for r in rep["scenarios"]["poison_20pct"]}
     # With n_tasks=10 -> 5 ingest steps -> exact 20% = 1 poison event (not 2 / 40%!).
-    assert arms["Reflexion (Unverified)"]["poison_injected"] == 1
-    for row in arms.values():
+    assert arms_20["Reflexion (Unverified)"]["poison_injected"] == 1
+    # No-Memory arm must be invariant across p_rate (RNG decoupled from p_rate).
+    assert arms_0["No-Memory"]["task_success_rate_pct"] == arms_20["No-Memory"]["task_success_rate_pct"]
+    assert arms_0["No-Memory"]["mean_portfolio_delta_sharpe"] == arms_20["No-Memory"]["mean_portfolio_delta_sharpe"]
+    for row in arms_20.values():
         assert isinstance(row["recovered"], bool)
         assert isinstance(row["censored"], bool)
 
@@ -447,3 +467,208 @@ def test_same_state_paired_rsi_interleaving_evolution_and_rollback() -> None:
     assert "skill_rsi_r3_bad" not in sm.skills
     assert sm.version == v_start + 2
     assert info3["delta"] < 0.0
+
+
+def test_audit_regressions_ast_precision_warmup_cutoff_and_paired_gate(tmp_path: Path) -> None:
+    """Regression suite covering every P1/P2 audit counterexample."""
+    # 1. P1-06: Exact float/identity semantics (no 1e-12 epsilon collapse, no IEEE-754 reassociation).
+    c_zero = canonicalize_factor_ast("close + 0")
+    c_tiny = canonicalize_factor_ast("close + 1e-13")
+    assert c_zero is not None and c_tiny is not None
+    assert c_zero.canonical_hash != c_tiny.canonical_hash
+
+    c_reassoc_a = canonicalize_factor_ast("(close + 1e20) + -1e20")
+    c_reassoc_b = canonicalize_factor_ast("close + (1e20 + -1e20)")
+    assert c_reassoc_a is not None and c_reassoc_b is not None
+    assert c_reassoc_a.canonical_hash != c_reassoc_b.canonical_hash
+
+    # 2. P1-02 & P1-07: Warm-up prefix exclusion via eval_start_idx, initial equity 1.0 MDD, and hard_bench OOS sign flip.
+    assert np.isclose(_max_drawdown(np.array([-0.10, 0.0, 0.0])), -0.10, atol=1e-12)
+    panel = make_synthetic_panel(n_days=140, n_stocks=32, seed=42, plant_reversal_signal=True)
+    is_p = panel.slice_by_indices(0, 80)
+    oos_with_warm = panel.slice_by_indices(60, 140)  # 20 warm-up days from IS
+    bt_cfg = BacktestConfig(top_k_long_only=10, commission_buy_bps=20.0, commission_sell_bps=30.0)
+    bt_no_warm = backtest_expression("rank(returns)", oos_with_warm, config=bt_cfg, eval_start_idx=20)
+    assert str(bt_no_warm.dates[0]) == str(panel.dates[80])
+    assert bt_no_warm.ls_daily_turnovers is not None and bt_no_warm.ls_daily_turnovers.size == bt_no_warm.n_days
+
+    # Hard bench OOS evaluation must flip signal BEFORE backtest and exclude warm-up prefix.
+    fake_ep = type(
+        "_Ep",
+        (),
+        {
+            "artifacts": {
+                "backtests": [
+                    {
+                        "expression": "rank(returns)",
+                        "metrics": {"icir": 2.0, "turnover": 0.4},
+                        "diagnosis": {"stage": "qualified", "max_corr": 0.2},
+                    }
+                ],
+                "repairs": [],
+            }
+        },
+    )()
+    oos_res = evaluate_crowded_factor_episode_oos(
+        fake_ep,
+        is_panel=is_p,
+        oos_panel=oos_with_warm,
+        bt_cfg=bt_cfg,
+        pool_is_returns={},
+        oos_eval_start_idx=20,
+    )
+    gt_oos_bt = backtest_factor_matrix(
+        -evaluate_expression("rank(returns)", oos_with_warm),
+        oos_with_warm,
+        config=bt_cfg,
+        eval_start_idx=20,
+    )
+    assert np.isclose(oos_res["oos_net_sharpe"], float(gt_oos_bt.ls_sharpe), atol=1e-3)
+
+    # 3. P1-03 & P2-08: Frozen pool membership/IDs via fixed_factor_id + force_admit.
+    store = AlphaStore(":memory:", min_abs_icir=99.0)  # Impossible threshold
+    fid, _, admitted = store.record_factor(
+        bt_no_warm, name="frozen_member", fixed_factor_id="seed_fixed_1", force_admit=True
+    )
+    assert fid == "seed_fixed_1" and admitted is True
+    assert [pf.factor_id for pf in store.get_pool_factors()] == ["seed_fixed_1"]
+
+    # 4. P1-04, P1-05, P2-06: Strict paired validation (NaN fail-closed, unrounded delta, min_improvement, exact commit state, seed spoof guard).
+    sm = SkillMemory()
+    spoof_card = SkillCard(
+        skill_id="cand_spoof",
+        title="Spoof",
+        task_type="forge_factor",
+        trigger="拥挤池",
+        guidance="g",
+        tags=["x"],
+        origin="seed",  # Attempt to spoof protected seed origin!
+    )
+    ok_nan, _, _ = evaluate_paired_h_step_candidate(
+        sm,
+        spoof_card,
+        lambda s: [float("nan"), 0.9] if "cand_spoof" in s.skills else [1.0, 0.0],
+    )
+    assert not ok_nan, "NaN in paired scores MUST fail closed!"
+
+    ok_neg_tiny, _, _ = evaluate_paired_h_step_candidate(
+        sm,
+        spoof_card,
+        lambda s: [0.5 - 4e-5, 0.5 - 4e-5] if "cand_spoof" in s.skills else [0.5, 0.5],
+        min_improvement=0.0,
+    )
+    assert not ok_neg_tiny, "Tiny negative regression (-4e-5) MUST NOT be rounded up to 0 and admitted!"
+
+    ok_min_imp, _, _ = evaluate_paired_h_step_candidate(
+        sm,
+        spoof_card,
+        lambda s: [0.55, 0.56, 0.55, 0.56] if "cand_spoof" in s.skills else [0.50, 0.50, 0.50, 0.50],
+        min_improvement=0.20,
+        use_bootstrap_ci=True,
+        n_boot=200,
+    )
+    assert not ok_min_imp, "Bootstrap CI path MUST enforce min_improvement!"
+
+    seen_cand_state: Dict[str, Any] = {}
+
+    def _inspect_exact_state(s: SkillMemory) -> list[float]:
+        if "cand_spoof" in s.skills:
+            c = s.skills["cand_spoof"]
+            seen_cand_state["origin"] = c.origin
+            seen_cand_state["uses"] = c.uses
+            seen_cand_state["successes"] = c.successes
+            seen_cand_state["version"] = c.version
+            return [0.9, 0.9, 0.9, 0.9]
+        return [0.5, 0.5, 0.5, 0.5]
+
+    ok_exact, _, _ = evaluate_paired_h_step_candidate(sm, spoof_card, _inspect_exact_state, min_improvement=0.0)
+    assert ok_exact
+    committed = sm.skills["cand_spoof"]
+    assert committed.origin == "distilled_h_step" and spoof_card.origin == "seed"  # Caller not mutated, spoof stripped!
+    assert seen_cand_state == {
+        "origin": committed.origin,
+        "uses": committed.uses,
+        "successes": committed.successes,
+        "version": committed.version,
+    }
+
+    # 5. P1-08, P2-10, P2-11: strict_as_of_cutoff blocks future dates, post-rewrite eff_sig dedups, trace persists hook meta.
+    cutoff_date = str(panel.dates[90])
+    future_date = str(panel.dates[120])
+
+    class _RewriteHook:
+        def before_tool(self, tool_name: str, args: Dict[str, Any], artifacts: Dict[str, Any], turn_idx: int) -> PreToolDecision:
+            if tool_name == "score_stock" and args.get("symbol") == "ALIAS_A":
+                return PreToolDecision(allow=True, replacement_args={"symbol": str(panel.symbols[0]), "as_of_date": cutoff_date})
+            return PreToolDecision(allow=True)
+
+    trace_store = AlphaStore(":memory:")
+    ag_strict = AlphaForgeAgent(
+        panel,
+        store=trace_store,
+        strict_as_of_cutoff=cutoff_date,
+        default_as_of_date=cutoff_date,
+        pre_tool_hooks=[_RewriteHook()],
+        max_turns=5,
+    )
+    ep_strict = ag_strict.run_episode(
+        "严格截止日测试",
+        ScriptedBackend(
+            [
+                # Attempt future lookahead -> MUST be blocked by strict_as_of_cutoff!
+                json.dumps({"action": "tool", "tool": "score_stock", "args": {"symbol": str(panel.symbols[0]), "as_of_date": future_date}}),
+                # Normal call at cutoff_date -> succeeds
+                json.dumps({"action": "tool", "tool": "score_stock", "args": {"symbol": str(panel.symbols[0]), "as_of_date": cutoff_date}}),
+                # Different raw args rewritten to SAME effective args -> MUST be deduped via eff_sig!
+                json.dumps({"action": "tool", "tool": "score_stock", "args": {"symbol": "ALIAS_A"}}),
+                json.dumps({"action": "final", "answer": "{{E1}}，仅供参考。", "evidence_ids": ["E1"]}),
+            ]
+        ),
+        task_type="ask_stock",
+        record_trace=True,
+    )
+    assert "LOOKAHEAD_BLOCKED" in (ep_strict.turns[0].tool_observation or "")
+    assert ep_strict.turns[2].duplicate_blocked is True
+    row = trace_store.conn.execute("SELECT turns_json FROM traces WHERE episode_id = ?", (ep_strict.episode_id,)).fetchone()
+    saved_turns = json.loads(row["turns_json"])
+    assert saved_turns[1]["hook_latency_ms"] is not None
+    assert saved_turns[1]["effective_tool"] == "score_stock"
+
+    # 6. P2-01, P2-07, P2-12, P2-13: blend weight validation & w=0 invariance, bucket rotation, repair stages, cmd_ui fail-closed.
+    with pytest.raises(ValueError, match="blend weight"):
+        evaluate_marginal_portfolio_contribution(
+            is_p, panel.slice_by_indices(80, 140), [("x", "rank(returns)")], blend_weights=(-0.1,)
+        )
+    marg_w0 = evaluate_marginal_portfolio_contribution(
+        is_p,
+        panel.slice_by_indices(80, 140),
+        [("x", "rank(returns)")],
+        blend_weights=(0.0,),
+        portfolio_mode="long_only",
+    )
+    assert marg_w0["candidates"][0]["long_only_best_blend"]["delta_sharpe"] == 0.0
+    assert marg_w0["candidates"][0]["long_only_best_blend"]["delta_excess_sharpe"] == 0.0
+
+    rot0 = interleave_round_tasks(
+        [{"task_id": "f0", "task_type": "forge_factor"}],
+        [{"task_id": "a0", "bucket": "b1"}, {"task_id": "a1", "bucket": "b2"}],
+        round_idx=0,
+    )
+    rot1 = interleave_round_tasks(
+        [{"task_id": "f0", "task_type": "forge_factor"}],
+        [{"task_id": "a0", "bucket": "b1"}, {"task_id": "a1", "bucket": "b2"}],
+        round_idx=1,
+    )
+    assert rot0[0]["task_id"] != rot1[0]["task_id"]
+
+    adv_to = diagnose_and_suggest_repairs(
+        {"expression": "rank(returns)", "metrics": {"turnover": 0.4, "coverage": 0.70, "icir": 1.0}, "diagnosis": {"stage": "turnover_repair"}}
+    )
+    assert {"high_turnover", "low_coverage"} <= set(adv_to["etiologies"])
+
+    with pytest.raises(FileNotFoundError, match="Explicitly specified --data"):
+        cli_mod.cmd_ui(cli_mod.argparse.Namespace(data=str(tmp_path / "missing_ui.npz"), port=8501))
+    bad_ext = tmp_path / "bad.csv"
+    bad_ext.write_text("a,b\n1,2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported --data extension"):
+        cli_mod.cmd_ui(cli_mod.argparse.Namespace(data=str(bad_ext), port=8501))

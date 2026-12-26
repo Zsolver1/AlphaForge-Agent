@@ -514,6 +514,7 @@ def evaluate_crowded_factor_episode_oos(
     oos_panel: MarketPanel,
     bt_cfg: BacktestConfig,
     pool_is_returns: Dict[str, np.ndarray],
+    oos_eval_start_idx: int = 0,
 ) -> Dict[str, Any]:
     """Evaluate discovered factor strictly OUT-OF-SAMPLE on unseen OOS panel (unbounded RankIC & Net Sharpe!)."""
     backtests = ep.artifacts.get("backtests") or []
@@ -583,28 +584,35 @@ def evaluate_crowded_factor_episode_oos(
     alpha_retention = 0.0
     oos_to = best_to
     try:
-        oos_mat = evaluate_expression(best_expr, oos_panel, max_depth=12, max_length=420)
         is_mat = evaluate_expression(best_expr, is_panel, max_depth=12, max_length=420)
-        oos_bt = backtest_factor_matrix(oos_mat, oos_panel, expression=best_expr, config=bt_cfg)
         is_bt_sign = backtest_factor_matrix(is_mat, is_panel, expression=best_expr, config=bt_cfg)
         is_ic = float(is_bt_sign.rank_ic_mean)
         sign = 1.0 if is_ic >= 0.0 else -1.0
+        # Orient the SIGNAL matrix on IS BEFORE backtesting on OOS so transaction fees are always subtracted.
+        oos_mat = evaluate_expression(best_expr, oos_panel, max_depth=12, max_length=420)
+        oos_bt = backtest_factor_matrix(
+            sign * oos_mat,
+            oos_panel,
+            expression=best_expr if sign > 0.0 else f"-({best_expr})",
+            config=bt_cfg,
+            eval_start_idx=oos_eval_start_idx,
+        )
         oos_abs_ic_pct = abs(float(oos_bt.rank_ic_mean)) * 100.0
-        oos_signed_ic = sign * float(oos_bt.rank_ic_mean) * 100.0
-        oos_rank_icir = sign * float(oos_bt.icir)
-        oos_net_sharpe = sign * float(oos_bt.ls_sharpe)
+        oos_signed_ic = float(oos_bt.rank_ic_mean) * 100.0
+        oos_rank_icir = float(oos_bt.icir)
+        oos_net_sharpe = float(oos_bt.ls_sharpe)
         oos_to = float(oos_bt.avg_daily_turnover)
-        # Qlib / RD-Agent(Q) ARR (annualized return) & MDD (maximum drawdown) on oriented daily OOS LS returns.
-        d_rets = sign * np.nan_to_num(oos_bt.ls_daily_returns, nan=0.0)
+        # Qlib / RD-Agent(Q) ARR & MDD on oriented, fee-subtracted daily OOS LS returns (including initial equity 1.0).
+        d_rets = np.nan_to_num(oos_bt.ls_daily_returns, nan=0.0)
         if d_rets.size > 0:
-            eq = np.cumprod(1.0 + np.clip(d_rets, -0.5, 0.5))
+            eq = np.concatenate([[1.0], np.cumprod(1.0 + np.clip(d_rets, -0.5, 0.5))])
             oos_arr_pct = (float(eq[-1]) ** (242.0 / max(d_rets.size, 1)) - 1.0) * 100.0
             peaks = np.maximum.accumulate(eq)
             dd = np.where(peaks > 1e-12, (peaks - eq) / peaks, 0.0)
             oos_mdd_pct = float(np.max(dd)) * 100.0
         # AlphaAgent (KDD'25) OOS Alpha Retention Ratio (clipped to [-2, 2] to avoid div-by-tiny-IC noise).
         if abs(is_ic) > 0.005:
-            alpha_retention = float(np.clip((sign * float(oos_bt.rank_ic_mean)) / abs(is_ic), -2.0, 2.0))
+            alpha_retention = float(np.clip(float(oos_bt.rank_ic_mean) / abs(is_ic), -2.0, 2.0))
     except Exception:
         pass
 

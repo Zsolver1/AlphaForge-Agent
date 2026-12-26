@@ -25,6 +25,7 @@ class BacktestConfig:
     annualization_days: int = 242
     rebalance_period: int = 1  # 1 = daily (default); e.g. 5 = weekly, 10 = bi-weekly swing rebalance
     hold_buffer_ratio: float = 0.0  # 0.0 = strict Top-K; e.g. 0.5 keeps held names ranked in Top-K*(1+0.5)
+    eval_start_idx: int = 0  # Optional warm-up prefix excluded from reported metrics & simulation
 
 
 @dataclass
@@ -57,6 +58,7 @@ class BacktestResult:
     excess_daily_returns: np.ndarray = field(repr=False)
     long_only_avg_daily_turnover: float = 0.0
     long_only_daily_returns: Optional[np.ndarray] = field(default=None, repr=False)
+    ls_daily_turnovers: Optional[np.ndarray] = field(default=None, repr=False)
 
     def summary_dict(self) -> Dict[str, float]:
         return {
@@ -130,7 +132,7 @@ def _max_drawdown(daily_returns: np.ndarray) -> float:
     clean = np.where(np.isfinite(daily_returns), daily_returns, 0.0)
     if clean.size == 0:
         return 0.0
-    equity = np.cumprod(1.0 + clean)
+    equity = np.concatenate([[1.0], np.cumprod(1.0 + clean)])
     peaks = np.maximum.accumulate(equity)
     dd = np.where(peaks > 0.0, equity / peaks - 1.0, 0.0)
     return float(np.min(dd))
@@ -193,8 +195,14 @@ def backtest_factor_matrix(
     expression: str = "<matrix>",
     ast_hash: str = "",
     config: Optional[BacktestConfig] = None,
+    eval_start_idx: int = 0,
 ) -> BacktestResult:
-    """Backtest a precomputed [T, N] factor matrix under strict A-share constraints."""
+    """Backtest a precomputed [T, N] factor matrix under strict A-share constraints.
+
+    When `eval_start_idx > 0`, rows `[0 : eval_start_idx)` are treated strictly as warm-up history
+    (already consumed when evaluating rolling factor expressions) and excluded from all reported
+    metrics, returns, IC, turnover, and portfolio simulation.
+    """
     cfg = config or BacktestConfig()
     if cfg.rebalance_period < 1:
         raise ValueError(f"rebalance_period must be >= 1, got {cfg.rebalance_period}")
@@ -202,10 +210,19 @@ def backtest_factor_matrix(
         raise ValueError(f"hold_buffer_ratio must be finite and >= 0.0, got {cfg.hold_buffer_ratio}")
     if cfg.top_k_long_only < 1:
         raise ValueError(f"top_k_long_only must be >= 1, got {cfg.top_k_long_only}")
+    if eval_start_idx < 0 or cfg.eval_start_idx < 0:
+        raise ValueError(f"eval_start_idx must be >= 0, got {eval_start_idx} / config={cfg.eval_start_idx}")
+    eff_start = int(eval_start_idx) if int(eval_start_idx) > 0 else int(cfg.eval_start_idx)
     if factor.shape != (panel.n_days, panel.n_stocks):
         raise ValueError(
             f"Factor shape {factor.shape} does not match panel shape {(panel.n_days, panel.n_stocks)}"
         )
+
+    if eff_start > 0:
+        if eff_start >= panel.n_days:
+            raise ValueError(f"eval_start_idx={eff_start} >= panel.n_days={panel.n_days}")
+        panel = panel.slice_by_indices(eff_start, panel.n_days)
+        factor = factor[eff_start:]
 
     delay = cfg.execution_delay
     t_len, n_stocks = factor.shape
@@ -428,6 +445,7 @@ def backtest_factor_matrix(
         excess_daily_returns=excess_rets,
         long_only_avg_daily_turnover=float(np.mean(lo_turnovers)) if eff_days > 0 else 0.0,
         long_only_daily_returns=lo_rets,
+        ls_daily_turnovers=ls_turnovers,
     )
 
 
@@ -436,6 +454,7 @@ def backtest_expression(
     panel: MarketPanel,
     *,
     config: Optional[BacktestConfig] = None,
+    eval_start_idx: int = 0,
 ) -> BacktestResult:
     """Validate, evaluate, and backtest a DSL factor expression on an A-share MarketPanel."""
     val = validate_expression(expr)
@@ -448,4 +467,5 @@ def backtest_expression(
         expression=expr.strip(),
         ast_hash=val.ast_hash,
         config=config,
+        eval_start_idx=eval_start_idx,
     )
