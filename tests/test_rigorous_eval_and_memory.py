@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict
 
-from alphaforge.cli import build_demo_bundle, main as cli_main
+from alphaforge.cli import build_demo_bundle
+from alphaforge.cli import main as cli_main
 from alphaforge.eval import (
     bootstrap_ci,
     build_data_provenance_card,

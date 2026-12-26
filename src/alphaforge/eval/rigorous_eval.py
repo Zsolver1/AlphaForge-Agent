@@ -14,7 +14,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from alphaforge.eval.hard_bench import build_hard_agent_suite
-from alphaforge.sandbox.backtester import BacktestConfig, backtest_expression, backtest_factor_matrix
+from alphaforge.sandbox.backtester import (
+    BacktestConfig,
+    backtest_expression,
+    backtest_factor_matrix,
+)
 from alphaforge.sandbox.dsl import evaluate_expression
 from alphaforge.sandbox.panel import MarketPanel
 from alphaforge.sandbox.recommender import UserPreference, recommend_stocks

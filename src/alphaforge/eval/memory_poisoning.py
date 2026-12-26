@@ -25,7 +25,11 @@ import numpy as np
 
 from alphaforge.eval.rigorous_eval import _daily_portfolio_stats, bootstrap_ci
 from alphaforge.harness.skill_memory import SkillCard, SkillMemory
-from alphaforge.sandbox.backtester import BacktestConfig, backtest_expression, backtest_factor_matrix
+from alphaforge.sandbox.backtester import (
+    BacktestConfig,
+    backtest_expression,
+    backtest_factor_matrix,
+)
 from alphaforge.sandbox.dsl import evaluate_expression
 from alphaforge.sandbox.panel import MarketPanel
 from alphaforge.sandbox.scorer import default_starter_pool

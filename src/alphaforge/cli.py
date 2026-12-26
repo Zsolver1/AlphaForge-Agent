@@ -17,7 +17,13 @@ from alphaforge.eval import (
     run_memory_poisoning_benchmark,
     run_mmr_pareto_benchmark,
 )
-from alphaforge.harness import AlphaForgeAgent, AlphaStore, ScriptedBackend, SkillMemory, render_grounded_pitch
+from alphaforge.harness import (
+    AlphaForgeAgent,
+    AlphaStore,
+    ScriptedBackend,
+    SkillMemory,
+    render_grounded_pitch,
+)
 from alphaforge.sandbox import (
     BacktestConfig,
     MarketPanel,
@@ -95,7 +101,7 @@ def build_demo_bundle(out_dir: Path = DEMO_DIR, *, seed: int = 202612) -> Dict[s
             json.dumps(
                 {
                     "action": "final",
-                    "answer": f"经量化诊断，{{{{E1}}}}，综合表现居中偏稳，核心驱动因子为 {{{{E2}}}}。风险提示：本演示基于仿真行情，不构成投资建议。",
+                    "answer": "经量化诊断，{{E1}}，综合表现居中偏稳，核心驱动因子为 {{E2}}。风险提示：本演示基于仿真行情，不构成投资建议。",
                     "evidence_ids": ["E1", "E2"],
                 },
                 ensure_ascii=False,
