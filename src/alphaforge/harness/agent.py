@@ -20,7 +20,7 @@ from alphaforge.sandbox.evidence import (
     build_scorecard_evidence,
     hydrate_evidence_template,
 )
-from alphaforge.sandbox.panel import MarketPanel
+from alphaforge.sandbox.panel import MarketPanel, normalize_trade_date
 from alphaforge.sandbox.recommender import (
     RecommendationResult,
     UserPreference,
@@ -237,6 +237,7 @@ class AlphaForgeAgent:
         backtest_config: Optional[BacktestConfig] = None,
         max_turns: int = 4,
         default_as_of_date: Optional[str] = None,
+        strict_as_of_cutoff: Optional[str] = None,
         pre_tool_hooks: Optional[Sequence[PreToolHook]] = None,
     ) -> None:
         self.panel = panel
@@ -245,7 +246,35 @@ class AlphaForgeAgent:
         self.backtest_config = backtest_config or BacktestConfig()
         self.max_turns = int(max_turns)
         self.default_as_of_date = default_as_of_date
+        self.strict_as_of_cutoff = normalize_trade_date(strict_as_of_cutoff) if strict_as_of_cutoff else None
         self.pre_tool_hooks: List[PreToolHook] = list(pre_tool_hooks or [])
+
+    def _resolve_as_of_date(self, requested: Any) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve requested as_of_date against default_as_of_date and enforce strict_as_of_cutoff if set."""
+        as_of = requested or self.default_as_of_date
+        if isinstance(as_of, str) and as_of.strip().lower() in {"", "latest"}:
+            as_of = self.default_as_of_date
+        if self.strict_as_of_cutoff is not None:
+            if as_of is None:
+                return self.strict_as_of_cutoff, None
+            req_norm = normalize_trade_date(str(as_of))
+            if req_norm > self.strict_as_of_cutoff:
+                return (
+                    None,
+                    f"LOOKAHEAD_BLOCKED: requested as_of_date {req_norm} exceeds strict cutoff {self.strict_as_of_cutoff}.",
+                )
+            return req_norm, None
+        return (str(as_of) if as_of is not None else None), None
+
+    def _effective_factor_panel(self) -> MarketPanel:
+        """Return causal panel slice honoring both default_as_of_date and strict_as_of_cutoff."""
+        cutoff = self.default_as_of_date
+        if self.strict_as_of_cutoff is not None:
+            if cutoff is None:
+                cutoff = self.strict_as_of_cutoff
+            else:
+                cutoff = min(normalize_trade_date(str(cutoff)), self.strict_as_of_cutoff)
+        return self.panel.slice_as_of(cutoff) if cutoff else self.panel
 
     def active_pool(self) -> List[PoolFactor]:
         pool = self.store.get_pool_factors()
@@ -317,11 +346,7 @@ class AlphaForgeAgent:
                     "duplicate_factor_id": dup_id,
                     "hint": f"Expression AST already exists as {dup_id}. Propose a structurally different formula.",
                 }
-            eval_panel = (
-                self.panel.slice_as_of(self.default_as_of_date)
-                if self.default_as_of_date
-                else self.panel
-            )
+            eval_panel = self._effective_factor_panel()
             bt = backtest_expression(expr, eval_panel, config=self.backtest_config)
             fid, diag, _ = self.store.record_factor(
                 bt,
@@ -358,11 +383,7 @@ class AlphaForgeAgent:
             val = validate_expression(cand_expr)
             if not val.valid:
                 return {"ok": False, "tool": tool_name, "violations": list(val.violations)}
-            eval_panel = (
-                self.panel.slice_as_of(self.default_as_of_date)
-                if self.default_as_of_date
-                else self.panel
-            )
+            eval_panel = self._effective_factor_panel()
             rep, best_bt = run_residual_repair(
                 cand_expr,
                 peer_expr,
@@ -397,9 +418,10 @@ class AlphaForgeAgent:
 
         if tool_name == "score_stock":
             sym = str(args.get("symbol", "")).strip()
-            as_of = args.get("as_of_date") or self.default_as_of_date
-            if isinstance(as_of, str) and as_of.lower() == "latest":
-                as_of = self.default_as_of_date
+            as_of, cutoff_err = self._resolve_as_of_date(args.get("as_of_date"))
+            if cutoff_err is not None:
+                artifacts["syntax_lookahead_violation"] = True
+                return {"ok": False, "tool": tool_name, "error": cutoff_err}
             try:
                 card = score_stock(
                     self.panel,
@@ -421,9 +443,10 @@ class AlphaForgeAgent:
             style = str(args.get("style", "balanced")).strip() or "balanced"
             top_k = int(args.get("top_k", 5))
             top_k = max(1, min(10, top_k))
-            as_of = args.get("as_of_date") or self.default_as_of_date
-            if isinstance(as_of, str) and as_of.lower() == "latest":
-                as_of = self.default_as_of_date
+            as_of, cutoff_err = self._resolve_as_of_date(args.get("as_of_date"))
+            if cutoff_err is not None:
+                artifacts["syntax_lookahead_violation"] = True
+                return {"ok": False, "tool": tool_name, "error": cutoff_err}
             anchor_sym = args.get("anchor_symbol")
             if isinstance(anchor_sym, str) and not anchor_sym.strip():
                 anchor_sym = None
@@ -618,10 +641,12 @@ class AlphaForgeAgent:
 
             seen_calls.add(sig)
             hook_blocked = False
+            hook_t0 = time.perf_counter()
             for hook in self.pre_tool_hooks:
                 dec = hook.before_tool(t_name, t_args, artifacts, t_idx)
                 if not dec.allow:
                     hook_blocked = True
+                    hook_ms = round((time.perf_counter() - hook_t0) * 1000.0, 3)
                     obs = (
                         f"[Turn {t_idx + 1}/{self.max_turns} | Remaining: {remaining} | PRE_TOOL_HOOK_BLOCKED] "
                         f"{dec.reason or 'Action intercepted by external PreToolHook.'}"
@@ -634,17 +659,52 @@ class AlphaForgeAgent:
                             tool_name=t_name,
                             tool_observation=obs,
                             hook_blocked=True,
-                            meta=gen_meta,
+                            latency_ms=hook_ms,
+                            meta={
+                                **gen_meta,
+                                "hook_latency_ms": hook_ms,
+                                "effective_tool": t_name,
+                                "effective_args": t_args,
+                            },
                         )
                     )
                     messages.append({"role": "user", "content": obs})
                     break
                 if dec.replacement_tool is not None:
                     t_name = dec.replacement_tool
-                    if dec.replacement_args is not None:
-                        t_args = dec.replacement_args
+                if dec.replacement_args is not None:
+                    t_args = dec.replacement_args
             if hook_blocked:
                 continue
+            hook_ms = round((time.perf_counter() - hook_t0) * 1000.0, 3)
+
+            eff_sig = json.dumps({"tool": t_name, "args": t_args}, sort_keys=True, ensure_ascii=False)
+            if eff_sig != sig and eff_sig in seen_calls:
+                duplicate_blocks += 1
+                obs = (
+                    f"[Turn {t_idx + 1}/{self.max_turns} | Remaining: {remaining} | DUPLICATE_BLOCKED] "
+                    f"Rewritten call {t_name} matches an already executed call. Try a different action or output action='final'."
+                )
+                turns.append(
+                    AgentTurnRecord(
+                        turn_idx=t_idx,
+                        raw_output=raw_out,
+                        parsed_action=action,
+                        tool_name=t_name,
+                        tool_observation=obs,
+                        duplicate_blocked=True,
+                        latency_ms=hook_ms,
+                        meta={
+                            **gen_meta,
+                            "hook_latency_ms": hook_ms,
+                            "effective_tool": t_name,
+                            "effective_args": t_args,
+                        },
+                    )
+                )
+                messages.append({"role": "user", "content": obs})
+                continue
+            seen_calls.add(eff_sig)
 
             tool_calls_count += 1
             t_start = time.perf_counter()
@@ -653,6 +713,10 @@ class AlphaForgeAgent:
             except Exception as exc:
                 result = {"ok": False, "tool": t_name, "error": str(exc)}
             t_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            # Surface non-blocking structure/repair advisories to the agent without mutating tool results.
+            advisories = artifacts.get("structure_advisories") or []
+            if advisories and advisories[-1].get("turn_idx") == t_idx and isinstance(result, dict):
+                result = {**result, "structure_advisory": advisories[-1]}
             obs_payload = json.dumps(result, ensure_ascii=False)
             if remaining <= 0:
                 header = f"[Turn {t_idx + 1}/{self.max_turns} | FINAL_TURN_REQUIRED] Summarize strictly using this observation as action='final':"
@@ -667,7 +731,12 @@ class AlphaForgeAgent:
                     tool_name=t_name,
                     tool_observation=obs,
                     latency_ms=t_ms,
-                    meta=gen_meta,
+                    meta={
+                        **gen_meta,
+                        "hook_latency_ms": hook_ms,
+                        "effective_tool": t_name,
+                        "effective_args": t_args,
+                    },
                 )
             )
             messages.append({"role": "user", "content": obs})
@@ -706,6 +775,9 @@ class AlphaForgeAgent:
                         "duplicate_blocked": t.duplicate_blocked,
                         "hook_blocked": t.hook_blocked,
                         "latency_ms": t.latency_ms,
+                        "hook_latency_ms": t.meta.get("hook_latency_ms"),
+                        "effective_tool": t.meta.get("effective_tool"),
+                        "effective_args": t.meta.get("effective_args"),
                     }
                     for t in ep.turns
                 ],

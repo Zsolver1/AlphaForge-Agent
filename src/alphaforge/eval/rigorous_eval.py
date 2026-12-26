@@ -12,17 +12,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pandas as pd
 
 from alphaforge.eval.hard_bench import build_hard_agent_suite
 from alphaforge.sandbox.backtester import (
     BacktestConfig,
-    backtest_expression,
+    BacktestResult,
     backtest_factor_matrix,
 )
 from alphaforge.sandbox.dsl import evaluate_expression
 from alphaforge.sandbox.panel import MarketPanel
 from alphaforge.sandbox.recommender import UserPreference, recommend_stocks
-from alphaforge.sandbox.scorer import default_starter_pool
+from alphaforge.sandbox.scorer import PoolFactor, default_starter_pool
 
 
 def bootstrap_ci(
@@ -151,7 +152,8 @@ def _daily_portfolio_stats(daily_rets: np.ndarray) -> Dict[str, float]:
         return {"sharpe": 0.0, "arr_pct": 0.0, "mdd_pct": 0.0, "ann_vol_pct": 0.0}
     std = float(np.std(r, ddof=1)) if r.size > 1 else 0.0
     sharpe = float(np.mean(r) / std * np.sqrt(242.0)) if std > 1e-12 else 0.0
-    eq = np.cumprod(1.0 + np.clip(r, -0.5, 0.5))
+    # Include initial equity 1.0 before day 0 so an immediate day-0 drawdown is accurately captured.
+    eq = np.concatenate([[1.0], np.cumprod(1.0 + np.clip(r, -0.95, 2.0))])
     arr_pct = (float(eq[-1]) ** (242.0 / max(r.size, 1)) - 1.0) * 100.0
     peaks = np.maximum.accumulate(eq)
     dd = np.where(peaks > 1e-12, (peaks - eq) / peaks, 0.0)
@@ -161,8 +163,41 @@ def _daily_portfolio_stats(daily_rets: np.ndarray) -> Dict[str, float]:
         "sharpe": round(sharpe, 3),
         "arr_pct": round(arr_pct, 2),
         "mdd_pct": round(mdd_pct, 2),
-        "ann_vol_pct": round(ann_vol_pct, 2),
+        "ann_vol_pct": round(float(ann_vol_pct), 2),
     }
+
+
+def _cs_centered_rank(mat: np.ndarray) -> np.ndarray:
+    """Strictly causal per-row centered percentile rank in [-0.5, +0.5]."""
+    return pd.DataFrame(mat).rank(axis=1, pct=True, method="average").to_numpy(dtype=np.float64) - 0.5
+
+
+def _backtest_oriented_pair(
+    expr: str,
+    is_panel: MarketPanel,
+    oos_panel: MarketPanel,
+    cfg: BacktestConfig,
+    *,
+    max_depth: int = 12,
+    max_length: int = 420,
+) -> Tuple[float, BacktestResult, BacktestResult, np.ndarray]:
+    """Determine sign strictly on `is_panel`, then flip the SIGNAL BEFORE backtesting so fees are always subtracted."""
+    is_mat = evaluate_expression(expr, is_panel, max_depth=max_depth, max_length=max_length)
+    is_bt_raw = backtest_factor_matrix(is_mat, is_panel, expression=expr, config=cfg)
+    sign = 1.0 if float(is_bt_raw.rank_ic_mean) >= 0.0 else -1.0
+    if sign < 0.0:
+        is_bt = backtest_factor_matrix(-is_mat, is_panel, expression=f"-({expr})", config=cfg)
+    else:
+        is_bt = is_bt_raw
+    oos_mat = evaluate_expression(expr, oos_panel, max_depth=max_depth, max_length=max_length)
+    oos_oriented_mat = sign * oos_mat
+    oos_bt = backtest_factor_matrix(
+        oos_oriented_mat,
+        oos_panel,
+        expression=expr if sign > 0.0 else f"-({expr})",
+        config=cfg,
+    )
+    return sign, is_bt, oos_bt, oos_oriented_mat
 
 
 def _bootstrap_sharpe_delta(
@@ -203,34 +238,87 @@ def evaluate_marginal_portfolio_contribution(
     *,
     blend_weights: Sequence[float] = (0.10, 0.15, 0.20, 0.25),
     bt_cfg: Optional[BacktestConfig] = None,
+    base_pool: Optional[Sequence[PoolFactor]] = None,
+    portfolio_mode: str = "long_short",
+    long_only_cfg: Optional[BacktestConfig] = None,
 ) -> Dict[str, Any]:
-    """Measure marginal OOS portfolio ΔSharpe & ΔMDD when adding each candidate factor to the 6-factor baseline pool.
+    """Measure marginal OOS portfolio ΔSharpe & ΔMDD when adding each candidate factor to the active pool.
 
-    Factor sign orientation is determined strictly on `is_panel` (zero OOS peeking).
+    Factor sign orientation is determined strictly on `is_panel` (zero OOS peeking) and applied to the
+    signal matrix BEFORE backtesting so transaction costs are always properly deducted (never sign-flipped).
+    When `portfolio_mode` is `"long_only"` or `"both"`, also evaluates a unified combined-signal executable
+    buffered Long-Only portfolio (single turnover & fee-inclusive cash ledger).
     """
+    if portfolio_mode not in {"long_short", "long_only", "both"}:
+        raise ValueError(f"portfolio_mode must be 'long_short', 'long_only', or 'both', got {portfolio_mode!r}")
+    for w_chk in blend_weights:
+        wf = float(w_chk)
+        if (not np.isfinite(wf)) or wf < 0.0 or wf > 1.0:
+            raise ValueError(f"Each blend weight must be finite and in [0.0, 1.0], got {w_chk!r}")
+
     cfg = bt_cfg or BacktestConfig()
-    starter = default_starter_pool()
+    lo_cfg = long_only_cfg or BacktestConfig(
+        execution_delay=cfg.execution_delay,
+        enforce_t_plus_1=cfg.enforce_t_plus_1,
+        enforce_limit_up_down=cfg.enforce_limit_up_down,
+        neutralize_industry_and_cap=cfg.neutralize_industry_and_cap,
+        commission_buy_bps=cfg.commission_buy_bps,
+        commission_sell_bps=cfg.commission_sell_bps,
+        top_k_long_only=cfg.top_k_long_only,
+        max_weight_per_stock=cfg.max_weight_per_stock,
+        annualization_days=cfg.annualization_days,
+        rebalance_period=cfg.rebalance_period if cfg.rebalance_period > 1 else 5,
+        hold_buffer_ratio=cfg.hold_buffer_ratio if cfg.hold_buffer_ratio > 0.0 else 0.5,
+    )
+    pool = list(base_pool) if base_pool is not None else default_starter_pool()
+    if not pool:
+        raise ValueError("base_pool cannot be empty.")
 
     base_is_rets: Dict[str, np.ndarray] = {}
     base_oos_list: List[np.ndarray] = []
-    for pf in starter:
-        is_bt = backtest_expression(pf.expression, is_panel, config=cfg)
-        sign = 1.0 if float(is_bt.rank_ic_mean) >= 0.0 else -1.0
-        base_is_rets[pf.factor_id] = sign * np.nan_to_num(is_bt.ls_daily_returns, nan=0.0)
-        oos_bt = backtest_expression(pf.expression, oos_panel, config=cfg)
-        base_oos_list.append(sign * np.nan_to_num(oos_bt.ls_daily_returns, nan=0.0))
+    base_oos_rank_num = np.zeros((oos_panel.n_days, oos_panel.n_stocks), dtype=np.float64)
+    base_oos_rank_den = np.zeros((oos_panel.n_days, oos_panel.n_stocks), dtype=np.float64)
+
+    for pf in pool:
+        _sign, is_bt, oos_bt, oos_oriented_mat = _backtest_oriented_pair(
+            pf.expression, is_panel, oos_panel, cfg
+        )
+        base_is_rets[pf.factor_id] = np.nan_to_num(is_bt.ls_daily_returns, nan=0.0)
+        base_oos_list.append(np.nan_to_num(oos_bt.ls_daily_returns, nan=0.0))
+        if portfolio_mode in {"long_only", "both"}:
+            r_pf = _cs_centered_rank(oos_oriented_mat)
+            w_pf = max(abs(float(pf.weight)), 1e-6)
+            ok = np.isfinite(r_pf)
+            base_oos_rank_num = np.where(ok, base_oos_rank_num + w_pf * r_pf, base_oos_rank_num)
+            base_oos_rank_den = np.where(ok, base_oos_rank_den + w_pf, base_oos_rank_den)
 
     base_oos_port = np.mean(np.stack(base_oos_list, axis=0), axis=0)
     base_stats = _daily_portfolio_stats(base_oos_port)
 
+    need_lo = portfolio_mode in {"long_only", "both"}
+    base_comp_sig: Optional[np.ndarray] = None
+    base_lo_bt: Optional[BacktestResult] = None
+    base_lo_stats: Optional[Dict[str, float]] = None
+    base_lo_ex_stats: Optional[Dict[str, float]] = None
+    if need_lo:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            base_comp_sig = np.where(base_oos_rank_den > 0.0, base_oos_rank_num / base_oos_rank_den, np.nan)
+        base_lo_bt = backtest_factor_matrix(
+            base_comp_sig, oos_panel, expression="<base_pool_composite>", config=lo_cfg
+        )
+        assert base_lo_bt.long_only_daily_returns is not None
+        base_lo_stats = {
+            **_daily_portfolio_stats(base_lo_bt.long_only_daily_returns),
+            "long_only_turnover": round(float(base_lo_bt.long_only_avg_daily_turnover), 4),
+        }
+        base_lo_ex_stats = _daily_portfolio_stats(base_lo_bt.excess_daily_returns)
+
     rows: List[Dict[str, Any]] = []
     for name, expr in candidates:
-        is_mat = evaluate_expression(expr, is_panel, max_depth=12, max_length=420)
-        is_bt = backtest_factor_matrix(is_mat, is_panel, expression=expr, config=cfg)
-        sign = 1.0 if float(is_bt.rank_ic_mean) >= 0.0 else -1.0
-        cand_is = sign * np.nan_to_num(is_bt.ls_daily_returns, nan=0.0)
+        sign, is_bt, oos_bt, oos_oriented_mat = _backtest_oriented_pair(expr, is_panel, oos_panel, cfg)
+        cand_is = np.nan_to_num(is_bt.ls_daily_returns, nan=0.0)
 
-        # Max absolute return correlation to the crowded 6-factor pool strictly on IS.
+        # Max absolute return correlation to the active pool strictly on IS.
         max_corr = 0.0
         for p_ret in base_is_rets.values():
             m = min(cand_is.size, p_ret.size)
@@ -239,9 +327,7 @@ def evaluate_marginal_portfolio_contribution(
                 if c > max_corr:
                     max_corr = c
 
-        oos_mat = evaluate_expression(expr, oos_panel, max_depth=12, max_length=420)
-        oos_bt = backtest_factor_matrix(oos_mat, oos_panel, expression=expr, config=cfg)
-        cand_oos = sign * np.nan_to_num(oos_bt.ls_daily_returns, nan=0.0)
+        cand_oos = np.nan_to_num(oos_bt.ls_daily_returns, nan=0.0)
         cand_stats = _daily_portfolio_stats(cand_oos)
 
         weight_curve: List[Dict[str, Any]] = []
@@ -263,26 +349,87 @@ def evaluate_marginal_portfolio_contribution(
             if best_blend is None or item["delta_sharpe"] > best_blend["delta_sharpe"]:
                 best_blend = item
 
-        rows.append(
-            {
-                "name": name,
-                "expression": expr,
-                "is_max_corr_to_pool": round(max_corr, 4),
-                "ortho_pass": bool(max_corr < 0.70),
-                "standalone_oos_sharpe": cand_stats["sharpe"],
-                "standalone_oos_mdd_pct": cand_stats["mdd_pct"],
-                "standalone_oos_arr_pct": cand_stats["arr_pct"],
-                "standalone_oos_turnover": round(float(oos_bt.avg_daily_turnover), 4),
-                "best_blend": best_blend,
-                "blend_curve": weight_curve,
-            }
-        )
+        row_entry: Dict[str, Any] = {
+            "name": name,
+            "expression": expr,
+            "is_sign": float(sign),
+            "is_max_corr_to_pool": round(max_corr, 4),
+            "ortho_pass": bool(max_corr < 0.70),
+            "standalone_oos_sharpe": cand_stats["sharpe"],
+            "standalone_oos_mdd_pct": cand_stats["mdd_pct"],
+            "standalone_oos_arr_pct": cand_stats["arr_pct"],
+            "standalone_oos_turnover": round(float(oos_bt.avg_daily_turnover), 4),
+            "best_blend": best_blend,
+            "blend_curve": weight_curve,
+        }
 
-    return {
+        if need_lo and base_comp_sig is not None and base_lo_bt is not None and base_lo_stats is not None:
+            assert base_lo_bt.long_only_daily_returns is not None
+            assert base_lo_ex_stats is not None
+            cand_rank = _cs_centered_rank(oos_oriented_mat)
+            lo_curve: List[Dict[str, Any]] = []
+            lo_best: Optional[Dict[str, Any]] = None
+            for w in blend_weights:
+                wf = float(w)
+                if wf <= 0.0:
+                    ens_sig = base_comp_sig
+                elif wf >= 1.0:
+                    ens_sig = cand_rank
+                else:
+                    ens_sig = np.where(
+                        np.isfinite(cand_rank) & np.isfinite(base_comp_sig),
+                        (1.0 - wf) * base_comp_sig + wf * cand_rank,
+                        np.where(np.isfinite(base_comp_sig), base_comp_sig, cand_rank),
+                    )
+                ens_lo_bt = backtest_factor_matrix(
+                    ens_sig, oos_panel, expression=f"lo_blend({wf:g},{name})", config=lo_cfg
+                )
+                assert ens_lo_bt.long_only_daily_returns is not None
+                lo_st = _daily_portfolio_stats(ens_lo_bt.long_only_daily_returns)
+                lo_ex_st = _daily_portfolio_stats(ens_lo_bt.excess_daily_returns)
+                boot_lo = _bootstrap_sharpe_delta(
+                    base_lo_bt.long_only_daily_returns, ens_lo_bt.long_only_daily_returns, n_boot=2000, seed=42
+                )
+                boot_ex = _bootstrap_sharpe_delta(
+                    base_lo_bt.excess_daily_returns, ens_lo_bt.excess_daily_returns, n_boot=2000, seed=42
+                )
+                lo_item = {
+                    "weight": float(w),
+                    "ensemble_sharpe": lo_st["sharpe"],
+                    "delta_sharpe": boot_lo["delta_sharpe"],
+                    "delta_sharpe_ci95": [boot_lo["ci_low"], boot_lo["ci_high"]],
+                    "ensemble_excess_sharpe": lo_ex_st["sharpe"],
+                    "delta_excess_sharpe": boot_ex["delta_sharpe"],
+                    "delta_excess_sharpe_ci95": [boot_ex["ci_low"], boot_ex["ci_high"]],
+                    "ensemble_mdd_pct": lo_st["mdd_pct"],
+                    "delta_mdd_pct": round(lo_st["mdd_pct"] - base_lo_stats["mdd_pct"], 2),
+                    "ensemble_arr_pct": lo_st["arr_pct"],
+                    "long_only_turnover": round(float(ens_lo_bt.long_only_avg_daily_turnover), 4),
+                }
+                lo_curve.append(lo_item)
+                if lo_best is None or lo_item["delta_excess_sharpe"] > lo_best["delta_excess_sharpe"]:
+                    lo_best = lo_item
+            row_entry["long_only_best_blend"] = lo_best
+            row_entry["long_only_blend_curve"] = lo_curve
+
+        rows.append(row_entry)
+
+    out: Dict[str, Any] = {
         "oos_window": [str(oos_panel.dates[0]), str(oos_panel.dates[-1]), int(oos_panel.n_days)],
+        "portfolio_mode": portfolio_mode,
+        "base_pool_size": len(pool),
         "baseline_6factor_pool": base_stats,
         "candidates": rows,
     }
+    if need_lo and base_lo_stats is not None and base_lo_ex_stats is not None:
+        out["long_only_baseline_pool"] = {
+            **base_lo_stats,
+            "excess_sharpe": base_lo_ex_stats["sharpe"],
+            "excess_arr_pct": base_lo_ex_stats["arr_pct"],
+            "rebalance_period": int(lo_cfg.rebalance_period),
+            "hold_buffer_ratio": float(lo_cfg.hold_buffer_ratio),
+        }
+    return out
 
 
 def run_mmr_pareto_benchmark(
@@ -298,14 +445,29 @@ def run_mmr_pareto_benchmark(
 ) -> Dict[str, Any]:
     """Sweep MMR λ on rolling weekly OOS snapshots to quantify the Risk-Return Pareto frontier (IR & CVaR)."""
     s_idx = panel.date_index(start_date)
-    e_idx = panel.date_index(end_date) if end_date else (panel.n_days - 1 - horizon_days)
-    e_idx = min(e_idx, panel.n_days - 1 - horizon_days)
+    # Last valid signal date must have entry at as_of+1 and exit at as_of+1+horizon_days < n_days.
+    max_valid_idx = panel.n_days - 2 - horizon_days
+    e_idx = panel.date_index(end_date) if end_date else max_valid_idx
+    e_idx = min(e_idx, max_valid_idx)
     eval_dates = [str(panel.dates[i]) for i in range(s_idx, e_idx + 1, max(1, step_days))]
     if not eval_dates:
         raise ValueError("No valid rolling dates for MMR Pareto benchmark.")
 
-    # Pick a stable liquid anchor stock present across the window.
-    reg_idx = [i for i in range(panel.n_stocks) if not bool(panel.is_st[i])]
+    # Pick a stable liquid anchor stock using strictly point-in-time status at `s_idx` (no future ST peeking).
+    st_at_start = (
+        panel.is_st_daily[s_idx]
+        if panel.is_st_daily is not None
+        else panel.is_st
+    )
+    raw_close_s = panel.fields["raw_close"][s_idx]
+    reg_idx = [
+        i
+        for i in range(panel.n_stocks)
+        if (not bool(st_at_start[i]))
+        and (not bool(panel.is_suspended[s_idx, i]))
+        and np.isfinite(raw_close_s[i])
+        and raw_close_s[i] > 0.0
+    ]
     anchor_sym = str(panel.symbols[reg_idx[0]]) if reg_idx else str(panel.symbols[0])
 
     configs: List[Tuple[str, Dict[str, Any]]] = [
