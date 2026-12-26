@@ -43,6 +43,55 @@ def _parse_float_or_zero(val: str) -> float:
         return 0.0
 
 
+def fetch_baostock_dividend_events(
+    bs_module: object,
+    bs_codes: Sequence[str],
+    start_year: int,
+    end_year: int,
+) -> Tuple[Dict[str, List[Tuple[str, float, float]]], int]:
+    """Fetch cash dividend & stock split events from BaoStock using an already-logged-in session.
+
+    Returns `(records_by_ts_code, failed_stock_count)`. Stocks with any query error are omitted
+    from the returned dict so downstream `compute_causal_dv_ttm` keeps them as `NaN` (unknown).
+    """
+    dividend_records: Dict[str, List[Tuple[str, float, float]]] = {}
+    failed_stocks = 0
+    for bs_code in bs_codes:
+        if bs_code.startswith("bj."):
+            continue
+        ts_code = _bs_to_ts(bs_code)
+        recs: List[Tuple[str, float, float]] = []
+        had_error = False
+        for yr in range(start_year - 1, end_year + 1):
+            r_d = bs_module.query_dividend_data(code=bs_code, year=str(yr), yearType="operate")
+            if r_d.error_code != "0":
+                had_error = True
+                break
+            fields_d = list(r_d.fields)
+            op_idx = fields_d.index("dividOperateDate") if "dividOperateDate" in fields_d else -1
+            cash_idx = fields_d.index("dividCashPsBeforeTax") if "dividCashPsBeforeTax" in fields_d else -1
+            stk_idx = fields_d.index("dividStocksPs") if "dividStocksPs" in fields_d else -1
+            res_idx = fields_d.index("dividReserveToStockPs") if "dividReserveToStockPs" in fields_d else -1
+            if op_idx < 0 or cash_idx < 0:
+                had_error = True
+                break
+            while r_d.next():
+                dr = r_d.get_row_data()
+                if len(dr) <= max(op_idx, cash_idx) or not dr[op_idx]:
+                    continue
+                cash_val = _parse_float_or_zero(dr[cash_idx])
+                stk_ps = _parse_float_or_zero(dr[stk_idx]) if stk_idx >= 0 and len(dr) > stk_idx else 0.0
+                res_ps = _parse_float_or_zero(dr[res_idx]) if res_idx >= 0 and len(dr) > res_idx else 0.0
+                share_mult = 1.0 + max(0.0, stk_ps) + max(0.0, res_ps)
+                if cash_val > 0.0 or share_mult > 1.0:
+                    recs.append((dr[op_idx], cash_val, share_mult))
+        if had_error:
+            failed_stocks += 1
+        else:
+            dividend_records[ts_code] = recs
+    return dividend_records, failed_stocks
+
+
 def build_panel_from_baostock_frames(
     frames: Sequence[pd.DataFrame],
     *,
@@ -98,7 +147,7 @@ def build_panel_from_baostock_frames(
         trade_status = np.isfinite(ts_mat) & (ts_mat > 0.5)
 
     # Strictly causal HFQ adjustment factor derived from consecutive unadjusted close vs exchange preclose.
-    adj_factor = compute_causal_adj_factor(raw_close, raw_pre_close)
+    adj_factor = compute_causal_adj_factor(raw_close, raw_pre_close, dates=dates)
     adj_open = raw_open * adj_factor
     adj_high = raw_high * adj_factor
     adj_low = raw_low * adj_factor
@@ -162,12 +211,14 @@ def build_panel_from_baostock_frames(
         is_st_daily=is_st_daily,
         trade_status=trade_status,
     )
+    ipo_missing = int(sum(1 for d in list_dates if not str(d).strip()))
     meta = {
         "panel_schema_version": PANEL_SCHEMA_VERSION,
         "tradability_policy": "open_auction_v2",
         "price_adjustment_policy": "causal_hfq_v2",
         "dividend_policy": "causal_ttm_events" if dividend_records is not None else "disabled",
         "universe_policy": "static_latest_constituents",
+        "ipo_missing_count": str(ipo_missing),
     }
     if metadata:
         meta.update(metadata)
@@ -186,6 +237,8 @@ def build_panel_from_baostock_frames(
         is_limit_down=masks["is_limit_down"],
         is_new_listing=masks["is_new_listing"],
         metadata=meta,
+        is_st_daily=masks["is_st_daily"],
+        open_tradable=masks["open_tradable"],
     )
 
 
@@ -242,7 +295,7 @@ def fetch_baostock_universe(
 
         start_year = int(start_date[:4])
         end_year = int(end_date[:4])
-        dividend_records: Optional[Dict[str, List[Tuple[str, float, float]]]] = {} if fetch_dividends else None
+        dividend_records: Optional[Dict[str, List[Tuple[str, float, float]]]] = None
         div_failed_stocks = 0
 
         frames: List[pd.DataFrame] = []
@@ -262,45 +315,11 @@ def fetch_baostock_universe(
                 df_i = pd.DataFrame(rows, columns=r_k.fields)
                 frames.append(df_i)
 
-            if dividend_records is not None:
-                ts_code = _bs_to_ts(bs_code)
-                recs: List[Tuple[str, float, float]] = []
-                had_error = False
-                for yr in range(start_year - 1, end_year + 1):
-                    r_d = bs.query_dividend_data(code=bs_code, year=str(yr), yearType="operate")
-                    if r_d.error_code != "0":
-                        had_error = True
-                        break
-                    fields_d = list(r_d.fields)
-                    op_idx = fields_d.index("dividOperateDate") if "dividOperateDate" in fields_d else -1
-                    cash_idx = (
-                        fields_d.index("dividCashPsBeforeTax") if "dividCashPsBeforeTax" in fields_d else -1
-                    )
-                    stk_idx = fields_d.index("dividStocksPs") if "dividStocksPs" in fields_d else -1
-                    res_idx = (
-                        fields_d.index("dividReserveToStockPs") if "dividReserveToStockPs" in fields_d else -1
-                    )
-                    if op_idx < 0 or cash_idx < 0:
-                        had_error = True
-                        break
-                    while r_d.next():
-                        dr = r_d.get_row_data()
-                        if len(dr) <= max(op_idx, cash_idx) or not dr[op_idx]:
-                            continue
-                        cash_val = _parse_float_or_zero(dr[cash_idx])
-                        stk_ps = _parse_float_or_zero(dr[stk_idx]) if stk_idx >= 0 and len(dr) > stk_idx else 0.0
-                        res_ps = _parse_float_or_zero(dr[res_idx]) if res_idx >= 0 and len(dr) > res_idx else 0.0
-                        share_mult = 1.0 + max(0.0, stk_ps) + max(0.0, res_ps)
-                        if cash_val > 0.0 or share_mult > 1.0:
-                            recs.append((dr[op_idx], cash_val, share_mult))
-                if had_error:
-                    # Leave stock out of dividend_records so dv_ttm stays NaN (unknown) instead of fake 0.0.
-                    div_failed_stocks += 1
-                else:
-                    dividend_records[ts_code] = recs
-
             if i % 50 == 0 or i == len(codes):
                 print(f"[BaoStock] fetched {i}/{len(codes)} stocks...", flush=True)
+
+        if fetch_dividends:
+            dividend_records, div_failed_stocks = fetch_baostock_dividend_events(bs, codes, start_year, end_year)
     finally:
         bs.logout()
 

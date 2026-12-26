@@ -40,14 +40,22 @@ def normalize_trade_date(date_str: str) -> str:
     return clean
 
 
-def board_limit_pct(ts_code: str, is_st: bool) -> float:
-    """Return A-share daily price limit fraction based on listing board and ST status."""
+MAIN_BOARD_ST_10PCT_EFFECTIVE_DATE = "20260706"
+
+
+def board_limit_pct(ts_code: str, is_st: bool, trade_date: Optional[str] = None) -> float:
+    """Return A-share daily price limit fraction based on listing board, ST status, and effective rule date.
+
+    SSE/SZSE revised risk-warning rules raise Main Board ST daily limits from 5% to 10% effective 2026-07-06.
+    """
     code = ts_code.split(".")[0]
     if code.startswith(("688", "689", "300", "301")):
         return 0.20
     if ts_code.endswith(".BJ") or code.startswith(("8", "4", "92")):
         return 0.30
     if is_st:
+        if trade_date is not None and normalize_trade_date(trade_date) >= MAIN_BOARD_ST_10PCT_EFFECTIVE_DATE:
+            return 0.10
         return 0.05
     return 0.10
 
@@ -76,6 +84,8 @@ class MarketPanel:
     is_limit_down: np.ndarray  # shape (T, N), bool
     is_new_listing: np.ndarray  # shape (T, N), bool
     metadata: Dict[str, str] = field(default_factory=dict)
+    is_st_daily: Optional[np.ndarray] = None  # optional shape (T, N), bool for point-in-time ST
+    open_tradable: Optional[np.ndarray] = None  # optional shape (T, N), bool for 09:30 open availability
 
     @property
     def n_days(self) -> int:
@@ -137,6 +147,17 @@ class MarketPanel:
         return self.slice_by_indices(start_idx, end_idx)
 
     def slice_by_indices(self, start_idx: int, end_idx: int) -> "MarketPanel":
+        sliced_st_daily = (
+            self.is_st_daily[start_idx:end_idx].copy() if self.is_st_daily is not None else None
+        )
+        sliced_open_tradable = (
+            self.open_tradable[start_idx:end_idx].copy() if self.open_tradable is not None else None
+        )
+        # Recompute 1D is_st view at slice end so future ST status never leaks into historical slices.
+        if sliced_st_daily is not None and sliced_st_daily.shape[0] > 0:
+            sliced_is_st = sliced_st_daily[-1].copy()
+        else:
+            sliced_is_st = self.is_st.copy()
         return MarketPanel(
             dates=self.dates[start_idx:end_idx].copy(),
             symbols=self.symbols.copy(),
@@ -147,11 +168,13 @@ class MarketPanel:
             tradable_buy=self.tradable_buy[start_idx:end_idx].copy(),
             tradable_sell=self.tradable_sell[start_idx:end_idx].copy(),
             is_suspended=self.is_suspended[start_idx:end_idx].copy(),
-            is_st=self.is_st.copy(),
+            is_st=sliced_is_st,
             is_limit_up=self.is_limit_up[start_idx:end_idx].copy(),
             is_limit_down=self.is_limit_down[start_idx:end_idx].copy(),
             is_new_listing=self.is_new_listing[start_idx:end_idx].copy(),
             metadata=dict(self.metadata),
+            is_st_daily=sliced_st_daily,
+            open_tradable=sliced_open_tradable,
         )
 
 
@@ -176,10 +199,11 @@ def _build_tradability_masks(
         dtype=bool,
     )
     if is_st_daily is not None:
-        is_st_mat = is_st_static[None, :] | np.asarray(is_st_daily, dtype=bool)
-        is_st = is_st_static | (is_st_mat[-1] if t_len > 0 else False)
+        # Use genuine daily ST matrix strictly per date so future ST never leaks backward into past dates.
+        is_st_mat = np.asarray(is_st_daily, dtype=bool).copy()
+        is_st = is_st_mat[-1].copy() if t_len > 0 else is_st_static.copy()
     else:
-        is_st_mat = np.broadcast_to(is_st_static[None, :], (t_len, n_stocks))
+        is_st_mat = np.broadcast_to(is_st_static[None, :], (t_len, n_stocks)).copy()
         is_st = is_st_static
 
     # End-of-day suspension / invalid-bar indicator.
@@ -201,6 +225,7 @@ def _build_tradability_masks(
         open_unavailable = np.isnan(raw_open) | (raw_open <= 0.0) | np.isnan(vol) | (vol <= 0.0)
 
     # Approximate calendar-day age check without lookahead.
+    # For unknown/blank IPO dates, fail closed during the stock's first `min_listing_days` observed calendar days.
     date_dt = pd.to_datetime(dates, format="%Y%m%d", errors="coerce").to_numpy(dtype="datetime64[D]")
     list_dt = pd.to_datetime(list_dates, format="%Y%m%d", errors="coerce").to_numpy(dtype="datetime64[D]")
     is_new_listing = np.zeros((t_len, n_stocks), dtype=bool)
@@ -208,16 +233,29 @@ def _build_tradability_masks(
     if np.any(valid_list):
         age_days = (date_dt[:, None] - list_dt[None, valid_list]).astype("timedelta64[D]").astype(np.int64)
         is_new_listing[:, valid_list] = age_days < int(min_listing_days)
+    missing_list = ~valid_list
+    if np.any(missing_list) and t_len > 0:
+        for j in np.where(missing_list)[0]:
+            obs_idx = np.where(np.isfinite(raw_open[:, j]) & (raw_open[:, j] > 0.0))[0]
+            if obs_idx.size > 0 and not np.isnat(date_dt[obs_idx[0]]):
+                age_j = (date_dt - date_dt[obs_idx[0]]).astype("timedelta64[D]").astype(np.int64)
+                is_new_listing[:, j] = age_j < int(min_listing_days)
 
-    # Compute per-(t, i) board limit pct using point-in-time daily ST status when available.
+    # Compute per-(t, i) board limit pct using point-in-time daily ST status and effective rule date.
     base_limits = np.array(
         [board_limit_pct(str(sym), False) for sym in symbols],
         dtype=np.float64,
     )[None, :]
-    st_limits = np.array(
-        [board_limit_pct(str(sym), True) for sym in symbols],
+    st_limits_pre = np.array(
+        [board_limit_pct(str(sym), True, trade_date="20250101") for sym in symbols],
         dtype=np.float64,
     )[None, :]
+    st_limits_post = np.array(
+        [board_limit_pct(str(sym), True, trade_date=MAIN_BOARD_ST_10PCT_EFFECTIVE_DATE) for sym in symbols],
+        dtype=np.float64,
+    )[None, :]
+    is_post_st_rule = (np.asarray(dates, dtype=str) >= MAIN_BOARD_ST_10PCT_EFFECTIVE_DATE)[:, None]
+    st_limits = np.where(is_post_st_rule, st_limits_post, st_limits_pre)
     limits = np.where(is_st_mat, st_limits, base_limits)
 
     valid_pre = np.isfinite(raw_pre_close) & (raw_pre_close > 0.0)
@@ -249,6 +287,8 @@ def _build_tradability_masks(
 
     return {
         "is_st": is_st,
+        "is_st_daily": is_st_mat,
+        "open_tradable": ~open_unavailable,
         "is_suspended": is_suspended,
         "is_new_listing": is_new_listing,
         "is_limit_up": is_limit_up,
@@ -264,17 +304,24 @@ def compute_causal_adj_factor(
     *,
     init_adj_factor: Optional[np.ndarray] = None,
     init_prev_close: Optional[np.ndarray] = None,
+    dates: Optional[np.ndarray] = None,
+    max_calendar_gap_days: int = 14,
 ) -> np.ndarray:
     """Build strictly causal backward-adjusted (HFQ) factor from consecutive unadjusted close vs pre_close.
 
     On consecutive trading bars, `raw_close[t-1] / raw_pre_close[t]` captures the exact ex-dividend/split
-    adjustment ratio using only information available at day t open (zero lookahead). Missing bars break
-    the previous-close chain so data gaps are never misclassified as corporate actions.
+    adjustment ratio using only information available at day t open (zero lookahead). Missing bars or
+    multi-week market-wide date gaps (> `max_calendar_gap_days`) break the previous-close chain so data
+    gaps are never misclassified as corporate actions.
     """
     t_len, n_stocks = raw_close.shape
     out = np.ones((t_len, n_stocks), dtype=np.float64)
     if t_len == 0:
         return out
+
+    date_dt: Optional[np.ndarray] = None
+    if dates is not None and len(dates) == t_len:
+        date_dt = pd.to_datetime(dates, format="%Y%m%d", errors="coerce").to_numpy(dtype="datetime64[D]")
 
     cur_af = (
         np.where(np.isfinite(init_adj_factor) & (init_adj_factor > 0.0), init_adj_factor, 1.0).astype(
@@ -292,6 +339,10 @@ def compute_causal_adj_factor(
     )
 
     for t in range(t_len):
+        if date_dt is not None and t > 0 and not np.isnat(date_dt[t]) and not np.isnat(date_dt[t - 1]):
+            gap_days = int((date_dt[t] - date_dt[t - 1]).astype("timedelta64[D]").astype(np.int64))
+            if gap_days > int(max_calendar_gap_days):
+                prev_close = np.full(n_stocks, np.nan, dtype=np.float64)
         pre_t = raw_pre_close[t]
         valid = np.isfinite(prev_close) & (prev_close > 0.0) & np.isfinite(pre_t) & (pre_t > 0.0)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -319,8 +370,9 @@ def compute_causal_dv_ttm(
       - `cash_ps`: pre-tax cash dividend per pre-ex share (RMB),
       - `share_mult`: `1.0 + stock_dividend_ps + reserve_to_stock_ps` (share count multiplier >= 1.0).
 
-    Pure cash dividends leave `share_mult == 1.0` (never scaled by price `adj_factor`), while stock splits /
-    bonus shares causally scale prior per-share dividends via `pre_ex_share_cum / share_cum[t]`.
+    Share multipliers are tracked strictly along the chronological event timeline (window-invariant even
+    for events occurring before `dates[0]`), so pure cash dividends are never shrunk by price `adj_factor`
+    while stock splits / bonus shares accurately scale prior per-share dividends via `pre_share / share_cum[t]`.
     Stocks omitted from `dividend_records` (or mapped to `None`) remain `NaN` (unknown).
     """
     t_len, n_stocks = raw_close.shape
@@ -335,7 +387,6 @@ def compute_causal_dv_ttm(
             continue
         valid_close = np.isfinite(raw_close[:, j]) & (raw_close[:, j] > 0.0)
 
-        # Parse and sort corporate actions causally by ex-date to build cumulative share multiplier.
         parsed: List[Tuple[str, np.datetime64, float, float]] = []
         for rec in recs:
             if len(rec) < 2:
@@ -357,33 +408,26 @@ def compute_causal_dv_ttm(
                 share_mult = 1.0
             parsed.append((ex_str, np.datetime64(ex_dt.date(), "D"), cash_ps, share_mult))
 
-        # Cumulative share multiplier on each trading day t (strictly causal: applies on/after ex_date).
+        # Track cumulative share multiplier along the full event timeline (window-invariant for pre-panel events).
+        sorted_events = sorted(parsed, key=lambda x: x[0])
+        running_share = 1.0
         share_cum = np.ones(t_len, dtype=np.float64)
-        for _ex_str, ex_day, _cash, sm in sorted(parsed, key=lambda x: x[0]):
+        events_with_pre: List[Tuple[np.datetime64, float, float]] = []
+        for _ex_str, ex_day, cash_ps, sm in sorted_events:
+            pre_share = running_share
             if sm != 1.0:
+                running_share *= sm
                 share_cum = np.where(date_dt >= ex_day, share_cum * sm, share_cum)
+            if cash_ps > 0.0:
+                events_with_pre.append((ex_day, cash_ps, pre_share))
 
         ttm_div = np.zeros(t_len, dtype=np.float64)
-        for ex_str, ex_day, cash_ps, sm in parsed:
-            if cash_ps <= 0.0:
-                continue
-            k = int(np.searchsorted(dates, ex_str, side="left"))
-            if k >= t_len:
-                continue
-            # Cash dividend is declared per PRE-ex share; before this event's split, cumulative mult is share_cum[k-1]
-            # (or share_cum[0] / sm if the event occurred on dates[0] itself).
-            if k > 0:
-                pre_ex_share = float(share_cum[k - 1])
-            elif date_dt[0] == ex_day and sm != 1.0:
-                pre_ex_share = float(share_cum[0]) / sm
-            else:
-                pre_ex_share = float(share_cum[0])
-
+        for ex_day, cash_ps, pre_share in events_with_pre:
             delta_days = (date_dt - ex_day).astype("timedelta64[D]").astype(np.int64)
             in_win = (delta_days >= 0) & (delta_days < 365)
             if np.any(in_win):
                 with np.errstate(divide="ignore", invalid="ignore"):
-                    scale = np.where(share_cum[in_win] > 0.0, pre_ex_share / share_cum[in_win], 1.0)
+                    scale = np.where(share_cum[in_win] > 0.0, pre_share / share_cum[in_win], 1.0)
                 ttm_div[in_win] += cash_ps * scale
 
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -739,6 +783,8 @@ def load_panel_from_sqlite(
         is_limit_down=masks["is_limit_down"],
         is_new_listing=masks["is_new_listing"],
         metadata={"source": str(path), "table": table},
+        is_st_daily=masks["is_st_daily"],
+        open_tradable=masks["open_tradable"],
     )
 
 
@@ -874,6 +920,8 @@ def make_synthetic_panel(
         is_limit_down=masks["is_limit_down"],
         is_new_listing=masks["is_new_listing"],
         metadata={"source": "synthetic", "seed": str(seed)},
+        is_st_daily=masks["is_st_daily"],
+        open_tradable=masks["open_tradable"],
     )
 
 
@@ -900,6 +948,10 @@ def save_panel_npz(panel: MarketPanel, path: str | Path) -> Path:
         "__is_new_listing__": panel.is_new_listing.astype(bool),
         "__metadata_json__": np.asarray(json.dumps(meta, ensure_ascii=False, sort_keys=True), dtype=str),
     }
+    if panel.is_st_daily is not None:
+        payload["__is_st_daily__"] = panel.is_st_daily.astype(bool)
+    if panel.open_tradable is not None:
+        payload["__open_tradable__"] = panel.open_tradable.astype(bool)
     for k, arr in panel.fields.items():
         payload[f"field__{k}"] = arr.astype(np.float32)
     np.savez_compressed(str(out_path), **payload)
@@ -949,6 +1001,8 @@ def load_panel_npz(path: str | Path) -> MarketPanel:
             is_limit_down=data["__is_limit_down__"].astype(bool),
             is_new_listing=data["__is_new_listing__"].astype(bool),
             metadata=meta,
+            is_st_daily=data["__is_st_daily__"].astype(bool) if "__is_st_daily__" in data.files else None,
+            open_tradable=data["__open_tradable__"].astype(bool) if "__open_tradable__" in data.files else None,
         )
 
 

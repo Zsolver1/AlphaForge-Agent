@@ -216,8 +216,10 @@ def backtest_factor_matrix(
     if eff_days < 3:
         raise ValueError(f"Panel too short for backtesting (n_days={t_len}, delay={delay}).")
 
-    # Mask tradable universe at signal day t (using only info available on day t).
-    universe_mask = (~panel.is_suspended) & (~panel.is_st[None, :]) & (~panel.is_new_listing)
+    # Mask tradable universe at signal day t (using strictly point-in-time daily ST when available).
+    st_mask = panel.is_st_daily if panel.is_st_daily is not None else np.broadcast_to(panel.is_st[None, :], (t_len, n_stocks))
+    open_ok = panel.open_tradable if panel.open_tradable is not None else (~panel.is_suspended)
+    universe_mask = (~panel.is_suspended) & (~st_mask) & (~panel.is_new_listing)
     sig = np.where(universe_mask, factor, np.nan)
 
     # Coverage measured on signal days inside the active evaluation window.
@@ -251,7 +253,7 @@ def backtest_factor_matrix(
     for t in range(eff_days):
         row = sig_used[t]
         exec_day = t + delay
-        can_trade = (~panel.is_suspended[exec_day]) & np.isfinite(adj_open[exec_day]) & (adj_open[exec_day] > 0.0)
+        can_trade = open_ok[exec_day] & np.isfinite(adj_open[exec_day]) & (adj_open[exec_day] > 0.0)
         m = np.isfinite(row) & can_trade
         if int(np.sum(m)) >= 4:
             ranks = pd.Series(row[m]).rank(pct=True, method="average").to_numpy(dtype=np.float64) - 0.5
@@ -294,16 +296,19 @@ def backtest_factor_matrix(
 
     for t in range(eff_days):
         exec_day = t + delay
-        r_vec = fwd_ret[t]
-        valid_r = np.isfinite(r_vec) & (~panel.is_suspended[exec_day])
-        bench_rets[t] = float(np.mean(r_vec[valid_r])) if np.any(valid_r) else 0.0
-
         # Valuation return from exec_day open to exec_day+1 open (freezes on missing bar, realizes on resumption).
         p_ent = causal_open[exec_day]
         p_ext = causal_open[exec_day + 1]
+        has_val = np.isfinite(p_ent) & (p_ent > 0.0) & np.isfinite(p_ext) & (p_ext > 0.0)
         with np.errstate(divide="ignore", invalid="ignore"):
-            val_ret = np.where((p_ent > 0.0) & (p_ext > 0.0), p_ext / p_ent - 1.0, 0.0)
+            val_ret = np.where(has_val, p_ext / p_ent - 1.0, np.nan)
         safe_r = np.where(np.isfinite(val_ret), val_ret, 0.0)
+
+        # Synchronize benchmark valuation with Long-Only causal_open so resumption gaps don't distort excess returns.
+        valid_r = has_val & (~st_mask[exec_day]) & (~panel.is_new_listing[exec_day]) & (
+            open_ok[exec_day] | (np.abs(p_ext - p_ent) > 1e-12)
+        )
+        bench_rets[t] = float(np.mean(val_ret[valid_r])) if np.any(valid_r) else 0.0
 
         should_rebal = (not has_ever_rebalanced) or (days_since_rebal >= rebal_period)
         if should_rebal:
@@ -349,8 +354,8 @@ def backtest_factor_matrix(
             can_buy = panel.tradable_buy[exec_day]
             can_sell = panel.tradable_sell[exec_day]
         else:
-            can_buy = ~panel.is_suspended[exec_day]
-            can_sell = ~panel.is_suspended[exec_day]
+            can_buy = open_ok[exec_day]
+            can_sell = open_ok[exec_day]
 
         desired_delta = target - prev_lo
         actual = prev_lo.copy()

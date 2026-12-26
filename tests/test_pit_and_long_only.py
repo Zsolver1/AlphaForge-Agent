@@ -681,17 +681,18 @@ def test_audit_regressions_pit_corporate_actions_ticks_and_fee_ledger(tmp_path: 
     # Day 5 (all-NaN signal on rebalance day): holds existing position cleanly -> 0 return, 0 panic sell fee!
     assert np.isclose(bt_fee.long_only_daily_returns[5], 0.0, atol=1e-12)
 
-    # P1-08: LS portfolio on day 0 must not depend on future exit open[2] (verify identical return when exit_open[2, 5] changes).
+    # P1-08 (fixed test B-P2-03): LS portfolio on day 0 must not depend on future exit open[2]
+    # for an actually eligible non-ST, non-new-listing stock (index 5, explicitly verified eligible!).
     p_ls_a = make_synthetic_panel(n_days=15, n_stocks=8, seed=21, plant_reversal_signal=False)
+    assert not bool(p_ls_a.is_st[5]) and not bool(p_ls_a.is_new_listing[0, 5])
     p_ls_b = p_ls_a.slice_by_indices(0, p_ls_a.n_days)
-    # Mutate stock 7's open on day 2 (exit open for signal day 0) to NaN; stocks 0..6 are untouched.
-    # On signal day 0, if LS weights depended on fwd_ret[0], stock 7 would be dropped and weights of 0..6 would change!
-    p_ls_b.fields["open"][2, 7] = np.nan
     sig_ls = np.tile(np.arange(8, dtype=np.float64), (15, 1))
-    # Set day 0->1 returns of stocks 0..6 to +1% and stock 7 to 0% so weight shift on stocks 0..6 is immediately visible.
-    p_ls_a.fields["open"][2, :7] = p_ls_a.fields["open"][1, :7] * 1.01
-    p_ls_a.fields["open"][2, 7] = p_ls_a.fields["open"][1, 7] * 1.00
-    p_ls_b.fields["open"][2, :7] = p_ls_b.fields["open"][1, :7] * 1.01
+    # Give eligible stocks 0..4 a +1% return and eligible stock 5 a 0% return; mutating stock 5's
+    # future exit open[2, 5] to NaN MUST NOT change weights on stocks 0..4 (thus ls_daily_returns[0] is identical).
+    p_ls_a.fields["open"][2, :5] = p_ls_a.fields["open"][1, :5] * 1.01
+    p_ls_a.fields["open"][2, 5] = p_ls_a.fields["open"][1, 5] * 1.00
+    p_ls_b.fields["open"][2, :5] = p_ls_b.fields["open"][1, :5] * 1.01
+    p_ls_b.fields["open"][2, 5] = np.nan
     bt_a = backtest_factor_matrix(sig_ls, p_ls_a, config=BacktestConfig(neutralize_industry_and_cap=False))
     bt_b = backtest_factor_matrix(sig_ls, p_ls_b, config=BacktestConfig(neutralize_industry_and_cap=False))
     assert np.isclose(bt_a.ls_daily_returns[0], bt_b.ls_daily_returns[0], atol=1e-12)
@@ -795,3 +796,224 @@ def test_audit_regressions_pit_corporate_actions_ticks_and_fee_ledger(tmp_path: 
     np.testing.assert_array_equal(pan_c.tradable_buy[: t_cut + 1], pan_p.tradable_buy[: t_cut + 1])
     np.testing.assert_array_equal(pan_c.tradable_sell[: t_cut + 1], pan_p.tradable_sell[: t_cut + 1])
 
+
+def test_round2_audit_regressions_daily_st_incremental_and_rules(tmp_path: Path) -> None:
+    """Regressions for daily ST causality, LS open_tradable, pre-panel div+split, benchmark sync, 2026 ST rule, and incremental guards."""
+    import pickle
+
+    update_path = Path(__file__).resolve().parents[1] / "scripts" / "update_ashare_baostock.py"
+    spec_u = importlib.util.spec_from_file_location("update_ashare_baostock", update_path)
+    assert spec_u is not None and spec_u.loader is not None
+    upd_mod = importlib.util.module_from_spec(spec_u)
+    spec_u.loader.exec_module(upd_mod)
+
+    # 1. B-P1-01 & B-P1-02: Future ST on day 7 MUST NOT leak into day 0..5 returns or slice_as_of;
+    #    missing raw_close on exec_day MUST NOT alter LS or LO returns when open_tradable is True.
+    p = make_synthetic_panel(n_days=8, n_stocks=6, seed=31, plant_reversal_signal=False)
+    for k in ("open", "high", "low", "close", "vwap", "raw_open", "raw_high", "raw_low", "raw_close", "raw_pre_close"):
+        p.fields[k][:] = 10.0
+    p.fields["open"][2:, 0] = 10.5
+    p.fields["raw_open"][2:, 0] = 10.5
+    p.fields["close"][2:, 0] = 10.5
+    p.fields["raw_close"][2:, 0] = 10.5
+    p.fields["volume"][:] = 1e5
+    names6 = np.array([f"纯净{i}" for i in range(6)], dtype=object)
+    lists6 = np.array(["20150101"] * 6, dtype=object)
+    st_clean = np.zeros((8, 6), dtype=bool)
+    st_future = np.zeros((8, 6), dtype=bool)
+    st_future[7, 0] = True  # Stock 0 turns ST ONLY on final day 7!
+    ts_all = np.ones((8, 6), dtype=bool)
+
+    m_c = _build_tradability_masks(
+        p.dates, p.symbols, names6, lists6,
+        p.fields["raw_open"], p.fields["raw_high"], p.fields["raw_low"], p.fields["raw_close"],
+        p.fields["raw_pre_close"], p.fields["volume"], is_st_daily=st_clean, trade_status=ts_all,
+    )
+    m_f = _build_tradability_masks(
+        p.dates, p.symbols, names6, lists6,
+        p.fields["raw_open"], p.fields["raw_high"], p.fields["raw_low"], p.fields["raw_close"],
+        p.fields["raw_pre_close"], p.fields["volume"], is_st_daily=st_future, trade_status=ts_all,
+    )
+    pan_c = MarketPanel(
+        dates=p.dates, symbols=p.symbols, names=names6, industries=p.industries, list_dates=lists6,
+        fields={k: v.copy() for k, v in p.fields.items()},
+        tradable_buy=m_c["tradable_buy"], tradable_sell=m_c["tradable_sell"],
+        is_suspended=m_c["is_suspended"], is_st=m_c["is_st"],
+        is_limit_up=m_c["is_limit_up"], is_limit_down=m_c["is_limit_down"],
+        is_new_listing=m_c["is_new_listing"], is_st_daily=m_c["is_st_daily"], open_tradable=m_c["open_tradable"],
+    )
+    pan_f = MarketPanel(
+        dates=p.dates, symbols=p.symbols, names=names6, industries=p.industries, list_dates=lists6,
+        fields={k: v.copy() for k, v in p.fields.items()},
+        tradable_buy=m_f["tradable_buy"], tradable_sell=m_f["tradable_sell"],
+        is_suspended=m_f["is_suspended"], is_st=m_f["is_st"],
+        is_limit_up=m_f["is_limit_up"], is_limit_down=m_f["is_limit_down"],
+        is_new_listing=m_f["is_new_listing"], is_st_daily=m_f["is_st_daily"], open_tradable=m_f["open_tradable"],
+    )
+    sig = np.tile(np.array([10.0, 5.0, 4.0, 3.0, 2.0, 1.0]), (8, 1))
+    bt_c = backtest_factor_matrix(sig, pan_c, config=BacktestConfig(top_k_long_only=1, neutralize_industry_and_cap=False))
+    bt_f = backtest_factor_matrix(sig, pan_f, config=BacktestConfig(top_k_long_only=1, neutralize_industry_and_cap=False))
+    assert bt_c.long_only_daily_returns is not None and bt_f.long_only_daily_returns is not None
+    assert np.isclose(bt_c.long_only_daily_returns[0], bt_f.long_only_daily_returns[0], atol=1e-12)
+    assert bt_f.long_only_daily_returns[0] > 0.04
+    # Historical slice before day 7 must see is_st[0] == False!
+    assert not bool(pan_f.slice_as_of(str(p.dates[5])).is_st[0])
+
+    # B-P1-02: Missing raw_close on exec_day=1 MUST NOT alter LS or LO returns when open_tradable is True.
+    fields_nan_c = {k: v.copy() for k, v in p.fields.items()}
+    fields_nan_c["raw_close"][1, 1] = np.nan
+    m_nc = _build_tradability_masks(
+        p.dates, p.symbols, names6, lists6,
+        fields_nan_c["raw_open"], fields_nan_c["raw_high"], fields_nan_c["raw_low"], fields_nan_c["raw_close"],
+        fields_nan_c["raw_pre_close"], fields_nan_c["volume"], is_st_daily=st_clean, trade_status=ts_all,
+    )
+    pan_nc = MarketPanel(
+        dates=p.dates, symbols=p.symbols, names=names6, industries=p.industries, list_dates=lists6,
+        fields=fields_nan_c, tradable_buy=m_nc["tradable_buy"], tradable_sell=m_nc["tradable_sell"],
+        is_suspended=m_nc["is_suspended"], is_st=m_nc["is_st"],
+        is_limit_up=m_nc["is_limit_up"], is_limit_down=m_nc["is_limit_down"],
+        is_new_listing=m_nc["is_new_listing"], is_st_daily=m_nc["is_st_daily"], open_tradable=m_nc["open_tradable"],
+    )
+    bt_nc = backtest_factor_matrix(sig, pan_nc, config=BacktestConfig(top_k_long_only=1, neutralize_industry_and_cap=False))
+    assert np.isclose(bt_c.ls_daily_returns[0], bt_nc.ls_daily_returns[0], atol=1e-12)
+    assert bt_nc.long_only_daily_returns is not None
+    assert np.isclose(bt_c.long_only_daily_returns[0], bt_nc.long_only_daily_returns[0], atol=1e-12)
+
+    # 2. B-P1-05: Pre-panel cash dividend (2024-01-02, 1 RMB) + pre-panel 2-for-1 split (2024-02-01)
+    #    MUST give identical 5.0% dv_ttm on 2024-03-01 whether panel starts Jan 2 or Mar 1!
+    ev = {"600000.SH": [("2024-01-02", 1.0, 1.0), ("2024-02-01", 0.0, 2.0)]}
+    dv_full = compute_causal_dv_ttm(
+        np.array(["20240102", "20240201", "20240301"], dtype=object),
+        np.array(["600000.SH"], dtype=object),
+        np.array([[20.0], [10.0], [10.0]]),
+        ev,
+    )
+    dv_late = compute_causal_dv_ttm(
+        np.array(["20240301"], dtype=object),
+        np.array(["600000.SH"], dtype=object),
+        np.array([[10.0]]),
+        ev,
+    )
+    assert np.isclose(dv_full[2, 0], 5.0, atol=1e-12)
+    assert np.isclose(dv_late[0, 0], 5.0, atol=1e-12)
+
+    # 3. B-P1-07: Single-stock suspension/resumption gap 10 -> NaN -> 9.10 MUST produce 0.0 excess return!
+    p1 = make_synthetic_panel(n_days=8, n_stocks=4, seed=41, plant_reversal_signal=False)
+    for k in ("open", "high", "low", "close", "vwap", "raw_open", "raw_high", "raw_low", "raw_close", "raw_pre_close"):
+        p1.fields[k][:] = 10.0
+    p1.fields["volume"][:] = 1e5
+    p1.fields["open"][2, :] = np.nan
+    p1.fields["raw_open"][2, :] = np.nan
+    p1.fields["open"][3:, :] = 9.10
+    p1.fields["raw_open"][3:, :] = 9.10
+    p1.fields["close"][3:, :] = 9.10
+    p1.fields["raw_close"][3:, :] = 9.10
+    n4 = np.array([f"同步{i}" for i in range(4)], dtype=object)
+    l4 = np.array(["20150101"] * 4, dtype=object)
+    m4 = _build_tradability_masks(
+        p1.dates, p1.symbols, n4, l4,
+        p1.fields["raw_open"], p1.fields["raw_high"], p1.fields["raw_low"], p1.fields["raw_close"],
+        p1.fields["raw_pre_close"], p1.fields["volume"],
+    )
+    pan_sync = MarketPanel(
+        dates=p1.dates, symbols=p1.symbols, names=n4, industries=p1.industries, list_dates=l4,
+        fields=p1.fields, tradable_buy=m4["tradable_buy"], tradable_sell=m4["tradable_sell"],
+        is_suspended=m4["is_suspended"], is_st=m4["is_st"],
+        is_limit_up=m4["is_limit_up"], is_limit_down=m4["is_limit_down"],
+        is_new_listing=m4["is_new_listing"], is_st_daily=m4["is_st_daily"], open_tradable=m4["open_tradable"],
+    )
+    bt_sync = backtest_factor_matrix(
+        np.ones((8, 4)),
+        pan_sync,
+        config=BacktestConfig(
+            top_k_long_only=4, neutralize_industry_and_cap=False, rebalance_period=5,
+            commission_buy_bps=0.0, commission_sell_bps=0.0,
+        ),
+    )
+    assert np.isclose(bt_sync.excess_daily_returns[1], 0.0, atol=1e-12)
+
+    # 4. B-P1-08: 2026-07-06 Main Board ST 10% limit rule vs pre-2026-07-06 5% limit rule.
+    st_dates = np.array(["20260703", "20260707"], dtype=object)
+    st_syms = np.array(["600000.SH"], dtype=object)
+    st_names = np.array(["*ST样例"], dtype=object)
+    st_lists = np.array(["20150101"], dtype=object)
+    m_st = _build_tradability_masks(
+        st_dates, st_syms, st_names, st_lists,
+        raw_open=np.array([[9.40], [9.40]]),
+        raw_high=np.array([[9.50], [9.50]]),
+        raw_low=np.array([[9.40], [9.40]]),
+        raw_close=np.array([[9.40], [9.40]]),
+        raw_pre_close=np.array([[10.00], [10.00]]),
+        vol=np.array([[1000.0], [1000.0]]),
+    )
+    assert not bool(m_st["tradable_sell"][0, 0]), "Before 2026-07-06, Main ST -6% hits 5% limit-down."
+    assert bool(m_st["tradable_sell"][1, 0]), "From 2026-07-06, Main ST has 10% limit so -6% is sellable."
+
+    # 5. B-P1-03, B-P1-04, B-P1-06, C-P1-06: Incremental extension freezes history, applies event dividends,
+    #    refuses silent v1 upgrade, and refuses --max-stocks in-place overwrite.
+    # Setup v2 snapshot with exact 10.15 -> 11.16 non-limit day & historical ST on day 3 (removed by day 6).
+    p_old = pan_c.slice_by_indices(0, 7)
+    p_old.fields["raw_pre_close"][1, 0] = 10.15
+    p_old.fields["raw_open"][1, 0] = 11.16  # 10.15 * 1.10 = 11.165 -> tick 11.17, so 11.16 is buyable!
+    p_old.tradable_buy[1, 0] = True
+    p_old.tradable_buy[3, 0] = False  # historical ST day 3
+    p_old.is_st_daily[3, 0] = True
+    p_old.is_st[0] = False  # ST removed before end of old panel
+    v2_in = tmp_path / "old_v2.npz"
+    v2_out = tmp_path / "ext_v2.npz"
+    save_panel_npz(p_old, v2_in)
+
+    # Create cached BaoStock dataframe for day 7 (2024-01-11).
+    next_d = str(p.dates[7])
+    next_iso = f"{next_d[:4]}-{next_d[4:6]}-{next_d[6:8]}"
+    cache_data = {}
+    for sym in p_old.symbols:
+        cache_data[str(sym)] = pd.DataFrame(
+            [
+                {
+                    "date": next_iso,
+                    "trade_date": next_d,
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.9,
+                    "close": 10.0,
+                    "preclose": 10.0,
+                    "volume": 1e7,
+                    "amount": 1e8,
+                    "turn": 1.0,
+                    "tradestatus": 1.0,
+                    "pctChg": 0.0,
+                    "peTTM": 12.0,
+                    "pbMRQ": 1.5,
+                    "psTTM": 2.0,
+                    "isST": 0.0,
+                }
+            ]
+        )
+    cache_pkl = tmp_path / "bs_cache.pkl"
+    with cache_pkl.open("wb") as fh:
+        pickle.dump(cache_data, fh)
+
+    # C-P1-06: max_stocks truncating in-place must raise ValueError.
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        upd_mod.extend_panel_via_baostock(
+            v2_in, v2_in, end_date=next_iso, max_stocks=2, cache_pkl=cache_pkl, fetch_dividends=False
+        )
+
+    # B-P1-03 & B-P1-04: Frozen historical masks + exact event-based dividend on appended day!
+    div_ext = {str(p_old.symbols[0]): [(next_iso, 1.0, 1.0)]}
+    ext_panel = upd_mod.extend_panel_via_baostock(
+        v2_in, v2_out, end_date=next_iso, cache_pkl=cache_pkl, dividend_records=div_ext, fetch_dividends=False
+    )
+    np.testing.assert_array_equal(ext_panel.tradable_buy[:7], p_old.tradable_buy)
+    np.testing.assert_array_equal(ext_panel.tradable_sell[:7], p_old.tradable_sell)
+    assert np.isclose(ext_panel.fields["dv_ttm"][7, 0], 10.0, atol=1e-8)
+
+    # B-P1-06: Legacy v1 snapshot refused by default unless allow_legacy_v1=True.
+    v1_in = tmp_path / "legacy_v1.npz"
+    with np.load(str(v2_in), allow_pickle=False) as d_in:
+        np.savez_compressed(str(v1_in), **{k: d_in[k] for k in d_in.files if k != "__metadata_json__"})
+    with pytest.raises(ValueError, match="legacy schema v1"):
+        upd_mod.extend_panel_via_baostock(
+            v1_in, tmp_path / "bad_v1_ext.npz", end_date=next_iso, cache_pkl=cache_pkl, fetch_dividends=False
+        )

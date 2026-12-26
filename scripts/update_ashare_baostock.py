@@ -102,6 +102,31 @@ def _split_chunks(items: Sequence[str], n_chunks: int) -> List[List[str]]:
     return [list(items[i::n_c]) for i in range(n_c)]
 
 
+def _fetch_dividends_via_baostock(
+    symbols: Sequence[str],
+    start_year: int,
+    end_year: int,
+) -> Tuple[Dict[str, List[Tuple[str, float, float]]], int]:
+    """Fetch corporate-action dividend/split events for incremental extension using the shared fetcher."""
+    import sys
+
+    import baostock as bs
+
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from fetch_ashare_data import fetch_baostock_dividend_events
+
+    lg = bs.login()
+    if lg.error_code != "0":
+        raise RuntimeError(f"BaoStock dividend login failed: {lg.error_msg}")
+    try:
+        bs_codes = [_ts_to_bs(s) for s in symbols if not _ts_to_bs(s).startswith("bj.")]
+        return fetch_baostock_dividend_events(bs, bs_codes, start_year, end_year)
+    finally:
+        bs.logout()
+
+
 def extend_panel_via_baostock(
     in_npz: Path,
     out_npz: Path,
@@ -111,13 +136,20 @@ def extend_panel_via_baostock(
     max_stocks: int = 0,
     cache_pkl: Optional[Path] = None,
     dividend_records: Optional[Dict[str, List[Tuple[object, ...]]]] = None,
+    fetch_dividends: bool = True,
+    allow_legacy_v1: bool = False,
 ) -> MarketPanel:
     old = load_panel_npz(in_npz)
-    if old.metadata.get("panel_schema_version") == "1":
-        print(
-            "[WARNING] Input snapshot uses legacy schema v1 (pre-causal-HFQ/open-auction). "
-            "For full schema consistency, rebuild via scripts/fetch_ashare_data.py.",
-            flush=True,
+    is_legacy_v1 = old.metadata.get("panel_schema_version") == "1"
+    if is_legacy_v1 and not allow_legacy_v1:
+        raise ValueError(
+            "Refusing to silently extend legacy schema v1 snapshot (whose raw_* prices may be HFQ). "
+            "Rebuild cleanly via `scripts/fetch_ashare_data.py`, or pass allow_legacy_v1=True explicitly."
+        )
+    if max_stocks > 0 and max_stocks < old.n_stocks and in_npz.resolve() == out_npz.resolve():
+        raise ValueError(
+            f"Refusing to overwrite {in_npz} in-place while --max-stocks={max_stocks} truncates "
+            f"{old.n_stocks} stocks; pass a separate --out-npz path."
         )
     last_old_date = str(old.dates[-1])
     last_iso = f"{last_old_date[:4]}-{last_old_date[4:6]}-{last_old_date[6:8]}"
@@ -154,6 +186,16 @@ def extend_panel_via_baostock(
             cache_pkl.parent.mkdir(parents=True, exist_ok=True)
             with cache_pkl.open("wb") as f:
                 pickle.dump(fetched, f)
+
+    if dividend_records is None and fetch_dividends and cache_pkl is None:
+        start_yr = int(str(old.dates[-1])[:4])
+        end_yr = int(end_date[:4])
+        dividend_records, div_failed = _fetch_dividends_via_baostock(symbols, start_yr, end_yr)
+        print(
+            f"[BaoStock] incremental dividend events: {len(dividend_records)}/{len(symbols)} ok, "
+            f"{div_failed} failed (marked NaN).",
+            flush=True,
+        )
 
     new_date_set = set()
     for df in fetched.values():
@@ -203,31 +245,24 @@ def extend_panel_via_baostock(
             arr[:t_old] = old.fields[k][:, :n_stocks]
         ext[k] = arr
 
-    is_st_daily = np.zeros((t_tot, n_stocks), dtype=bool)
-    is_st_daily[:t_old] = old.is_st[:n_stocks][None, :]
-    trade_status = np.ones((t_tot, n_stocks), dtype=bool)
-    trade_status[:t_old] = ~old.is_suspended[:, :n_stocks]
+    t_new = len(new_dates)
+    new_is_st_daily = np.zeros((t_new, n_stocks), dtype=bool)
+    new_trade_status = np.ones((t_new, n_stocks), dtype=bool)
 
     for j, ts_code in enumerate(symbols):
         df = fetched.get(ts_code)
         if df is None or df.empty:
             continue
 
-        last_dv = float(ext["dv_ttm"][t_old - 1, j])
-        last_close_old = float(ext["raw_close"][t_old - 1, j])
-
         df = df.sort_values("trade_date").reset_index(drop=True)
-        prev_raw_close = last_close_old
-
         for row in df.itertuples(index=False):
             d = str(row.trade_date)
             if d <= last_old_date:
-                if np.isfinite(row.close) and row.close > 0.0:
-                    prev_raw_close = float(row.close)
                 continue
             ti = date_to_new_idx.get(d)
             if ti is None:
                 continue
+            new_idx = ti - t_old
 
             ext["raw_open"][ti, j] = row.open
             ext["raw_high"][ti, j] = row.high
@@ -243,76 +278,96 @@ def extend_panel_via_baostock(
             ext["pb"][ti, j] = row.pbMRQ
             ext["ps_ttm"][ti, j] = row.psTTM
             if hasattr(row, "isST") and np.isfinite(row.isST):
-                is_st_daily[ti, j] = bool(row.isST > 0.5)
+                new_is_st_daily[new_idx, j] = bool(row.isST > 0.5)
             if hasattr(row, "tradestatus") and np.isfinite(row.tradestatus):
-                trade_status[ti, j] = bool(row.tradestatus > 0.5)
+                new_trade_status[new_idx, j] = bool(row.tradestatus > 0.5)
 
-            if (
-                dividend_records is None
-                and np.isfinite(last_dv)
-                and np.isfinite(row.close)
-                and row.close > 0.0
-                and np.isfinite(prev_raw_close)
-                and prev_raw_close > 0.0
-            ):
-                last_dv = last_dv * (prev_raw_close / float(row.close))
-                ext["dv_ttm"][ti, j] = last_dv
-
-            if np.isfinite(row.close) and row.close > 0.0:
-                prev_raw_close = float(row.close)
-
-    # Reuse single-source-of-truth causal HFQ adj_factor builder on the extended segment.
+    # Reuse single-source-of-truth causal HFQ adj_factor builder on the extended segment ONLY (history frozen!).
     ext_af_new = compute_causal_adj_factor(
         ext["raw_close"][t_old:],
         ext["raw_pre_close"][t_old:],
         init_adj_factor=ext["adj_factor"][t_old - 1],
         init_prev_close=ext["raw_close"][t_old - 1],
+        dates=all_dates[t_old:],
     )
     ext["adj_factor"][t_old:] = ext_af_new
     af_clean = np.where(np.isfinite(ext["adj_factor"]) & (ext["adj_factor"] > 0.0), ext["adj_factor"], 1.0)
     ext["adj_factor"] = af_clean
-    ext["open"] = ext["raw_open"] * af_clean
-    ext["high"] = ext["raw_high"] * af_clean
-    ext["low"] = ext["raw_low"] * af_clean
-    ext["close"] = ext["raw_close"] * af_clean
+    for price_k, raw_k in (("open", "raw_open"), ("high", "raw_high"), ("low", "raw_low"), ("close", "raw_close")):
+        arr_p = ext[raw_k] * af_clean
+        if price_k in old.fields:
+            arr_p[:t_old] = old.fields[price_k][:, :n_stocks]
+        ext[price_k] = arr_p
     with np.errstate(divide="ignore", invalid="ignore"):
         raw_vwap = np.where(
             (ext["volume"] > 0.0) & (ext["amount"] > 0.0),
             ext["amount"] * 10.0 / ext["volume"],
             ext["raw_close"],
         )
-    ext["vwap"] = raw_vwap * af_clean
+    vwap_arr = raw_vwap * af_clean
+    if "vwap" in old.fields:
+        vwap_arr[:t_old] = old.fields["vwap"][:, :n_stocks]
+    ext["vwap"] = vwap_arr
 
-    # If corporate-action dividend records are supplied, recompute causal dv_ttm with the shared calculator.
+    # Compute dv_ttm on the new segment strictly from corporate-action events; leave NaN if events unavailable.
     if dividend_records is not None:
-        dv_new = compute_causal_dv_ttm(all_dates, old.symbols[:n_stocks], ext["raw_close"], dividend_records)
-        ext["dv_ttm"][t_old:] = np.where(np.isfinite(dv_new[t_old:]), dv_new[t_old:], ext["dv_ttm"][t_old:])
+        dv_new = compute_causal_dv_ttm(all_dates[t_old:], old.symbols[:n_stocks], ext["raw_close"][t_old:], dividend_records)
+        ext["dv_ttm"][t_old:] = dv_new
 
     # Shared _compute_derived_fields causally fills returns, 5-day volume_ratio, circ_mv, total_mv (if prior ratio known), and log_mv.
     _compute_derived_fields(ext)
-    masks = _build_tradability_masks(
-        dates=all_dates,
+
+    # Freeze historical masks bit-for-bit; compute masks ONLY for the appended dates to prevent float32 or ST drift!
+    new_masks = _build_tradability_masks(
+        dates=all_dates[t_old:],
         symbols=old.symbols[:n_stocks],
         names=old.names[:n_stocks],
         list_dates=old.list_dates[:n_stocks],
-        raw_open=ext["raw_open"],
-        raw_high=ext["raw_high"],
-        raw_low=ext["raw_low"],
-        raw_close=ext["raw_close"],
-        raw_pre_close=ext["raw_pre_close"],
-        vol=ext["volume"],
-        is_st_daily=is_st_daily,
-        trade_status=trade_status,
+        raw_open=ext["raw_open"][t_old:],
+        raw_high=ext["raw_high"][t_old:],
+        raw_low=ext["raw_low"][t_old:],
+        raw_close=ext["raw_close"][t_old:],
+        raw_pre_close=ext["raw_pre_close"][t_old:],
+        vol=ext["volume"][t_old:],
+        is_st_daily=new_is_st_daily,
+        trade_status=new_trade_status,
     )
+    old_st_daily = (
+        old.is_st_daily[:, :n_stocks]
+        if old.is_st_daily is not None
+        else np.broadcast_to(old.is_st[:n_stocks][None, :], (t_old, n_stocks)).copy()
+    )
+    old_open_tradable = (
+        old.open_tradable[:, :n_stocks]
+        if old.open_tradable is not None
+        else (~old.is_suspended[:, :n_stocks]).copy()
+    )
+    masks = {
+        "tradable_buy": np.concatenate([old.tradable_buy[:, :n_stocks], new_masks["tradable_buy"]], axis=0),
+        "tradable_sell": np.concatenate([old.tradable_sell[:, :n_stocks], new_masks["tradable_sell"]], axis=0),
+        "is_suspended": np.concatenate([old.is_suspended[:, :n_stocks], new_masks["is_suspended"]], axis=0),
+        "is_limit_up": np.concatenate([old.is_limit_up[:, :n_stocks], new_masks["is_limit_up"]], axis=0),
+        "is_limit_down": np.concatenate([old.is_limit_down[:, :n_stocks], new_masks["is_limit_down"]], axis=0),
+        "is_new_listing": np.concatenate([old.is_new_listing[:, :n_stocks], new_masks["is_new_listing"]], axis=0),
+        "is_st_daily": np.concatenate([old_st_daily, new_masks["is_st_daily"]], axis=0),
+        "open_tradable": np.concatenate([old_open_tradable, new_masks["open_tradable"]], axis=0),
+        "is_st": new_masks["is_st"],
+    }
 
     meta = dict(old.metadata)
     meta["extended_via"] = "baostock"
     meta["end_date"] = str(all_dates[-1])
-    meta["panel_schema_version"] = PANEL_SCHEMA_VERSION
-    meta["tradability_policy"] = "open_auction_v2"
-    meta["price_adjustment_policy"] = "causal_hfq_v2"
+    if is_legacy_v1:
+        meta["panel_schema_version"] = "1+2_mixed"
+        meta["price_adjustment_policy"] = "mixed_legacy_v1_plus_v2"
+    else:
+        meta["panel_schema_version"] = PANEL_SCHEMA_VERSION
+        meta["tradability_policy"] = "open_auction_v2"
+        meta["price_adjustment_policy"] = "causal_hfq_v2"
     if dividend_records is not None:
         meta["dividend_policy"] = "causal_ttm_events"
+    else:
+        meta["dividend_policy"] = "not_fetched_on_extension"
 
     updated = MarketPanel(
         dates=all_dates,
@@ -329,6 +384,8 @@ def extend_panel_via_baostock(
         is_limit_down=masks["is_limit_down"],
         is_new_listing=masks["is_new_listing"],
         metadata=meta,
+        is_st_daily=masks["is_st_daily"],
+        open_tradable=masks["open_tradable"],
     )
     save_panel_npz(updated, out_npz)
     print(
@@ -347,6 +404,17 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-stocks", type=int, default=0)
     parser.add_argument("--cache-pkl", default="")
+    parser.add_argument(
+        "--dividends",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Fetch corporate-action dividend/split events for appended dates (use --no-dividends to skip).",
+    )
+    parser.add_argument(
+        "--allow-legacy-v1",
+        action="store_true",
+        help="Explicitly allow extending a legacy schema v1 snapshot (marks price_adjustment_policy as mixed).",
+    )
     args = parser.parse_args()
     cache_p = Path(args.cache_pkl) if args.cache_pkl else None
     extend_panel_via_baostock(
@@ -356,6 +424,8 @@ def main() -> None:
         workers=args.workers,
         max_stocks=args.max_stocks,
         cache_pkl=cache_p,
+        fetch_dividends=bool(args.dividends),
+        allow_legacy_v1=bool(args.allow_legacy_v1),
     )
 
 
