@@ -636,7 +636,7 @@ def main() -> None:
 
             if card is not None:
                 lo, hi = card.score_band
-                st.plotly_chart(_build_score_gauge(card.score, lo, hi, card.name, card.ts_code), width="stretch")
+                st.plotly_chart(_build_score_gauge(card.score, lo, hi, card.name, card.ts_code), config={"displayModeBar": False})
 
                 pct_cls = "af-up" if card.pct_chg >= 0 else "af-down"
                 st.markdown(
@@ -688,16 +688,18 @@ def main() -> None:
                         ),
                     )
                 )
+                max_abs_c = max(float(cdf["贡献分"].abs().max()), 5.0)
                 fig_bar.update_layout(
                     title=dict(text="正交因子加减分归因（相对中性 50 分）", font=dict(size=13, color="#E2E8F0")),
                     height=245,
-                    margin=dict(l=10, r=36, t=36, b=10),
+                    margin=dict(l=10, r=52, t=38, b=10),
                     **PLOTLY_BASE_LAYOUT,
                 )
-                st.plotly_chart(fig_bar, width="stretch")
+                fig_bar.update_xaxes(range=[-max_abs_c * 1.28, max_abs_c * 1.28])
+                st.plotly_chart(fig_bar, config={"displayModeBar": False})
 
                 # K-line + MA5/MA20 + Volume subplot
-                st.plotly_chart(_build_kline_chart(panel, card.ts_code, card.name, as_of_global), width="stretch")
+                st.plotly_chart(_build_kline_chart(panel, card.ts_code, card.name, as_of_global), config={"displayModeBar": False})
 
                 if backend is not None:
                     ask_q = st.text_input("向本地 Qwen3.5-4B 追问该股票", value=f"截至 {as_of_global}，评估 {card.name}（{card.ts_code}）的量化打分、正负因子与风险。")
@@ -803,7 +805,7 @@ def main() -> None:
                     fig_ch.add_trace(go.Bar(name="通道独有", x=adf["通道名称"], y=adf["unique"], marker_color="#818CF8"))
                     fig_ch.add_trace(go.Bar(name="进入 Top-K", x=adf["通道名称"], y=adf["in_final_topk"], marker_color="#F59E0B"))
                     fig_ch.update_layout(barmode="group", height=230, margin=dict(l=10, r=10, t=20, b=10), **PLOTLY_BASE_LAYOUT)
-                    st.plotly_chart(fig_ch, width="stretch")
+                    st.plotly_chart(fig_ch, config={"displayModeBar": False})
                     st.dataframe(adf[["通道名称", "target_quota", "filled", "unique", "backfilled", "in_final_topk"]], width="stretch")
 
             # 3 Real Recomputed Counterfactual Buttons
@@ -894,7 +896,7 @@ def main() -> None:
                     margin=dict(l=12, r=12, t=42, b=12),
                     **PLOTLY_BASE_LAYOUT,
                 )
-                st.plotly_chart(fig_eq, width="stretch")
+                st.plotly_chart(fig_eq, config={"displayModeBar": False})
             except Exception as exc:
                 st.error(f"静态安全门控拦截或回测失败：{exc}")
 
@@ -920,7 +922,7 @@ def main() -> None:
                 )
                 fig_sw.add_hline(y=0.70, line_dash="dash", line_color="#FBBF24", annotation_text="0.70 相关性墙红线", secondary_y=True)
                 fig_sw.update_layout(title="秩空间残差 w-Sweep：|ICIR| vs 相关性墙权衡", height=300, **PLOTLY_BASE_LAYOUT)
-                st.plotly_chart(fig_sw, width="stretch")
+                st.plotly_chart(fig_sw, config={"displayModeBar": False})
                 st.dataframe(sdf, width="stretch")
             except Exception as exc:
                 st.error(f"残差扫描失败：{exc}")
@@ -977,14 +979,14 @@ def main() -> None:
                 fig1.add_trace(go.Bar(name="pass^3 (τ-bench %)", x=df1["method"], y=df1["pass_hat_3_pct"], marker_color="#818CF8"))
                 fig1.add_trace(go.Bar(name="FActScore-F1 (%)", x=df1["method"], y=df1["factscore_f1_pct"], marker_color="#10B981"))
                 fig1.update_layout(title="HardAgent-OOS-18：多跳 + 对抗防御基准", barmode="group", height=320, **PLOTLY_BASE_LAYOUT)
-                bc1.plotly_chart(fig1, width="stretch")
+                bc1.plotly_chart(fig1, config={"displayModeBar": False})
             if t2_rows:
                 df2 = pd.DataFrame(t2_rows)
                 fig2 = go.Figure()
                 fig2.add_trace(go.Bar(name="OOS RankIC (%)", x=df2["method"], y=df2["oos_rank_ic_pct"], marker_color="#F43F5E"))
                 fig2.add_trace(go.Bar(name="OOS Net Sharpe", x=df2["method"], y=df2["oos_net_sharpe"], marker_color="#F59E0B"))
                 fig2.update_layout(title="CrowdedPool-OOS-10：拥挤 6 因子池真实金融 OOS", barmode="group", height=320, **PLOTLY_BASE_LAYOUT)
-                bc2.plotly_chart(fig2, width="stretch")
+                bc2.plotly_chart(fig2, config={"displayModeBar": False})
 
             if t1_rows:
                 st.dataframe(pd.DataFrame(t1_rows), width="stretch")
@@ -1008,7 +1010,7 @@ def main() -> None:
                 fig6.add_trace(go.Bar(name="全市场归一化 NDCG@5", x=sdf6["config"], y=sdf6["mean_ndcg_at_k"], marker_color="#38BDF8"), secondary_y=False)
                 fig6.add_trace(go.Scatter(name="组合两两相关性 ↓", x=sdf6["config"], y=sdf6["avg_pairwise_corr"], mode="lines+markers", line=dict(color="#F43F5E", width=2.5)), secondary_y=True)
                 fig6.update_layout(height=300, **PLOTLY_BASE_LAYOUT)
-                st.plotly_chart(fig6, width="stretch")
+                st.plotly_chart(fig6, config={"displayModeBar": False})
                 st.dataframe(sdf6, width="stretch")
 
 
