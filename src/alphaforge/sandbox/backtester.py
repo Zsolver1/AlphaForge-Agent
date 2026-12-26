@@ -59,6 +59,7 @@ class BacktestResult:
     long_only_avg_daily_turnover: float = 0.0
     long_only_daily_returns: Optional[np.ndarray] = field(default=None, repr=False)
     ls_daily_turnovers: Optional[np.ndarray] = field(default=None, repr=False)
+    realized_dates: Optional[np.ndarray] = field(default=None, repr=False)
 
     def summary_dict(self) -> Dict[str, float]:
         return {
@@ -446,6 +447,7 @@ def backtest_factor_matrix(
         long_only_avg_daily_turnover=float(np.mean(lo_turnovers)) if eff_days > 0 else 0.0,
         long_only_daily_returns=lo_rets,
         ls_daily_turnovers=ls_turnovers,
+        realized_dates=panel.dates[delay + 1 : delay + 1 + eff_days].copy(),
     )
 
 
