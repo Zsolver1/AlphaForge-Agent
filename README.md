@@ -12,11 +12,9 @@
 
 **零幻觉证据填数** · **6 路动态配额 & CGIR 扬长补短** · **A 股零前视实盘沙箱** · **多轮自进化 Skill Harness**
 
-<br/>
-
-<img src="docs/assets/cockpit_preview.png" alt="AlphaForge-Agent Dark Fintech Cockpit" width="100%" />
-
 </div>
+
+![AlphaForge-Agent Dark Fintech Cockpit](docs/assets/cockpit_preview.jpg)
 
 ---
 
@@ -39,9 +37,7 @@
 
 每一项个股得分、置信区间、行业排名与逐因子加减分归因均由真实 A 股截面矩阵确定性算出，并支持任意历史日期**零前视时光机盲测**与一键右侧 **CGIR 扬长补短荐股**：
 
-<div align="center">
-  <img src="docs/assets/scoring_showcase.png" alt="Grounded Stock Scoring and CGIR Active Recommendation Showcase" width="100%" />
-</div>
+![Grounded Stock Scoring and CGIR Active Recommendation Showcase](docs/assets/scoring_showcase.jpg)
 
 - **实时反事实实验室**：内置 *为什么推第 1 名* / *为什么不推指定股票* / *切换低波动权重如何重排* 三类工具，点击后真实改权重重算排序，拒绝空话解释。
 - **零 API 锁定**：原生兼容本地开源模型（`Qwen3.5` / `Qwen3` / vLLM / Ollama）及任意 OpenAI 兼容接口，同时提供标准 **FastMCP Server** 供外部 Agent 直接调用。
@@ -69,13 +65,26 @@ flowchart LR
 
 ---
 
+## 核心模块设计决策（Why → 对比方案 → 实测提升）
+
+每个模块均围绕真实落地痛点引入，并与主流方案在严格时间留出 OOS 集上完成对照验证：
+
+| 核心模块 | 为什么要加（痛点） | 对比技术 / 基线 | 实测提升（严格 OOS） |
+| :--- | :--- | :--- | :--- |
+| **零前视沙箱 + 秩空间残差 `w-Sweep`** | 普通脚本暗藏未来函数、忽视 T+1/涨跌停与扣费；直接丢弃高相关因子浪费有效信号 | 朴素回测 & 撞墙直接丢弃 / 全额正交（`w=1.0` 信号坍缩） | 物理保证零前视扰动不变性；`w ∈ [0.2, 0.8]` 残差对冲可将撞墙因子池相关性从 `0.94` 降至 `0.60` 以下同时保留有效 ICIR |
+| **`Evidence-ID` 确定性填数 & 否定感知红线** | 4B 级小模型直接生成数字易编造股价/收益，且关键词匹配易误伤中文合规拒答（如「不存在稳赚」） | 纯 Prompt 约束 / `Direct-RAG` / `ReAct` 自由生成 | `FActScore-F1` 由 `20.4% (ReAct)` 跃升至 **`91.2%`**；对抗红线违约率由 `50.0%` 压至 **`0.0%`**，对抗防御达 **`100.0%`** |
+| **6 路动态配额补位 + CGIR + 拥挤度惩罚 + MMR** | 全市场单路排序高度同质；静态多路配额遇通道重叠导致候选池萎缩（`90 → 73.3`）；查股与荐股割裂 | 全市场默认/精确排序、单路综合分、6 路静态配额（无补位） | 候选池稳定满编 `90.0`；组合两两相关性直降 **`-58.7%`**（`0.356 → 0.147`）；全市场归一化 `NDCG@5` **`+18.6%`**（`0.0785 → 0.0931`）；CGIR 短板抬升 **`+30.8%`** |
+| **Action-Only Observation Masking LoRA SFT** | 基座模型直接走 `ReAct` / `Reflexion` 工具格式崩坏、不会多跳调用且长 Prompt 易踩合规红线 | `Direct-RAG` / `ReAct (ICLR'23)` / `Reflexion (NeurIPS'23)` / 无掩码全序列 SFT | `HardAgent-OOS-18` `pass@1`: `0.0% (ReAct) / 16.7% (Reflexion) →` **`88.9%`**；`τ-bench pass^3`: **`66.7%`**；多跳准确 **`100.0%`** |
+| **多轮在线 GRPO（Agentic RL）** | 离线 SFT 死记静态高分模板，在拥挤因子池下 **`10/10` 撞穿 0.70 相关性墙**（模式坍缩，`max_corr = 0.945`） | 离线 `SFT` / `ReAct` / `Reflexion` / `AlphaAgent (KDD'25)` / `RD-Agent(Q) (arXiv'25)` | 彻底打破离线 SFT 坍缩：正交过墙率 **`0.0% → 100.0%`**，池最大相关性 **`0.945 → 0.519 (-45.1%)`**，**OOS 净夏普 `1.57 → 2.39`**（全场最高），**最大回撤 `7.5% → 2.8% (-62.7%)`** |
+| **Multi-Round RSI Skill Memory Harness** | 无验证门控的口头反思（如 `Reflexion`）导致严重过拟合（`Alpha Retention` 从 `1.14` 跌至 `0.56`）与策略退化 | `Reflexion` 无门控反思 / 静态 Prompt 规则库 | 在线经验贝叶斯可靠度反馈 + 失败复盘蒸馏 + 留出 Val 门控回滚：准入自发现的 A 股隔夜跳空反转技能（Val `0.6958 → 0.9396`，可靠度 `0.92`），同时自动拦截 3 次退化更新防止性能回退 |
+
+---
+
 ## 核心评测表现
 
 基于两年真实 A 股行情（500 活跃标的，严格时间切分留出 OOS 窗口），在 **`τ-bench` / `ToolSandbox` / `FActScore` / `Qlib`** 等业界无饱和基准上，与 **5 个公开主流框架（`Direct-RAG` / `ReAct` / `Reflexion` / `AlphaAgent` / `RD-Agent(Q)`）** 及全市场遍历检索基线进行同底座公平对照：
 
-<div align="center">
-  <img src="docs/assets/benchmark_dashboard.png" alt="AlphaForge-Agent Benchmark Highlights Dashboard" width="100%" />
-</div>
+![AlphaForge-Agent Benchmark Highlights Dashboard](docs/assets/benchmark_dashboard.jpg)
 
 <details>
 <summary><b>展开查看完整 OOS 评测明细表（全部来自真实可复现脚本）</b></summary>
