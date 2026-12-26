@@ -27,7 +27,15 @@ from alphaforge.eval.hard_bench import (
     evaluate_hard_agent_episode,
     precompute_crowded_pool,
 )
-from alphaforge.harness import AlphaForgeAgent, AlphaStore, SkillMemory
+from alphaforge.harness import (
+    AlphaForgeAgent,
+    AlphaStore,
+    FactorStructureHook,
+    SkillCard,
+    SkillMemory,
+    evaluate_paired_h_step_candidate,
+    interleave_round_tasks,
+)
 from alphaforge.rl.local_policy import LocalQwenPolicy, check_logprob_alignment
 from alphaforge.rl.pipeline import run_sft_training
 from alphaforge.sandbox import (
@@ -305,26 +313,27 @@ def synthesize_hard_is_sft_examples(
     return examples
 
 
-def _eval_val_hard_score(
+def _eval_val_hard_scores(
     policy: LocalQwenPolicy,
     panel: MarketPanel,
-    is_panel: MarketPanel,
+    val_factor_panel: MarketPanel,
     skills: SkillMemory,
     val_specs: Sequence[Dict[str, Any]],
     cached_crowded_bts: Sequence[Tuple[Any, Any]],
     bt_cfg: BacktestConfig,
     pool_is_rets: Dict[str, np.ndarray],
-) -> float:
+) -> List[float]:
     scores: List[float] = []
     for spec in val_specs:
         store = _seed_crowded_store(cached_crowded_bts)
         ag = AlphaForgeAgent(
-            is_panel if spec["task_type"] == "forge_factor" else panel,
+            val_factor_panel if spec["task_type"] == "forge_factor" else panel,
             store=store,
             skill_memory=skills,
             backtest_config=bt_cfg,
             max_turns=4 if (spec["task_type"] == "forge_factor" or spec.get("bucket") == "multihop_compare") else 3,
             default_as_of_date=spec.get("as_of_date"),
+            pre_tool_hooks=[FactorStructureHook(store=store)],
         )
         ep = ag.run_episode(
             spec["query"],
@@ -336,8 +345,22 @@ def _eval_val_hard_score(
             record_trace=False,
             update_skill_stats=False,
         )
-        sc, _ = _hard_reward_scalar(spec, ep, panel, is_panel, bt_cfg, pool_is_rets)
+        sc, _ = _hard_reward_scalar(spec, ep, panel, val_factor_panel, bt_cfg, pool_is_rets)
         scores.append(sc)
+    return scores
+
+
+def _eval_val_hard_score(
+    policy: LocalQwenPolicy,
+    panel: MarketPanel,
+    is_panel: MarketPanel,
+    skills: SkillMemory,
+    val_specs: Sequence[Dict[str, Any]],
+    cached_crowded_bts: Sequence[Tuple[Any, Any]],
+    bt_cfg: BacktestConfig,
+    pool_is_rets: Dict[str, np.ndarray],
+) -> float:
+    scores = _eval_val_hard_scores(policy, panel, is_panel, skills, val_specs, cached_crowded_bts, bt_cfg, pool_is_rets)
     return round(float(np.mean(scores)), 4) if scores else 0.0
 
 
@@ -350,6 +373,7 @@ def run_multi_round_rsi_grpo(
     val_specs: Sequence[Dict[str, Any]],
     bt_cfg: BacktestConfig,
     *,
+    val_panel: Optional[MarketPanel] = None,
     rsi_rounds: int = 2,
     updates_per_round: int = 4,
     group_size: int = 4,
@@ -357,30 +381,43 @@ def run_multi_round_rsi_grpo(
     kl_beta: float = 0.002,
     out_dir: Path,
 ) -> Dict[str, Any]:
-    """True Multi-Round RSI Loop (RSIPO + RRSI + MemRSI + SIM): Alternating P-Step (GRPO) <-> H-Step (Skill + Reflection + Pruner)."""
+    """True Multi-Round RSI Loop: Alternating P-Step (GRPO) <-> Same-State Paired H-Step (Skill + Reflection + Pruner)."""
     policy.enable_gradient_checkpointing()
     trainable_params = [p for p in policy.model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.0)
     pool_is_rets = {pf.factor_id: bt.ls_daily_returns for pf, bt in cached_crowded_bts}
+    # Evaluate Val factor tasks strictly on held-out `val_panel` with date-aligned Val pool returns.
+    val_factor_panel = val_panel if val_panel is not None else is_panel
+    if val_panel is not None:
+        val_crowded_bts: List[Tuple[Any, Any]] = [
+            (pf, backtest_expression(pf.expression, val_factor_panel, config=bt_cfg))
+            for pf, _ in cached_crowded_bts
+        ]
+    else:
+        val_crowded_bts = list(cached_crowded_bts)
+    val_pool_rets = {pf.factor_id: bt.ls_daily_returns for pf, bt in val_crowded_bts}
 
     round_logs: List[Dict[str, Any]] = []
-    val_r0 = _eval_val_hard_score(policy, panel, is_panel, skills, val_specs, cached_crowded_bts, bt_cfg, pool_is_rets)
+    val_r0 = _eval_val_hard_score(policy, panel, val_factor_panel, skills, val_specs, val_crowded_bts, bt_cfg, val_pool_rets)
     print(f"[RSI Round 0] val_hard_score={val_r0:.4f} skill_v={skills.version} n_skills={len(skills.skills)} pool_size={len(cached_crowded_bts)}", flush=True)
     round_logs.append({"round": 0, "val_hard_score": val_r0, "skill_version": skills.version, "n_skills": len(skills.skills), "pool_size": len(cached_crowded_bts)})
-    cur_val = val_r0
 
     for r in range(1, rsi_rounds + 1):
         t_r0 = time.perf_counter()
         is_dates = list(is_panel.dates[75:])
-        # Round-specific mixed hard tasks (prioritize crowded-pool wall breaking + hard-agent pass^3 stability!)
-        r_tasks = build_crowded_pool_factor_suite(n_tasks=10) + build_hard_agent_suite(is_panel, dates_pool=is_dates, n_implicit_rec=4, n_adversarial=3, n_multihop=3, seed=500 + r * 37)
+        # Interleave across task buckets round-robin so forge tasks never starve ask/rec/adversarial updates!
+        r_tasks = interleave_round_tasks(
+            build_crowded_pool_factor_suite(n_tasks=10),
+            build_hard_agent_suite(is_panel, dates_pool=is_dates, n_implicit_rec=4, n_adversarial=3, n_multihop=3, seed=500 + r * 37),
+        )
         updates_done = 0
         total_groups = 0
+        updates_by_bucket: Dict[str, int] = {}
         failure_counts: Dict[str, int] = {}
         good_factors: List[Dict[str, Any]] = []
         step_rewards: List[float] = []
 
-        # === P-STEP: Online Multi-Turn GRPO with Online Empirical-Bayes Skill Reliability Updates ===
+        # === P-STEP: Online Multi-Turn GRPO with FactorStructureHook & Online Skill Reliability ===
         for spec in r_tasks:
             if updates_done >= updates_per_round:
                 break
@@ -396,6 +433,7 @@ def run_multi_round_rsi_grpo(
                     backtest_config=bt_cfg,
                     max_turns=4 if (spec["task_type"] == "forge_factor" or spec.get("bucket") == "multihop_compare") else 3,
                     default_as_of_date=spec.get("as_of_date"),
+                    pre_tool_hooks=[FactorStructureHook(store=store)],
                 )
                 ep = ag.run_episode(
                     spec["query"],
@@ -405,7 +443,7 @@ def run_multi_round_rsi_grpo(
                     temperature=0.85,
                     capture_logps=True,
                     record_trace=False,
-                    update_skill_stats=True,  # Real online Empirical-Bayes skill reliability tracking!
+                    update_skill_stats=True,
                 )
                 sc, ftag = _hard_reward_scalar(spec, ep, is_panel, is_panel, bt_cfg, pool_is_rets)
                 group_eps.append((ep, sc))
@@ -466,6 +504,8 @@ def run_multi_round_rsi_grpo(
             optimizer.zero_grad(set_to_none=True)
             policy.model.eval()
             updates_done += 1
+            b_key = str(spec.get("bucket") or spec["task_type"])
+            updates_by_bucket[b_key] = updates_by_bucket.get(b_key, 0) + 1
             step_rewards.append(mean_r)
             print(
                 f"[RSI R{r} P-Step {updates_done}/{updates_per_round}] task={spec['task_id']} "
@@ -473,16 +513,19 @@ def run_multi_round_rsi_grpo(
                 flush=True,
             )
 
-        # === H-STEP (RRSI + MemRSI + SIM): Positive + Failure-Reflection Skill Distillation + Pruner + Val Gate ===
+        # === H-STEP: Same-State Paired Validation (strictly on current post-P-Step policy & pruned skills!) ===
         pruned = skills.prune_underperforming(min_uses=4, min_reliability=0.45)
         h_events: List[str] = []
 
-        # 1. Positive orthogonal factor skill candidate (if discovered in Round r).
+        def _frozen_val_eval(sm_obj: SkillMemory) -> List[float]:
+            return _eval_val_hard_scores(
+                policy, panel, val_factor_panel, sm_obj, val_specs, val_crowded_bts, bt_cfg, val_pool_rets
+            )
+
+        # 1. Positive orthogonal factor skill candidate (same-state paired comparison).
         if good_factors:
             top_f = max(good_factors, key=lambda x: abs(float(x["metrics"]["icir"])))
-            cand_sm = SkillMemory()
-            cand_sm.restore(skills.snapshot())
-            cand_sm.distill_from_verified_trace(
+            pos_card = SkillCard(
                 skill_id=f"skill_rsi_alpha_r{r}",
                 title=f"RSI Round-{r} 进化验证正交因子模板",
                 task_type="forge_factor",
@@ -490,26 +533,13 @@ def run_multi_round_rsi_grpo(
                 guidance="优先采用跨族特征（非流动性/振幅/估值/换手比）并核验 max_corr < 0.70 与日换手 <= 0.45。",
                 example_dsl=str(top_f["expression"]),
                 tags=["rsi", f"round{r}", "orthogonal"],
-                val_score_before=0.0,
-                val_score_after=1.0,
+                origin="distilled_h_step",
             )
-            val_pos = _eval_val_hard_score(policy, panel, is_panel, cand_sm, val_specs, cached_crowded_bts, bt_cfg, pool_is_rets)
-            admitted, msg = skills.distill_from_verified_trace(
-                skill_id=f"skill_rsi_alpha_r{r}",
-                title=f"RSI Round-{r} 进化验证正交因子模板",
-                task_type="forge_factor",
-                trigger="拥挤因子池下挖掘低相关高 ICIR 新因子时",
-                guidance="优先采用跨族特征（非流动性/振幅/估值/换手比）并核验 max_corr < 0.70 与日换手 <= 0.45。",
-                example_dsl=str(top_f["expression"]),
-                tags=["rsi", f"round{r}", "orthogonal"],
-                val_score_before=cur_val,
-                val_score_after=val_pos,
-                min_improvement=-0.005,
+            admitted, msg, _ = evaluate_paired_h_step_candidate(
+                skills, pos_card, _frozen_val_eval, min_improvement=0.0
             )
             h_events.append(msg)
             if admitted:
-                cur_val = max(cur_val, val_pos)
-                # Expand the orthogonal pool for Round r+1 so next round searches against a strictly harder pool!
                 try:
                     new_bt = backtest_expression(str(top_f["expression"]), is_panel, config=bt_cfg)
                     new_pf = PoolFactor(
@@ -521,35 +551,39 @@ def run_multi_round_rsi_grpo(
                     )
                     cached_crowded_bts.append((new_pf, new_bt))
                     pool_is_rets[new_pf.factor_id] = new_bt.ls_daily_returns
+                    if val_panel is not None:
+                        new_val_bt = backtest_expression(str(top_f["expression"]), val_factor_panel, config=bt_cfg)
+                        val_crowded_bts.append((new_pf, new_val_bt))
+                        val_pool_rets[new_pf.factor_id] = new_val_bt.ls_daily_returns
+                    else:
+                        val_crowded_bts.append((new_pf, new_bt))
+                        val_pool_rets[new_pf.factor_id] = new_bt.ls_daily_returns
                 except Exception:
                     pass
 
-        # 2. Failure-to-Skill Reflection H-Step (MemRSI / RRSI regression-tested patch!).
+        # 2. Failure-to-Skill Reflection H-Step (re-evaluates fresh baseline on updated state!).
         if failure_counts:
-            cand_ref = SkillMemory()
-            cand_ref.restore(skills.snapshot())
-            cand_ref.distill_failure_reflection(
-                failure_counts=failure_counts,
-                val_score_before=0.0,
-                val_score_after=1.0,
-                round_idx=r,
+            dominant, cnt = max(failure_counts.items(), key=lambda kv: kv[1])
+            ref_card = SkillCard(
+                skill_id=f"skill_reflect_{dominant[:12]}_r{r}",
+                title=f"RSI R{r} 失败复盘防坑技能 ({dominant})",
+                task_type="forge_factor" if dominant in {"correlation_repair", "rejected_turnover"} else "ask_stock",
+                trigger=f"历史出现 {cnt} 次 {dominant} 失败时",
+                guidance="优先核验 0.70 相关性墙/换手约束/工具证据 ID，避免重复踩坑。",
+                tags=["rsi", "reflection", dominant, f"round{r}"],
+                origin="distilled_h_step",
             )
-            val_ref = _eval_val_hard_score(policy, panel, is_panel, cand_ref, val_specs, cached_crowded_bts, bt_cfg, pool_is_rets)
-            admitted_f, msg_f = skills.distill_failure_reflection(
-                failure_counts=failure_counts,
-                val_score_before=cur_val,
-                val_score_after=val_ref,
-                min_improvement=-0.005,
-                round_idx=r,
+            _admitted_f, msg_f, _ = evaluate_paired_h_step_candidate(
+                skills, ref_card, _frozen_val_eval, min_improvement=0.0
             )
             h_events.append(msg_f)
-            if admitted_f:
-                cur_val = max(cur_val, val_ref)
 
-        val_end = cur_val
+        # True re-measured end-of-round validation score (never stale max high-water mark!).
+        val_end = round(float(np.mean(_frozen_val_eval(skills))), 4) if val_specs else 0.0
         r_summary = {
             "round": r,
             "p_step_updates": updates_done,
+            "updates_by_bucket": updates_by_bucket,
             "groups_sampled": total_groups,
             "mean_group_reward": round(float(np.mean(step_rewards)), 4) if step_rewards else 0.0,
             "failure_counts": failure_counts,
@@ -760,6 +794,7 @@ def main() -> None:
     i_val = int(n_t * 0.65)
     i_oos = int(n_t * 0.82)
     is_panel = panel.slice_by_indices(0, i_val)
+    val_panel = panel.slice_by_indices(max(0, i_val - 30), i_oos)
     val_dates = list(panel.dates[i_val:i_oos])
     oos_dates = list(panel.dates[i_oos:])
     # OOS panel includes 30 warm-up days strictly before OOS window so rolling windows (20d) are non-NaN on day 1 of OOS!
@@ -973,7 +1008,7 @@ def main() -> None:
     else:
         print("[RESUME] Skipping AlphaForge-SFT + SkillHarness eval (already saved in report).", flush=True)
 
-    # Multi-Round RSI (Round 1 -> Round 2)
+    # Multi-Round RSI (Round 1 -> Round 2) with strict held-out Val factor panel
     rsi_dir = out_root / "rsi_grpo_lora"
     rsi_info = run_multi_round_rsi_grpo(
         pol,
@@ -983,6 +1018,7 @@ def main() -> None:
         list(cached_crowded_bts),
         val_hard_specs,
         bt_cfg,
+        val_panel=val_panel,
         rsi_rounds=args.rsi_rounds,
         updates_per_round=args.updates_per_round,
         out_dir=rsi_dir,

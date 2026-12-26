@@ -19,13 +19,27 @@ from alphaforge.harness.repair import (
     pnl_correlation,
     run_residual_repair,
 )
-from alphaforge.harness.skill_memory import SkillCard, SkillMemory, default_seed_skills
+from alphaforge.harness.skill_memory import (
+    SkillCard,
+    SkillMemory,
+    default_seed_skills,
+    evaluate_paired_h_step_candidate,
+    interleave_round_tasks,
+)
+from alphaforge.harness.structure_hook import (
+    CanonicalASTSignature,
+    FactorStructureHook,
+    canonicalize_factor_ast,
+    diagnose_and_suggest_repairs,
+)
 
 __all__ = [
     "AgentEpisodeResult",
     "AgentTurnRecord",
     "AlphaForgeAgent",
     "AlphaStore",
+    "CanonicalASTSignature",
+    "FactorStructureHook",
     "FunnelDiagnosis",
     "ModelBackend",
     "OpenAICompatBackend",
@@ -36,8 +50,12 @@ __all__ = [
     "ScriptedBackend",
     "SkillCard",
     "SkillMemory",
+    "canonicalize_factor_ast",
     "default_seed_skills",
+    "diagnose_and_suggest_repairs",
+    "evaluate_paired_h_step_candidate",
     "extract_json_action",
+    "interleave_round_tasks",
     "pnl_correlation",
     "render_grounded_pitch",
     "run_residual_repair",

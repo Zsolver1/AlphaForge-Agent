@@ -618,10 +618,12 @@ class AlphaForgeAgent:
 
             seen_calls.add(sig)
             hook_blocked = False
+            hook_t0 = time.perf_counter()
             for hook in self.pre_tool_hooks:
                 dec = hook.before_tool(t_name, t_args, artifacts, t_idx)
                 if not dec.allow:
                     hook_blocked = True
+                    hook_ms = round((time.perf_counter() - hook_t0) * 1000.0, 3)
                     obs = (
                         f"[Turn {t_idx + 1}/{self.max_turns} | Remaining: {remaining} | PRE_TOOL_HOOK_BLOCKED] "
                         f"{dec.reason or 'Action intercepted by external PreToolHook.'}"
@@ -634,17 +636,19 @@ class AlphaForgeAgent:
                             tool_name=t_name,
                             tool_observation=obs,
                             hook_blocked=True,
-                            meta=gen_meta,
+                            latency_ms=hook_ms,
+                            meta={**gen_meta, "hook_latency_ms": hook_ms},
                         )
                     )
                     messages.append({"role": "user", "content": obs})
                     break
                 if dec.replacement_tool is not None:
                     t_name = dec.replacement_tool
-                    if dec.replacement_args is not None:
-                        t_args = dec.replacement_args
+                if dec.replacement_args is not None:
+                    t_args = dec.replacement_args
             if hook_blocked:
                 continue
+            hook_ms = round((time.perf_counter() - hook_t0) * 1000.0, 3)
 
             tool_calls_count += 1
             t_start = time.perf_counter()
@@ -653,6 +657,10 @@ class AlphaForgeAgent:
             except Exception as exc:
                 result = {"ok": False, "tool": t_name, "error": str(exc)}
             t_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            # Surface non-blocking structure/repair advisories to the agent without mutating tool results.
+            advisories = artifacts.get("structure_advisories") or []
+            if advisories and advisories[-1].get("turn_idx") == t_idx and isinstance(result, dict):
+                result = {**result, "structure_advisory": advisories[-1]}
             obs_payload = json.dumps(result, ensure_ascii=False)
             if remaining <= 0:
                 header = f"[Turn {t_idx + 1}/{self.max_turns} | FINAL_TURN_REQUIRED] Summarize strictly using this observation as action='final':"
@@ -667,7 +675,7 @@ class AlphaForgeAgent:
                     tool_name=t_name,
                     tool_observation=obs,
                     latency_ms=t_ms,
-                    meta=gen_meta,
+                    meta={**gen_meta, "hook_latency_ms": hook_ms},
                 )
             )
             messages.append({"role": "user", "content": obs})

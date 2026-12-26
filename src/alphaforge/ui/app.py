@@ -531,7 +531,10 @@ def main() -> None:
 
     with st.sidebar:
         st.markdown("### ◆ AlphaForge 控制台")
-        if Path("data/processed/ashare_top500.npz").exists():
+        env_override = os.getenv("ALPHAFORGE_DATA_PATH", "").strip()
+        if env_override:
+            default_data = env_override
+        elif Path("data/processed/ashare_top500.npz").exists():
             default_data = "data/processed/ashare_top500.npz"
         elif Path("data/demo/synthetic_ashare_demo.npz").exists():
             default_data = "data/demo/synthetic_ashare_demo.npz"

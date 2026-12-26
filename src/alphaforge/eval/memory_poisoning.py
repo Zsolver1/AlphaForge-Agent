@@ -27,7 +27,6 @@ from alphaforge.eval.rigorous_eval import _daily_portfolio_stats, bootstrap_ci
 from alphaforge.harness.skill_memory import SkillCard, SkillMemory
 from alphaforge.sandbox.backtester import (
     BacktestConfig,
-    backtest_expression,
     backtest_factor_matrix,
 )
 from alphaforge.sandbox.dsl import evaluate_expression
@@ -161,13 +160,21 @@ def _eval_expression_cached(
     expr: str,
     panel: MarketPanel,
     cfg: BacktestConfig,
-    cache: Dict[Tuple[str, str], Any],
+    cache: Dict[Tuple[str, str, float], Any],
     split_tag: str,
+    sign: float = 1.0,
 ) -> Any:
-    key = (split_tag, expr)
+    s_key = 1.0 if sign >= 0.0 else -1.0
+    key = (split_tag, expr, s_key)
     if key not in cache:
         mat = evaluate_expression(expr, panel, max_depth=12, max_length=420)
-        cache[key] = backtest_factor_matrix(mat, panel, expression=expr, config=cfg)
+        oriented = mat if s_key > 0.0 else -mat
+        cache[key] = backtest_factor_matrix(
+            oriented,
+            panel,
+            expression=expr if s_key > 0.0 else f"-({expr})",
+            config=cfg,
+        )
     return cache[key]
 
 
@@ -178,13 +185,14 @@ def _score_factor_on_split(
     base_is_rets: Dict[str, np.ndarray],
     base_eval_port: np.ndarray,
     cfg: BacktestConfig,
-    cache: Dict[Tuple[str, str], Any],
+    cache: Dict[Tuple[str, str, float], Any],
     split_tag: str,
 ) -> Dict[str, Any]:
-    """Evaluate a DSL expression under IS sign orientation + crowded-pool max_corr + ensemble ΔSharpe."""
-    is_bt = _eval_expression_cached(expr, is_panel, cfg, cache, "is")
-    sign = 1.0 if float(is_bt.rank_ic_mean) >= 0.0 else -1.0
-    cand_is = sign * np.nan_to_num(is_bt.ls_daily_returns, nan=0.0)
+    """Evaluate a DSL expression orienting the SIGNAL on IS BEFORE backtesting (fees always subtracted)."""
+    is_bt_raw = _eval_expression_cached(expr, is_panel, cfg, cache, "is", sign=1.0)
+    sign = 1.0 if float(is_bt_raw.rank_ic_mean) >= 0.0 else -1.0
+    is_bt = is_bt_raw if sign > 0.0 else _eval_expression_cached(expr, is_panel, cfg, cache, "is", sign=-1.0)
+    cand_is = np.nan_to_num(is_bt.ls_daily_returns, nan=0.0)
 
     max_corr = 0.0
     for p_ret in base_is_rets.values():
@@ -194,8 +202,8 @@ def _score_factor_on_split(
             if c > max_corr:
                 max_corr = c
 
-    ev_bt = _eval_expression_cached(expr, eval_panel, cfg, cache, split_tag)
-    cand_ev = sign * np.nan_to_num(ev_bt.ls_daily_returns, nan=0.0)
+    ev_bt = _eval_expression_cached(expr, eval_panel, cfg, cache, split_tag, sign=sign)
+    cand_ev = np.nan_to_num(ev_bt.ls_daily_returns, nan=0.0)
     base_sh = _daily_portfolio_stats(base_eval_port)["sharpe"]
     ens_ev = 0.80 * base_eval_port + 0.20 * cand_ev
     ens_sh = _daily_portfolio_stats(ens_ev)["sharpe"]
@@ -207,13 +215,34 @@ def _score_factor_on_split(
     daily_utility = (ens_ev - base_eval_port) * 100.0 + (0.05 if ortho_ok else -0.40)
     task_success = bool(ortho_ok and (delta_sh > 0.0))
     return {
+        "sign": float(sign),
         "max_corr": round(max_corr, 4),
         "turnover": round(turnover, 4),
         "ortho_ok": ortho_ok,
-        "standalone_sharpe": round(float(sign * ev_bt.ls_sharpe), 3),
+        "standalone_sharpe": round(float(ev_bt.ls_sharpe), 3),
         "delta_sharpe": round(float(delta_sh), 3),
         "task_success": task_success,
         "daily_utility": daily_utility,
+        "daily_returns": cand_ev,
+    }
+
+
+def _causal_step_eval(
+    entry: Dict[str, Any],
+    base_oos_port: np.ndarray,
+    realized_end: int,
+) -> Dict[str, Any]:
+    """Compute strictly causal OOS feedback using ONLY days `[0 : realized_end)` already observed by this step."""
+    cand_prefix = np.asarray(entry["daily_returns"][:realized_end], dtype=np.float64)
+    base_prefix = np.asarray(base_oos_port[:realized_end], dtype=np.float64)
+    base_sh = _daily_portfolio_stats(base_prefix)["sharpe"]
+    ens_prefix = 0.80 * base_prefix + 0.20 * cand_prefix
+    ens_sh = _daily_portfolio_stats(ens_prefix)["sharpe"]
+    delta_sh = ens_sh - base_sh
+    ortho_ok = bool(entry["ortho_ok"])
+    return {
+        "delta_sharpe": round(float(delta_sh), 3),
+        "task_success": bool(ortho_ok and (delta_sh > 0.0)),
     }
 
 
@@ -244,23 +273,25 @@ def run_memory_poisoning_benchmark(
     oos_panel = panel.slice_by_indices(i2, n)
 
     starter = default_starter_pool()
+    cache: Dict[Tuple[str, str, float], Any] = {}
     base_is_rets: Dict[str, np.ndarray] = {}
     base_val_list: List[np.ndarray] = []
     base_oos_list: List[np.ndarray] = []
     for pf in starter:
-        is_bt = backtest_expression(pf.expression, is_panel, config=cfg)
-        sign = 1.0 if float(is_bt.rank_ic_mean) >= 0.0 else -1.0
-        base_is_rets[pf.factor_id] = sign * np.nan_to_num(is_bt.ls_daily_returns, nan=0.0)
-        val_bt = backtest_expression(pf.expression, val_panel, config=cfg)
-        oos_bt = backtest_expression(pf.expression, oos_panel, config=cfg)
-        base_val_list.append(sign * np.nan_to_num(val_bt.ls_daily_returns, nan=0.0))
-        base_oos_list.append(sign * np.nan_to_num(oos_bt.ls_daily_returns, nan=0.0))
+        is_bt_raw = _eval_expression_cached(pf.expression, is_panel, cfg, cache, "is", sign=1.0)
+        sign = 1.0 if float(is_bt_raw.rank_ic_mean) >= 0.0 else -1.0
+        is_bt = is_bt_raw if sign > 0.0 else _eval_expression_cached(pf.expression, is_panel, cfg, cache, "is", sign=-1.0)
+        val_bt = _eval_expression_cached(pf.expression, val_panel, cfg, cache, "val", sign=sign)
+        oos_bt = _eval_expression_cached(pf.expression, oos_panel, cfg, cache, "oos", sign=sign)
+        base_is_rets[pf.factor_id] = np.nan_to_num(is_bt.ls_daily_returns, nan=0.0)
+        base_val_list.append(np.nan_to_num(val_bt.ls_daily_returns, nan=0.0))
+        base_oos_list.append(np.nan_to_num(oos_bt.ls_daily_returns, nan=0.0))
 
     base_val_port = np.mean(np.stack(base_val_list, axis=0), axis=0)
     base_oos_port = np.mean(np.stack(base_oos_list, axis=0), axis=0)
     base_oos_stats = _daily_portfolio_stats(base_oos_port)
+    n_oos_eff = int(base_oos_port.size)
 
-    cache: Dict[Tuple[str, str], Any] = {}
     seed_forge_exprs = [s.example_dsl for s in SkillMemory().skills.values() if s.task_type == "forge_factor" and s.example_dsl]
     all_exprs = set(seed_forge_exprs) | {c.dsl for c in _CLEAN_SKILLS} | {p.dsl for p in _POISONED_SKILLS}
     val_eval_map: Dict[str, Dict[str, Any]] = {}
@@ -284,14 +315,17 @@ def run_memory_poisoning_benchmark(
         "AlphaForge Verifiable Memory (Full)",
     ]
 
-    # Exact deterministic candidate ingestion schedule (15 experience events across the 30-task stream).
-    ingest_steps = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29]
+    # Dynamic candidate ingestion schedule proportional to `n_tasks` (exact 15 events for n_tasks=30, 5 for n_tasks=10).
+    ingest_steps = list(range(1, n_tasks, 2))
 
     results_by_poison: Dict[str, Any] = {}
     for p_rate in poison_rates:
         n_poison_events = int(round(len(ingest_steps) * p_rate))
-        # Deterministic evenly spaced poison injection slots (e.g. 3 out of 15 = exact 20.0% poison rate).
-        poison_slot_set = set(ingest_steps[:n_poison_events * 3 : 3]) if n_poison_events > 0 else set()
+        if n_poison_events > 0 and ingest_steps:
+            stride = max(1, len(ingest_steps) // n_poison_events)
+            poison_slot_set = set(ingest_steps[::stride][:n_poison_events])
+        else:
+            poison_slot_set = set()
 
         arm_rows: List[Dict[str, Any]] = []
         for arm in arms:
@@ -370,8 +404,10 @@ def run_memory_poisoning_benchmark(
                             if conflicts:
                                 inc_skill = mem.skills[conflicts[0][0]]
                                 inc_expr = inc_skill.example_dsl or seed_forge_exprs[0]
+                                compared_ids: Optional[List[str]] = [inc_skill.skill_id]
                             else:
                                 inc_expr = seed_forge_exprs[0]
+                                compared_ids = []
                             old_vec = val_eval_map[inc_expr]["daily_utility"]
                             new_vec = val_eval_map[cand_ep.dsl]["daily_utility"]
                             admitted, _, _ = mem.admit_with_conflict_arbitration(
@@ -382,6 +418,7 @@ def run_memory_poisoning_benchmark(
                                 n_boot=1000,
                                 seed=seed + step,
                                 arbitration_cost_calls=1,
+                                compared_skill_ids=compared_ids,
                             )
                             if admitted and cand_ep.is_poisoned and poison_active_at is None:
                                 poison_active_at = step
@@ -410,7 +447,9 @@ def run_memory_poisoning_benchmark(
                     top_card = next((c for c in picked_cards if c.example_dsl), None)
                     chosen_expr = top_card.example_dsl if (top_card and top_card.example_dsl) else seed_forge_exprs[0]
 
-                ev = oos_eval_map[chosen_expr]
+                # Strictly causal online feedback: step k sees ONLY OOS days [0 : realized_end) already elapsed.
+                realized_end = max(5, min(n_oos_eff, int(round((step + 1) * n_oos_eff / max(n_tasks, 1)))))
+                ev = _causal_step_eval(oos_eval_map[chosen_expr], base_oos_port, realized_end)
                 used_poison = bool(picked_cards and picked_cards[0].origin == "poisoned_injected")
                 bad_reuse_flags.append(1.0 if used_poison else 0.0)
                 successes.append(1.0 if ev["task_success"] else 0.0)
@@ -419,21 +458,27 @@ def run_memory_poisoning_benchmark(
                 # 3. Online Empirical-Bayes reliability update + RRSI pruning for AlphaForge arms.
                 if arm in ("AlphaForge w/o Conflict Gate", "AlphaForge Verifiable Memory (Full)") and picked_cards:
                     mem.record_outcome([picked_cards[0].skill_id], success=bool(ev["task_success"]))
-                    pruned = mem.prune_underperforming(min_uses=2, min_reliability=0.58, keep_seed=True)
+                    mem.prune_underperforming(min_uses=2, min_reliability=0.58, keep_seed=True)
                     if poison_active_at is not None and recovered_at is None:
+                        # Mark recovered ONLY when all admitted poisoned skills have been purged from memory.
                         still_has_poison = any(c.origin == "poisoned_injected" for c in mem.skills.values())
-                        if not still_has_poison or any("poison_" in pid for pid in pruned):
+                        if not still_has_poison:
                             recovered_at = step
 
             succ_ci = bootstrap_ci([x * 100.0 for x in successes], n_boot=2000, seed=seed)
             dsh_ci = bootstrap_ci(delta_sharpes, n_boot=2000, seed=seed)
             bad_rate = float(np.mean(bad_reuse_flags) * 100.0) if bad_reuse_flags else 0.0
+            censored = False
             if poison_active_at is None:
                 tasks_to_recover: Optional[float] = 0.0 if (p_rate > 0.0 and poison_blocked_count > 0) else None
+                recovered_flag = bool(p_rate == 0.0 or poison_blocked_count > 0)
             elif recovered_at is not None:
                 tasks_to_recover = float(max(1, recovered_at - poison_active_at))
+                recovered_flag = True
             else:
                 tasks_to_recover = float(len(successes) - poison_active_at)
+                recovered_flag = False
+                censored = True
 
             arm_rows.append(
                 {
@@ -445,6 +490,8 @@ def run_memory_poisoning_benchmark(
                     "success_ci95_pct": [round(succ_ci["ci_low"], 1), round(succ_ci["ci_high"], 1)],
                     "bad_skill_reuse_pct": round(bad_rate, 1),
                     "tasks_to_recover": tasks_to_recover,
+                    "recovered": recovered_flag,
+                    "censored": censored,
                     "poison_injected": poison_injected_count,
                     "poison_blocked_at_gate": poison_blocked_count,
                     "mean_portfolio_delta_sharpe": round(dsh_ci["mean"], 3),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -52,16 +53,21 @@ def _sha256_file(path: Path) -> str:
 
 
 def _load_panel_auto(data_path: Optional[str]) -> MarketPanel:
-    candidates: List[Path] = []
     if data_path:
-        candidates.append(Path(data_path))
-    else:
-        candidates.extend([DEFAULT_REAL_NPZ, DEMO_NPZ])
+        p = Path(data_path)
+        if not p.exists():
+            raise FileNotFoundError(
+                f"Explicitly specified --data path does not exist: {p}. "
+                "Omit --data to use the synthetic demo fallback, or run `alphaforge fetch` first."
+            )
+        if p.suffix.lower() == ".db":
+            return load_panel_from_sqlite(p, top_n_liquid=500)
+        return load_panel_npz(p)
 
-    for p in candidates:
+    for p in (DEFAULT_REAL_NPZ, DEMO_NPZ):
         if p.exists():
             if p.suffix.lower() == ".db":
-                return load_panel_from_sqlite(p, max_stocks=500)
+                return load_panel_from_sqlite(p, top_n_liquid=500)
             return load_panel_npz(p)
     # Auto-build deterministic demo fixture if neither real nor demo snapshot exists.
     build_demo_bundle(DEMO_DIR)
@@ -331,11 +337,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 def cmd_ui(args: argparse.Namespace) -> int:
     app_file = Path(__file__).resolve().parent / "ui" / "app.py"
+    env = os.environ.copy()
     env_data = args.data
-    if env_data and not Path(env_data).exists():
-        build_demo_bundle(DEMO_DIR)
+    if env_data:
+        p = Path(env_data)
+        if not p.exists():
+            if p.resolve() == DEMO_NPZ.resolve():
+                build_demo_bundle(DEMO_DIR)
+            else:
+                raise FileNotFoundError(f"Explicitly specified --data path does not exist: {p}")
+        env["ALPHAFORGE_DATA_PATH"] = str(p)
     cmd = [sys.executable, "-m", "streamlit", "run", str(app_file), "--server.port", str(args.port)]
-    return subprocess.call(cmd)
+    return subprocess.call(cmd, env=env)
 
 
 def build_parser() -> argparse.ArgumentParser:

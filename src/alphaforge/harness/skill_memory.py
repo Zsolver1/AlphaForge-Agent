@@ -23,13 +23,17 @@ def _paired_bootstrap_ci(
     n_boot: int = 2000,
     alpha: float = 0.05,
     seed: int = 42,
+    min_pairs: int = 2,
 ) -> Tuple[float, float, float]:
-    """Return (mean_delta, ci_low, ci_high) for paired (new - old) scores."""
+    """Return (mean_delta, ci_low, ci_high) for finite paired (new - old) scores; fail-closed on NaN/insufficient pairs."""
     a = np.asarray(old_scores, dtype=np.float64)
     b = np.asarray(new_scores, dtype=np.float64)
     if a.shape != b.shape or a.size == 0:
-        return 0.0, 0.0, 0.0
-    diff = b - a
+        return float("nan"), float("nan"), float("nan")
+    valid = np.isfinite(a) & np.isfinite(b)
+    if int(np.sum(valid)) < max(1, int(min_pairs)):
+        return float("nan"), float("nan"), float("nan")
+    diff = b[valid] - a[valid]
     if diff.size == 1:
         v = float(diff[0])
         return v, v, v
@@ -73,6 +77,89 @@ class SkillCard:
         if self.example_dsl:
             lines.append(f"- Reference Pattern: {self.example_dsl}")
         return "\n".join(lines)
+
+
+def interleave_round_tasks(
+    forge_tasks: Sequence[Dict[str, Any]],
+    agent_tasks: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Interleave tasks round-robin across task buckets so small update budgets never starve non-forge tasks."""
+    buckets: Dict[str, List[Dict[str, Any]]] = {"forge_factor": list(forge_tasks)}
+    for t in agent_tasks:
+        key = str(t.get("bucket") or t.get("task_type") or "agent")
+        buckets.setdefault(key, []).append(t)
+    keys = [k for k in buckets if buckets[k]]
+    out: List[Dict[str, Any]] = []
+    idx = 0
+    while any(idx < len(buckets[k]) for k in keys):
+        for k in keys:
+            if idx < len(buckets[k]):
+                out.append(buckets[k][idx])
+        idx += 1
+    return out
+
+
+def evaluate_paired_h_step_candidate(
+    skills: SkillMemory,
+    candidate_card: SkillCard,
+    eval_scores_fn: Any,
+    *,
+    min_improvement: float = 0.0,
+    use_bootstrap_ci: bool = False,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Same-state paired H-Step validation gate: evaluates incumbent vs candidate on the exact same frozen state.
+
+    Eliminates stale high-water-mark drift (`max(cur_val, val_pos)`) by re-measuring the current state
+    immediately before testing `candidate_card` on identical frozen tasks, pool, and seed.
+    """
+    base_vec = [float(x) for x in eval_scores_fn(skills)]
+    base_finite = [x for x in base_vec if np.isfinite(x)]
+    base_mean = round(float(np.mean(base_finite)), 4) if base_finite else float("nan")
+
+    existing = skills.skills.get(candidate_card.skill_id)
+    if existing is not None and existing.origin == "seed":
+        return (
+            False,
+            f"Rejected {candidate_card.skill_id}: cannot overwrite protected seed skill.",
+            {"base_mean": base_mean, "cand_mean": base_mean, "delta": 0.0},
+        )
+
+    cand_sm = SkillMemory()
+    cand_sm.restore(skills.snapshot())
+    cand_sm.skills[candidate_card.skill_id] = candidate_card
+    cand_vec = [float(x) for x in eval_scores_fn(cand_sm)]
+    cand_finite = [x for x in cand_vec if np.isfinite(x)]
+    cand_mean = round(float(np.mean(cand_finite)), 4) if cand_finite else float("nan")
+    delta = round(cand_mean - base_mean, 4) if (np.isfinite(cand_mean) and np.isfinite(base_mean)) else None
+
+    if use_bootstrap_ci:
+        conflicts = skills.detect_conflicts(candidate_card, min_jaccard=0.25)
+        compared_ids = [conflicts[0][0]] if conflicts else []
+        admitted, msg, audit = skills.admit_with_conflict_arbitration(
+            candidate_card,
+            val_scores_old=base_vec,
+            val_scores_new=cand_vec,
+            n_boot=n_boot,
+            seed=seed,
+            compared_skill_ids=compared_ids,
+        )
+        return admitted, msg, {"base_mean": base_mean, "cand_mean": cand_mean, "delta": delta, "audit": audit}
+
+    admitted, msg = skills.distill_from_verified_trace(
+        skill_id=candidate_card.skill_id,
+        title=candidate_card.title,
+        task_type=candidate_card.task_type,
+        trigger=candidate_card.trigger,
+        guidance=candidate_card.guidance,
+        example_dsl=candidate_card.example_dsl,
+        tags=candidate_card.tags,
+        val_score_before=base_mean,
+        val_score_after=cand_mean,
+        min_improvement=min_improvement,
+    )
+    return admitted, msg, {"base_mean": base_mean, "cand_mean": cand_mean, "delta": delta}
 
 
 def default_seed_skills() -> List[SkillCard]:
@@ -253,8 +340,29 @@ class SkillMemory:
         n_boot: int = 2000,
         seed: int = 42,
         arbitration_cost_calls: int = 0,
+        compared_skill_ids: Optional[Sequence[str]] = None,
+        min_pairs: int = 2,
     ) -> Tuple[bool, str, Dict[str, Any]]:
-        """Verifiable conflict-aware skill admission: replace conflicting skill ONLY if Bootstrap 95% CI lower bound > 0."""
+        """Verifiable conflict-aware skill admission: fail-closed on NaN, protect seeds, replace only compared conflicts."""
+        existing = self.skills.get(candidate.skill_id)
+        if existing is not None and existing.origin == "seed":
+            audit = {
+                "candidate_id": candidate.skill_id,
+                "conflicts": [],
+                "mean_delta": None,
+                "ci95": [None, None],
+                "arbitration_cost_calls": int(arbitration_cost_calls),
+                "reason": "protected_seed_overwrite_blocked",
+            }
+            self.history.append(
+                {
+                    "skill_id": candidate.skill_id,
+                    "action": "seed_protect_reject",
+                    "arbitration_cost_calls": int(arbitration_cost_calls),
+                }
+            )
+            return False, f"Rejected {candidate.skill_id}: cannot overwrite protected seed skill.", audit
+
         conflicts = self.detect_conflicts(candidate, min_jaccard=min_jaccard)
         mean_d, ci_lo, ci_hi = _paired_bootstrap_ci(
             val_scores_old,
@@ -262,27 +370,35 @@ class SkillMemory:
             n_boot=n_boot,
             alpha=0.05,
             seed=seed,
+            min_pairs=min_pairs,
         )
+        valid_ci = bool(np.isfinite(mean_d) and np.isfinite(ci_lo) and np.isfinite(ci_hi))
         audit = {
             "candidate_id": candidate.skill_id,
             "conflicts": conflicts,
-            "mean_delta": round(mean_d, 4),
-            "ci95": [round(ci_lo, 4), round(ci_hi, 4)],
+            "mean_delta": round(mean_d, 4) if valid_ci else None,
+            "ci95": [round(ci_lo, 4), round(ci_hi, 4)] if valid_ci else [None, None],
             "arbitration_cost_calls": int(arbitration_cost_calls),
         }
 
-        if ci_lo <= 0.0:
+        if (not valid_ci) or (ci_lo <= 0.0):
             self.history.append(
                 {
                     "skill_id": candidate.skill_id,
-                    "action": "conflict_reject" if conflicts else "ci_reject",
+                    "action": "invalid_ci_reject" if not valid_ci else ("conflict_reject" if conflicts else "ci_reject"),
                     "conflicts": [c[0] for c in conflicts],
-                    "mean_delta": round(mean_d, 4),
-                    "ci95_low": round(ci_lo, 4),
-                    "ci95_high": round(ci_hi, 4),
+                    "mean_delta": round(mean_d, 4) if valid_ci else None,
+                    "ci95_low": round(ci_lo, 4) if valid_ci else None,
+                    "ci95_high": round(ci_hi, 4) if valid_ci else None,
                     "arbitration_cost_calls": int(arbitration_cost_calls),
                 }
             )
+            if not valid_ci:
+                return (
+                    False,
+                    f"Rejected {candidate.skill_id}: insufficient finite paired samples (fail-closed).",
+                    audit,
+                )
             return (
                 False,
                 f"Rejected {candidate.skill_id}: paired Bootstrap 95% CI [{ci_lo:+.4f}, {ci_hi:+.4f}] does not strictly clear 0.",
@@ -291,7 +407,12 @@ class SkillMemory:
 
         self.version += 1
         replaced_ids: List[str] = []
-        for inc_id, _ in conflicts:
+        # Replace ONLY non-seed conflicting skill(s) actually paired-tested (never blanket-delete uncompared incumbents).
+        if compared_skill_ids is not None:
+            replace_targets = [sid for sid, _ in conflicts if sid in set(compared_skill_ids)]
+        else:
+            replace_targets = [conflicts[0][0]] if conflicts else []
+        for inc_id in replace_targets:
             if inc_id in self.skills and self.skills[inc_id].origin != "seed":
                 del self.skills[inc_id]
                 replaced_ids.append(inc_id)
@@ -340,8 +461,15 @@ class SkillMemory:
         min_improvement: float = 0.0,
     ) -> Tuple[bool, str]:
         """H-Step validation-gated admission (autoresearch / Self-HPO rollback discipline)."""
+        existing = self.skills.get(skill_id)
+        if existing is not None and existing.origin == "seed":
+            return False, f"Rolled back skill {skill_id}: cannot overwrite protected seed skill."
         backup = self.snapshot()
-        admitted = val_score_after >= val_score_before + min_improvement
+        admitted = (
+            np.isfinite(val_score_before)
+            and np.isfinite(val_score_after)
+            and (val_score_after >= val_score_before + min_improvement)
+        )
         if not admitted:
             self.restore(backup)
             self.history.append(
