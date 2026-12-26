@@ -8,6 +8,7 @@ import sqlite3
 import time
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -30,6 +31,7 @@ from alphaforge.sandbox import (
     default_starter_pool,
     evaluate_pit_pool_ablation_long_only,
     explain_why_not_recommended,
+    load_panel_npz,
     make_synthetic_panel,
     recommend_stocks,
     save_panel_npz,
@@ -488,3 +490,244 @@ def test_walk_forward_pit_long_only_ablation_and_cross_surface_parity(tmp_path: 
     assert "ev_amihud20" in attr_html
     assert "ΔScore" in ab_html
     store2.close()
+
+
+def test_pr3_audit_p0_p1_p2_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Adversarial regression suite locking every P0/P1/P2 finding from the independent read-only audit."""
+    import sys
+    import types
+
+    panel = make_synthetic_panel(n_days=200, n_stocks=30, seed=42, plant_reversal_signal=True)
+    sym0 = str(panel.symbols[0])
+    d_hist = str(panel.dates[120])
+    d_fut = str(panel.dates[180])
+
+    store = AlphaStore(":memory:")
+    hist_panel = panel.slice_as_of(d_hist)
+    fut_panel = panel.slice_as_of(d_fut)
+    bt_hist = backtest_expression("rank(-ts_mean(abs(returns) / (amount + 1.0), 20))", hist_panel)
+    bt_fut = backtest_expression("rank(-ts_mean((close - vwap) / (vwap + 0.0001), 15))", fut_panel)
+
+    store.record_factor(
+        bt_hist,
+        name="HistAmihud",
+        category="liquidity",
+        fixed_factor_id="f_hist",
+        force_admit=True,
+        evaluated_asof=d_hist,
+        admitted_asof=d_hist,
+    )
+    store.record_factor(
+        bt_fut,
+        name="FutVWAP",
+        category="price_volume",
+        fixed_factor_id="f_fut",
+        force_admit=True,
+        evaluated_asof=d_fut,
+        admitted_asof=d_fut,
+    )
+
+    # P0-1: Future snapshot MUST be rejected on an earlier market panel even when as_of_date is omitted or "latest"!
+    fut_snap = store.get_pool_snapshot(d_fut, include_starters=True)
+    with pytest.raises(ValueError, match="does not match resolved panel trading date"):
+        score_stock(hist_panel, sym0, snapshot=fut_snap)
+    with pytest.raises(ValueError, match="does not match resolved panel trading date"):
+        recommend_stocks(hist_panel, snapshot=fut_snap, as_of_date="latest")
+    with pytest.raises(ValueError, match="does not match resolved panel trading date"):
+        counterfactual_ablate_factor(hist_panel, factor_id="f_fut", symbol=sym0, snapshot=fut_snap)
+
+    # P0-2: Historical CLI `score --ledger ... --as-of <past>` auto-activates PIT (same baseline with or without --ablate-factor).
+    npz_path = tmp_path / "p_audit.npz"
+    save_panel_npz(panel, npz_path)
+    panel_disk = load_panel_npz(npz_path)
+    bt_hist_disk = backtest_expression("rank(-ts_mean(abs(returns) / (amount + 1.0), 20))", panel_disk.slice_as_of(d_hist))
+    bt_fut_disk = backtest_expression("rank(-ts_mean((close - vwap) / (vwap + 0.0001), 15))", panel_disk.slice_as_of(d_fut))
+    db_path = tmp_path / "ledger_audit.db"
+    s_disk = AlphaStore(db_path)
+    s_disk.record_factor(bt_hist_disk, name="HistAmihud", category="liquidity", fixed_factor_id="f_hist", force_admit=True, evaluated_asof=d_hist, admitted_asof=d_hist)
+    s_disk.record_factor(bt_fut_disk, name="FutVWAP", category="price_volume", fixed_factor_id="f_fut", force_admit=True, evaluated_asof=d_fut, admitted_asof=d_fut)
+    s_disk.close()
+
+    assert cli_mod.main(["score", sym0, "--data", str(npz_path), "--ledger", str(db_path), "--as-of", d_hist]) == 0
+    out_auto = json.loads(capsys.readouterr().out)
+    assert cli_mod.main(["score", sym0, "--data", str(npz_path), "--ledger", str(db_path), "--as-of", d_hist, "--pit-pool"]) == 0
+    out_pit = json.loads(capsys.readouterr().out)
+    assert out_auto["score"] == out_pit["score"] and out_auto["n_factors_total"] == 7
+
+    # P0-3 & P2-4: Agent with use_pit_pool=True & default_as_of_date=d_hist scopes research tools + unscoped hook + advertises ablate_factor.
+    unscoped_hook = FactorStructureHook(store=store)
+    assert "f_fut" in unscoped_hook._indexed_pool_ids  # Initially unscoped!
+    ag = AlphaForgeAgent(panel, store=store, use_pit_pool=True, default_as_of_date=d_hist, pre_tool_hooks=[unscoped_hook])
+    assert "f_fut" not in unscoped_hook._indexed_pool_ids  # Automatically scoped to d_hist!
+    assert "ablate_factor" in ag.build_system_prompt("test", "recommend_stocks")[0]
+    insp = ag.execute_tool("inspect_pool", {}, {})["result"]
+    assert insp["pool_size"] == 1
+    assert store.get_factor_expression("f_fut", as_of_date=d_hist) is None
+
+    # P0-4: Pinned future snapshot rejected at construction; commit_factor blocks future admitted_asof & already-future-admitted factor.
+    with pytest.raises(ValueError, match="LOOKAHEAD_BLOCKED"):
+        AlphaForgeAgent(panel, store=store, strict_as_of_cutoff=d_hist, pinned_snapshot=fut_snap)
+    ag_strict = AlphaForgeAgent(panel, store=store, strict_as_of_cutoff=d_hist, default_as_of_date=d_hist)
+    res_commit_fut_date = ag_strict.execute_tool("commit_factor", {"factor_id": "f_hist", "admitted_asof": d_fut}, {})
+    assert res_commit_fut_date["ok"] is False and "LOOKAHEAD_BLOCKED" in res_commit_fut_date["message"]
+    res_commit_already_fut = ag_strict.execute_tool("commit_factor", {"factor_id": "f_fut"}, {})
+    assert res_commit_already_fut["ok"] is False and "LOOKAHEAD_BLOCKED" in res_commit_already_fut["message"]
+
+    # P0-5 & P0-6: Inferred PIT dates ignore future correlation walls; later admission does NOT erase historical AST visibility!
+    s_wall = AlphaStore(":memory:", min_abs_icir=0.0, max_turnover=2.0, min_coverage=0.0)
+    bt_h_only = backtest_expression("rank(-returns)", hist_panel)
+    bt_f_same = backtest_expression("rank(-returns)", fut_panel)
+    s_wall.record_factor(bt_h_only, name="H_eval", fixed_factor_id="h_eval", auto_admit_if_qualified=False)
+    # Admit future factor with identical PnL at d_fut.
+    s_wall.record_factor(bt_f_same, name="F_fut", fixed_factor_id="f_fut_same", force_admit=True)
+    # Implicit admit_factor("h_eval") uses inferred eval_asof (d_hist) and MUST NOT be blocked by f_fut_same!
+    ok_adm, msg_adm = s_wall.admit_factor("h_eval")
+    assert ok_adm, f"Future peer must not block historical admission: {msg_adm}"
+    # Now re-admit another factor evaluated at d_hist but admitted at d_fut -> still visible at d_hist via has_ast_hash!
+    bt_delayed = backtest_expression("rank(close)", hist_panel)
+    s_wall.record_factor(bt_delayed, name="Delayed", fixed_factor_id="f_delayed", auto_admit_if_qualified=False)
+    assert s_wall.has_ast_hash(bt_delayed.ast_hash, as_of_date=d_hist) == "f_delayed"
+    ok_del, _ = s_wall.admit_factor("f_delayed", admitted_asof=d_fut)
+    assert ok_del
+    assert s_wall.has_ast_hash(bt_delayed.ast_hash, as_of_date=d_hist) == "f_delayed"
+
+    # P0-7, P0-8, P2-1, P2-2: Identity check, reversed/mismatched validation, atomic rollback on conflict, LS-only revision, full snapshot_id hash!
+    with pytest.raises(ValueError, match="does not match stored factor"):
+        store.refresh_factor_ic_history("f_hist", backtest_expression("rank(open)", fut_panel))
+    bad_rev_bt = replace(
+        bt_fut,
+        dates=bt_fut.dates[::-1],
+        realized_dates=bt_fut.realized_dates[::-1],
+        daily_rank_ic=bt_fut.daily_rank_ic[::-1],
+        ls_daily_returns=bt_fut.ls_daily_returns[::-1],
+    )
+    with pytest.raises(ValueError, match="strictly increasing"):
+        store.record_factor(bad_rev_bt, name="Reversed", evaluated_asof=d_hist)
+
+    # Atomic rollback: insert a valid missing row BEFORE hitting a conflict on an existing finite row -> ZERO partial writes survive!
+    bt_full_amihud = backtest_expression("rank(-ts_mean(abs(returns) / (amount + 1.0), 20))", panel)
+    ic_conflict = bt_full_amihud.daily_rank_ic.copy()
+    assert np.isfinite(ic_conflict[30])
+    ic_conflict[30] = float(ic_conflict[30]) + 0.25
+    store.conn.execute("DELETE FROM factor_daily_ic WHERE factor_id = 'f_hist' AND signal_date = ?", (str(bt_hist.dates[25]),))
+    store.conn.commit()
+    count_before = store.conn.execute("SELECT COUNT(*) FROM factor_daily_ic WHERE factor_id = 'f_hist'").fetchone()[0]
+    with pytest.raises(ValueError, match="Conflicting historical IC"):
+        store.refresh_factor_ic_history("f_hist", replace(bt_full_amihud, daily_rank_ic=ic_conflict))
+    assert store.conn.in_transaction is False
+    count_after = store.conn.execute("SELECT COUNT(*) FROM factor_daily_ic WHERE factor_id = 'f_hist'").fetchone()[0]
+    assert count_after == count_before, "Failed refresh MUST roll back completely!"
+
+    # P2-2: LS-return-only revision is detected and applied under allow_revision=True.
+    store.refresh_factor_ic_history("f_hist", bt_hist)  # restore row 25
+    ls_mod = bt_hist.ls_daily_returns.copy()
+    ls_mod[30] = float(ls_mod[30]) + 0.05
+    with pytest.raises(ValueError, match="Conflicting historical IC/return"):
+        store.refresh_factor_ic_history("f_hist", replace(bt_hist, ls_daily_returns=ls_mod))
+    n_rev = store.refresh_factor_ic_history("f_hist", replace(bt_hist, ls_daily_returns=ls_mod), allow_revision=True)
+    assert n_rev == 1
+    # Restore original true LS return before testing refresh_pool_ic_history.
+    assert store.refresh_factor_ic_history("f_hist", bt_hist, allow_revision=True) == 1
+
+    # P1-1: Disjoint date ranges with identical numerical returns produce 0.0 correlation (not 1.0!).
+    s_disj = AlphaStore(":memory:", min_abs_icir=0.0, max_turnover=2.0, min_coverage=0.0)
+    bt_early = backtest_expression("rank(-returns)", panel.slice_by_indices(0, 50))
+    bt_late = backtest_expression("rank(-returns)", panel.slice_by_indices(100, 150))
+    # Force identical numerical return arrays on completely disjoint trading dates!
+    bt_late_same_nums = replace(bt_late, ls_daily_returns=bt_early.ls_daily_returns[: len(bt_late.ls_daily_returns)].copy())
+    s_disj.record_factor(bt_early, name="Early", fixed_factor_id="f_early", force_admit=True)
+    diag_disj = s_disj.diagnose_backtest(bt_late_same_nums)
+    assert diag_disj.max_corr == 0.0
+
+    # P1-2: refresh_pool_ic_history + max_staleness_days + P2-1 full evidence hash!
+    updated_map = store.refresh_pool_ic_history(panel, as_of_date=d_fut)
+    assert updated_map["f_hist"] > 0
+    snap_stale = store.get_pool_snapshot(str(panel.dates[-1]), max_staleness_days=1, include_starters=True)
+    ev_stale = snap_stale.evidence_for("f_hist")
+    assert ev_stale is not None and ev_stale.source == "stale_ic" and ev_stale.weight == 0.0
+
+    # P2-1: Changing mean_rank_ic while weight stays clipped at 3.0 MUST change snapshot_id!
+    s_hash = AlphaStore(":memory:")
+    s_hash.conn.execute(
+        "INSERT INTO factors VALUES ('f_clip', NULL, 'explore', 'value', 'Clip', 'rank(close)', 'h_c', '', "
+        "0.2, 5.0, 2.0, 0.1, 0.1, 1.0, 0.0, NULL, 'qualified', 'clear', 1, 1, '[0.0]', ?, ?, ?, NULL)",
+        (time.time(), d_hist, d_hist),
+    )
+    rng = np.random.default_rng(7)
+    noise = rng.normal(0.0, 0.01, size=30)
+    for i in range(30):
+        s_hash.conn.execute(
+            "INSERT INTO factor_daily_ic VALUES ('f_clip', ?, ?, ?, 0.0)",
+            (str(panel.dates[i]), str(panel.dates[i + 2]), float(0.25 + noise[i])),
+        )
+    s_hash.conn.commit()
+    id1 = s_hash.get_pool_snapshot(d_hist, include_starters=False).snapshot_id
+    s_hash.conn.execute("UPDATE factor_daily_ic SET rank_ic = rank_ic + 0.10 WHERE factor_id = 'f_clip'")
+    s_hash.conn.commit()
+    id2 = s_hash.get_pool_snapshot(d_hist, include_starters=False).snapshot_id
+    assert id1 != id2
+
+    # P1-3: Inactive evolved clone of starter `seed_rev5` MUST NOT suppress active starter `seed_rev5`!
+    starter0 = default_starter_pool()[0]
+    s_dup = AlphaStore(":memory:")
+    s_dup.conn.execute(
+        "INSERT INTO factors VALUES ('ev_rev5_inactive', NULL, 'explore', 'reversal', 'InactiveRev5', ?, 'h_r5', '', "
+        "0.0, 0.0, 0.0, 0.0, 0.1, 1.0, 0.0, NULL, 'qualified', 'clear', 1, 1, '[0.0]', ?, ?, ?, NULL)",
+        (starter0.expression, time.time(), d_hist, d_hist),
+    )
+    s_dup.conn.commit()
+    snap_dup = s_dup.get_pool_snapshot(d_hist, include_starters=True)
+    fids_dup = [f.factor_id for f in snap_dup.factors]
+    assert starter0.factor_id in fids_dup and "ev_rev5_inactive" in fids_dup
+
+    # P1-5: Non-finite weights raise ValueError; all-NaN factor + anchor returns 0 recommendations (never NaN scores).
+    with pytest.raises(ValueError, match="Non-finite weight"):
+        score_stock(panel, sym0, pool=[PoolFactor("bad_w", "Bad", "rank(close)", weight=float("nan"))], as_of_date=d_hist)
+    nan_panel = replace(panel, fields={**panel.fields, "dv_ttm": np.full_like(panel.fields["close"], np.nan)})
+    rec_nan = recommend_stocks(
+        nan_panel,
+        pool=[PoolFactor("only_nan", "OnlyNaN", "rank(dv_ttm)", weight=1.0, category="value")],
+        as_of_date=d_hist,
+        preference=UserPreference(anchor_symbol=sym0, top_k=5),
+    )
+    assert rec_nan.recommendations == []
+
+    # P1-6: Walk-forward Long-Only rejects unknown factor_id and caps n_days_factor_active <= n_oos_days.
+    with pytest.raises(ValueError, match="Unknown factor_id"):
+        evaluate_pit_pool_ablation_long_only(panel, store, factor_id="nonexistent_xyz", oos_start_idx=130, oos_end_idx=160)
+    lo_ok = evaluate_pit_pool_ablation_long_only(panel, store, factor_id="f_hist", oos_start_idx=130, oos_end_idx=160)
+    assert lo_ok["n_days_factor_active"] <= lo_ok["n_oos_days"]
+
+    # P1-7 & P2-3: Exercise actual MCP handlers via lightweight FastMCP stub -> preferred_industries & PIT parity!
+    fake_fastmcp = types.ModuleType("fastmcp")
+
+    class _StubMCP:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.tools: dict[str, Any] = {}
+
+        def tool(self):
+            def _dec(fn):
+                self.tools[fn.__name__] = fn
+                return fn
+            return _dec
+
+    fake_fastmcp.FastMCP = _StubMCP  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastmcp", fake_fastmcp)
+    mcp_srv = mcp_mod.create_mcp_server(data_path=str(npz_path), ledger_path=str(db_path))
+    m_rec = json.loads(
+        mcp_srv.tools["mcp_recommend_stocks"](
+            style="balanced", top_k=5, as_of_date=d_hist, preferred_industries=["NON_EXISTENT_IND"]
+        )
+    )
+    m_ab = json.loads(
+        mcp_srv.tools["mcp_ablate_factor"](
+            factor_id="f_hist", symbol=sym0, style="balanced", top_k=5, as_of_date=d_hist, preferred_industries=["NON_EXISTENT_IND"]
+        )
+    )
+    assert m_rec["recommendations"] == []
+    assert m_ab["recommendation"]["entered_with_factor"] == [] and m_ab["recommendation"]["retained"] == []
+    assert m_rec["snapshot_id"] == m_ab["snapshot_id"]
+    m_ref = json.loads(mcp_srv.tools["mcp_refresh_pool_ic"](as_of_date=d_fut))
+    assert "updated_rows" in m_ref
+

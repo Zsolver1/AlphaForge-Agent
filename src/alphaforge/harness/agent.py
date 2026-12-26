@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
-from alphaforge.harness.ledger import AlphaStore, FactorPoolSnapshot
+from alphaforge.harness.ledger import AlphaStore, FactorPoolSnapshot, resolve_serving_context
 from alphaforge.harness.repair import run_residual_repair
 from alphaforge.harness.skill_memory import SkillMemory
 from alphaforge.sandbox.backtester import BacktestConfig, backtest_expression
@@ -43,7 +43,7 @@ Available tools:
 4. commit_factor {{"factor_id": "<id>"}} — admit a qualified factor into the orthogonal pool.
 5. score_stock {{"symbol": "<ts_code_or_name>", "as_of_date": "<YYYYMMDD_or_latest>"}} — compute grounded 0-100 score, uncertainty band, industry rank, risk flags, factor attributions, and typed Evidence IDs (E1..En).
 6. recommend_stocks {{"style": "<balanced|defensive_value|short_reversal|low_vol|momentum>", "top_k": 5, "as_of_date": "<YYYYMMDD_or_latest>", "anchor_symbol": null, "improve_dim": null, "preferred_industries": [], "excluded_industries": []}} — run 6-channel dynamic-quota retrieval (incl. CGIR controllable I2I when anchor_symbol is set) + trading crowding penalty + factor pool fine ranking + MMR correlation diversity reranking.
-7. counterfactual_check {{"mode": "<why_not|reweight>", "other_symbol": "<for why_not>", "new_style": "<for reweight>"}} — genuinely recompute why a stock was excluded or how Top-K shifts under a new preference.
+7. counterfactual_check {{"mode": "<why_not|reweight|ablate_factor>", "other_symbol": "<for why_not>", "new_style": "<for reweight>", "factor_id": "<for ablate_factor>", "symbol": "<optional ts_code for ablate_factor>"}} — genuinely recompute why a stock was excluded, how Top-K shifts under a new preference, or the exact single-factor ablation delta bound to the active snapshot.
 
 DSL fields: {fields}
 DSL ops (windows must be positive integers): {ops}
@@ -256,23 +256,51 @@ class AlphaForgeAgent:
         self.pinned_snapshot = pinned_snapshot
         self.evaluation_key = evaluation_key
 
+        # Validate pinned snapshot strictly at construction against panel & strict_as_of_cutoff.
+        if self.pinned_snapshot is not None:
+            resolve_serving_context(
+                self.panel,
+                self.store,
+                as_of_date=None,
+                pinned_snapshot=self.pinned_snapshot,
+                strict_as_of_cutoff=self.strict_as_of_cutoff,
+                evaluation_key=self.evaluation_key,
+            )
+        # Scope any attached FactorStructureHook backed by the same store to our effective research cutoff.
+        eff_cut = self._effective_research_cutoff()
+        if eff_cut is not None:
+            for hook in self.pre_tool_hooks:
+                if (
+                    hasattr(hook, "scope_to_as_of")
+                    and getattr(hook, "store", None) is self.store
+                ):
+                    h_asof = getattr(hook, "as_of_date", None)
+                    if h_asof is None or normalize_trade_date(str(h_asof)) > eff_cut:
+                        hook.scope_to_as_of(eff_cut, evaluation_key=self.evaluation_key)
+
+    def _effective_research_cutoff(self) -> Optional[str]:
+        """Single unified causal date derived from the physically truncated panel for all research tools."""
+        if self.strict_as_of_cutoff is not None or self.use_pit_pool or self.default_as_of_date is not None:
+            return str(self._effective_factor_panel().dates[-1])
+        return None
+
     def _resolve_serving_pool(
         self, as_of_date: Optional[str]
     ) -> Tuple[Optional[List[PoolFactor]], Optional[FactorPoolSnapshot]]:
-        """Resolve either a pinned/PIT FactorPoolSnapshot or the legacy live pool."""
-        if self.pinned_snapshot is not None:
-            return None, self.pinned_snapshot
-        if self.use_pit_pool or self.strict_as_of_cutoff is not None:
-            eff_req = as_of_date or self.default_as_of_date or self.strict_as_of_cutoff
-            d_idx = self.panel.date_index(eff_req)
-            resolved_date = str(self.panel.dates[d_idx])
-            snap = self.store.get_pool_snapshot(
-                resolved_date,
-                include_starters=True,
-                evaluation_key=self.evaluation_key,
-            )
-            return None, snap
-        return self.active_pool(), None
+        """Resolve either a pinned/PIT FactorPoolSnapshot or the legacy live pool via shared resolver."""
+        eff_req = as_of_date if as_of_date is not None else (self.default_as_of_date or self.strict_as_of_cutoff)
+        pool, snap, _ = resolve_serving_context(
+            self.panel,
+            self.store,
+            as_of_date=eff_req,
+            use_pit_pool=True if self.use_pit_pool else (None if self.strict_as_of_cutoff is not None else False),
+            pinned_snapshot=self.pinned_snapshot,
+            strict_as_of_cutoff=self.strict_as_of_cutoff,
+            evaluation_key=self.evaluation_key,
+        )
+        if snap is None and pool is None:
+            return self.active_pool(), None
+        return pool, snap
 
     def _resolve_as_of_date(self, requested: Any) -> Tuple[Optional[str], Optional[str]]:
         """Resolve requested as_of_date against default_as_of_date and enforce strict_as_of_cutoff if set."""
@@ -331,8 +359,8 @@ class AlphaForgeAgent:
     ) -> Dict[str, Any]:
         """Execute one deterministic sandbox/harness tool with hard anti-lookahead guards."""
         if tool_name == "inspect_pool":
-            scope_asof = self.strict_as_of_cutoff
-            summary = self.store.funnel_summary(as_of_date=scope_asof)
+            scope_asof = self._effective_research_cutoff()
+            summary = self.store.funnel_summary(as_of_date=scope_asof, evaluation_key=self.evaluation_key)
             pool_opt, snap = self._resolve_serving_pool(scope_asof or self.default_as_of_date)
             active_factors = list(snap.factors) if snap is not None else (pool_opt or self.active_pool())
             summary["active_scoring_pool"] = [
@@ -367,7 +395,10 @@ class AlphaForgeAgent:
                     "violations": list(val.violations),
                     "hint": "Fix syntax/operator/lookahead violations. All rolling windows must be positive integers.",
                 }
-            dup_id = self.store.has_ast_hash(val.ast_hash, as_of_date=self.strict_as_of_cutoff)
+            scope_asof = self._effective_research_cutoff()
+            dup_id = self.store.has_ast_hash(
+                val.ast_hash, as_of_date=scope_asof, evaluation_key=self.evaluation_key
+            )
             if dup_id is not None:
                 return {
                     "ok": False,
@@ -410,7 +441,10 @@ class AlphaForgeAgent:
             peer_id = str(args.get("peer_id", "")).strip()
             name = str(args.get("name", f"repaired_{peer_id}")).strip()
             category = str(args.get("category", "repaired")).strip()
-            peer_expr = self.store.get_factor_expression(peer_id, as_of_date=self.strict_as_of_cutoff)
+            scope_asof = self._effective_research_cutoff()
+            peer_expr = self.store.get_factor_expression(
+                peer_id, as_of_date=scope_asof, evaluation_key=self.evaluation_key
+            )
             if not peer_expr:
                 return {"ok": False, "tool": tool_name, "error": f"peer_id {peer_id!r} not found in ledger."}
             val = validate_expression(cand_expr)
@@ -421,7 +455,7 @@ class AlphaForgeAgent:
                 cand_expr,
                 peer_expr,
                 eval_panel,
-                self.store.pool_returns_map(as_of_date=self.strict_as_of_cutoff),
+                self.store.pool_returns_map(as_of_date=scope_asof, evaluation_key=self.evaluation_key),
                 corr_limit=self.store.corr_limit,
                 min_abs_icir=self.store.min_abs_icir,
                 backtest_config=self.backtest_config,
@@ -446,7 +480,19 @@ class AlphaForgeAgent:
 
         if tool_name == "commit_factor":
             fid = str(args.get("factor_id", "")).strip()
-            adm_asof = args.get("admitted_asof") or self.strict_as_of_cutoff
+            scope_asof = self._effective_research_cutoff()
+            req_adm = args.get("admitted_asof")
+            if req_adm is not None and scope_asof is not None:
+                req_adm_norm = normalize_trade_date(str(req_adm))
+                if req_adm_norm > scope_asof:
+                    artifacts["syntax_lookahead_violation"] = True
+                    return {
+                        "ok": False,
+                        "tool": tool_name,
+                        "factor_id": fid,
+                        "message": f"LOOKAHEAD_BLOCKED: admitted_asof ({req_adm_norm}) exceeds agent cutoff ({scope_asof}).",
+                    }
+            adm_asof = req_adm or scope_asof
             ok, msg = self.store.admit_factor(fid, admitted_asof=adm_asof)
             if ok:
                 artifacts.setdefault("committed_factors", []).append(fid)

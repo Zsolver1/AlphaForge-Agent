@@ -420,11 +420,12 @@ def build_pit_snapshot_strip_html(snapshot: FactorPoolSnapshot) -> str:
 def build_evolved_attribution_html(snapshot: FactorPoolSnapshot, card: Any) -> str:
     """Render compact evolved-factor attribution cards (distinct from leave-one-out ablation delta)."""
     contrib_map = {c.factor_id: c for c in (getattr(card, "contributions", None) or [])}
+    factor_map = {f.factor_id: f for f in snapshot.factors}
     blocks: list[str] = []
     for ev in snapshot.evidence:
         if ev.source == "starter_baseline":
             continue
-        pf = next((f for f in snapshot.factors if f.factor_id == ev.factor_id), None)
+        pf = factor_map.get(ev.factor_id)
         if pf is None:
             continue
         c_obj = contrib_map.get(ev.factor_id)
@@ -997,17 +998,22 @@ def main() -> None:
             # Single-Factor Ablation Counterfactual (strictly controlled: only removes the chosen factor)
             active_evolved = list(pit_snapshot.active_evolved_factor_ids) if pit_snapshot is not None else []
             ab_c1, ab_c2 = st.columns([1.45, 1.0])
+            current_decision_ctx_key: Optional[tuple] = None
             if active_evolved and pit_snapshot is not None:
+                factor_name_map = {f.factor_id: f.name for f in pit_snapshot.factors}
                 ab_fid = ab_c1.selectbox(
                     "单因子剥离反事实（选择当前已激活的进化因子）",
                     active_evolved,
-                    format_func=lambda fid: f"{next((f.name for f in pit_snapshot.factors if f.factor_id == fid), fid)} ({fid})",
+                    format_func=lambda fid: f"{factor_name_map.get(fid, fid)} ({fid})",
                 )
                 ab_key = (
                     data_path,
+                    ledger_path,
+                    use_pit_pool,
                     pit_snapshot.snapshot_id,
                     stock_query,
                     as_of_global,
+                    reveal_h,
                     style,
                     top_k,
                     anchor_in.strip(),
@@ -1016,6 +1022,7 @@ def main() -> None:
                     mmr_lam,
                     ab_fid,
                 )
+                current_decision_ctx_key = ab_key
                 if ab_c2.button("移除该因子并真实重算", width="stretch"):
                     ab_res = counterfactual_ablate_factor(
                         panel,
@@ -1039,9 +1046,10 @@ def main() -> None:
     # Tab 2: Factor Forge & Residual Repair w-Sweep
     # ==================================================================
     with tab_forge:
+        forge_panel = panel.slice_as_of(as_of_global) if use_pit_pool else panel
         st.markdown(
             '<div class="af-section-hdr"><span class="af-section-title">A 股零前视因子回测 & 0.70 相关性墙残差修复</span>'
-            '<span class="af-section-tag">ZERO-EVAL AST SANDBOX</span></div>',
+            f'<span class="af-section-tag">{"PIT CUTOFF " + as_of_global if use_pit_pool else "FULL SAMPLE"}</span></div>',
             unsafe_allow_html=True,
         )
         f_col1, f_col2 = st.columns([1.6, 1.0])
@@ -1054,7 +1062,7 @@ def main() -> None:
 
         if run_bt_btn:
             try:
-                bt = backtest_expression(expr_in, panel, config=BacktestConfig())
+                bt = backtest_expression(expr_in, forge_panel, config=BacktestConfig())
                 s = bt.summary_dict()
                 st.markdown(
                     '<div class="af-kpi-grid">'
@@ -1093,11 +1101,11 @@ def main() -> None:
 
         if run_rep_btn:
             try:
-                peer_bt = backtest_expression(peer_in, panel, config=BacktestConfig())
+                peer_bt = backtest_expression(peer_in, forge_panel, config=BacktestConfig())
                 rep, _ = run_residual_repair(
                     expr_in,
                     peer_in,
-                    panel,
+                    forge_panel,
                     {"peer": peer_bt.ls_daily_returns},
                     backtest_config=BacktestConfig(),
                 )
@@ -1213,9 +1221,15 @@ def main() -> None:
             if lineage_rows:
                 st.dataframe(pd.DataFrame(lineage_rows), width="stretch")
                 last_ab = st.session_state.get("last_ablation_result")
-                if last_ab and (pit_snapshot is None or last_ab.get("snapshot_id") == pit_snapshot.snapshot_id):
+                if (
+                    last_ab
+                    and current_decision_ctx_key is not None
+                    and st.session_state.get("last_ablation_key") == current_decision_ctx_key
+                ):
                     st.markdown(build_ablation_summary_html(last_ab), unsafe_allow_html=True)
-                    st.caption(f"最近一次严格单因子剥离审计：{last_ab['summary']}")
+                    st.caption(f"最近一次严格单因子剥离审计（与当前 Tab 1 决策上下文一致）：{last_ab['summary']}")
+                else:
+                    st.caption("在 Tab 1 点击「移除该因子并真实重算」后，此处将同步展示与当前日期/风格/锚点严格匹配的剥离审计结果。")
             else:
                 st.caption("当前账本在该决策日尚无已入池进化因子；以下展示离线预计算轨迹与抗污染基线示例。")
 

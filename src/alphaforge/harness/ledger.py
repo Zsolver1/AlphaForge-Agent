@@ -8,15 +8,50 @@ import math
 import sqlite3
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from alphaforge.harness.repair import pnl_correlation
-from alphaforge.sandbox.backtester import BacktestResult
-from alphaforge.sandbox.panel import normalize_trade_date
-from alphaforge.sandbox.scorer import PoolFactor, default_starter_pool
+from alphaforge.sandbox.backtester import BacktestConfig, BacktestResult, backtest_expression
+from alphaforge.sandbox.panel import MarketPanel, normalize_trade_date
+from alphaforge.sandbox.scorer import PoolFactor, default_starter_pool, resolve_snapshot_date
+
+
+def _validate_bt_history(
+    bt: BacktestResult,
+) -> Tuple[List[Tuple[str, str, Optional[float], Optional[float]]], Optional[str]]:
+    """Validate equal lengths, unique increasing signal_dates, valid realized_at >= signal_date, and true max realized_at."""
+    if bt.realized_dates is None:
+        return [], None
+    n = len(bt.dates)
+    if len(bt.realized_dates) != n or len(bt.daily_rank_ic) != n or len(bt.ls_daily_returns) != n:
+        raise ValueError(
+            f"BacktestResult series length mismatch: dates={n}, realized_dates={len(bt.realized_dates)}, "
+            f"daily_rank_ic={len(bt.daily_rank_ic)}, ls_daily_returns={len(bt.ls_daily_returns)}."
+        )
+    rows: List[Tuple[str, str, Optional[float], Optional[float]]] = []
+    prev_sig: Optional[str] = None
+    max_real: Optional[str] = None
+    for i in range(n):
+        sig_d = normalize_trade_date(str(bt.dates[i]))
+        real_d = normalize_trade_date(str(bt.realized_dates[i]))
+        if prev_sig is not None and sig_d <= prev_sig:
+            raise ValueError(
+                f"BacktestResult signal dates must be strictly increasing and unique: {prev_sig} -> {sig_d}."
+            )
+        if real_d < sig_d:
+            raise ValueError(f"BacktestResult realized_at ({real_d}) precedes signal_date ({sig_d}).")
+        prev_sig = sig_d
+        if max_real is None or real_d > max_real:
+            max_real = real_d
+        ic_v = float(bt.daily_rank_ic[i]) if np.isfinite(bt.daily_rank_ic[i]) else None
+        ret_v = float(bt.ls_daily_returns[i]) if np.isfinite(bt.ls_daily_returns[i]) else None
+        if ic_v is not None or ret_v is not None:
+            rows.append((sig_d, real_d, ic_v, ret_v))
+    return rows, max_real
 
 
 @dataclass(frozen=True)
@@ -233,14 +268,34 @@ class AlphaStore:
         row = self.conn.execute("SELECT COUNT(*) AS c FROM factors WHERE in_pool = 1").fetchone()
         return int(row["c"]) if row else 0
 
-    def has_ast_hash(self, ast_hash: str, *, as_of_date: Optional[str] = None) -> Optional[str]:
+    def has_ast_hash(
+        self,
+        ast_hash: str,
+        *,
+        as_of_date: Optional[str] = None,
+        evaluation_key: Optional[str] = None,
+    ) -> Optional[str]:
         if as_of_date is not None:
             cutoff = normalize_trade_date(as_of_date)
+            # Separate evaluation visibility strictly from later admission events (evaluated_asof <= D).
+            if evaluation_key is not None:
+                row = self.conn.execute(
+                    "SELECT factor_id FROM factors "
+                    "WHERE ast_hash = ? AND evaluated_asof IS NOT NULL AND evaluated_asof <= ? "
+                    "AND evaluation_key = ? LIMIT 1",
+                    (ast_hash, cutoff, evaluation_key),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT factor_id FROM factors "
+                    "WHERE ast_hash = ? AND evaluated_asof IS NOT NULL AND evaluated_asof <= ? LIMIT 1",
+                    (ast_hash, cutoff),
+                ).fetchone()
+            return str(row["factor_id"]) if row else None
+        if evaluation_key is not None:
             row = self.conn.execute(
-                "SELECT factor_id FROM factors "
-                "WHERE ast_hash = ? AND COALESCE(admitted_asof, evaluated_asof) IS NOT NULL "
-                "AND COALESCE(admitted_asof, evaluated_asof) <= ? LIMIT 1",
-                (ast_hash, cutoff),
+                "SELECT factor_id FROM factors WHERE ast_hash = ? AND evaluation_key = ? LIMIT 1",
+                (ast_hash, evaluation_key),
             ).fetchone()
             return str(row["factor_id"]) if row else None
         row = self.conn.execute(
@@ -274,7 +329,7 @@ class AlphaStore:
         *,
         as_of_date: Optional[str] = None,
     ) -> float:
-        """Compute date-aligned return correlation when dated history exists, falling back cleanly to positional alignment."""
+        """Compute correlation strictly on trading-date intersection when dated history exists; never fall back on disjoint dates."""
         if bt_dates is not None and len(bt_dates) == len(bt_returns):
             peer_map = self._dated_ls_series(peer_id, as_of_date=as_of_date)
             if peer_map:
@@ -285,18 +340,32 @@ class AlphaStore:
                     if d_str in peer_map and np.isfinite(r_val):
                         a_vals.append(float(r_val))
                         b_vals.append(peer_map[d_str])
-                if len(a_vals) >= 10:
-                    return pnl_correlation(np.asarray(a_vals, dtype=np.float64), np.asarray(b_vals, dtype=np.float64))
+                if len(a_vals) < 10:
+                    return 0.0
+                return pnl_correlation(np.asarray(a_vals, dtype=np.float64), np.asarray(b_vals, dtype=np.float64))
         return pnl_correlation(bt_returns, peer_fallback_returns)
 
-    def pool_returns_map(self, *, as_of_date: Optional[str] = None) -> Dict[str, np.ndarray]:
-        if as_of_date is None:
+    def pool_returns_map(
+        self,
+        *,
+        as_of_date: Optional[str] = None,
+        evaluation_key: Optional[str] = None,
+    ) -> Dict[str, np.ndarray]:
+        if as_of_date is None and evaluation_key is None:
             return dict(self._pool_returns)
-        cutoff = normalize_trade_date(as_of_date)
+        clauses = ["in_pool = 1"]
+        params: List[Any] = []
+        cutoff: Optional[str] = None
+        if as_of_date is not None:
+            cutoff = normalize_trade_date(as_of_date)
+            clauses.append("admitted_asof IS NOT NULL AND admitted_asof <= ?")
+            params.append(cutoff)
+        if evaluation_key is not None:
+            clauses.append("evaluation_key = ?")
+            params.append(evaluation_key)
         rows = self.conn.execute(
-            "SELECT factor_id, returns_json FROM factors "
-            "WHERE in_pool = 1 AND admitted_asof IS NOT NULL AND admitted_asof <= ?",
-            (cutoff,),
+            f"SELECT factor_id, returns_json FROM factors WHERE {' AND '.join(clauses)}",
+            params,
         ).fetchall()
         out: Dict[str, np.ndarray] = {}
         for r in rows:
@@ -319,16 +388,9 @@ class AlphaStore:
         include_starters: bool = True,
         evaluation_key: Optional[str] = None,
         max_abs_weight: float = 3.0,
+        max_staleness_days: Optional[int] = None,
     ) -> FactorPoolSnapshot:
-        """Build an immutable, content-addressed point-in-time FactorPoolSnapshot strictly <= `as_of_date`.
-
-        Enforces:
-        - Membership: only `in_pool = 1` factors with `admitted_asof IS NOT NULL AND admitted_asof <= as_of_date`.
-        - Dynamic weights: rolling shrunk RankICIR computed strictly from `factor_daily_ic` rows with
-          `realized_at <= as_of_date` (no future IC or future admission leakage, zero positive floor on weak/stale IC).
-        - Starter continuity: when `include_starters=True`, preserves the 6 starter factors (deduplicated by
-          canonical AST against eligible evolved factors) so evolution is additive rather than replacing starters.
-        """
+        """Build an immutable, content-addressed point-in-time FactorPoolSnapshot strictly <= `as_of_date`."""
         if window < 2:
             raise ValueError(f"window must be >= 2, got {window}")
         if min_obs < 2:
@@ -337,11 +399,18 @@ class AlphaStore:
             raise ValueError(f"shrinkage must be finite and >= 0, got {shrinkage}")
         if max_abs_weight <= 0.0 or not np.isfinite(max_abs_weight):
             raise ValueError(f"max_abs_weight must be finite and > 0, got {max_abs_weight}")
+        if max_staleness_days is not None and max_staleness_days < 0:
+            raise ValueError(f"max_staleness_days must be >= 0, got {max_staleness_days}")
 
         as_of_norm = normalize_trade_date(as_of_date)
+        as_of_dt = datetime.strptime(as_of_norm, "%Y%m%d")
         from alphaforge.harness.structure_hook import canonicalize_factor_ast
 
-        policy = f"pit_dynamic_v1(w={window},min={min_obs},k={shrinkage:g},ann={annualization_days},starters={int(include_starters)})"
+        stale_tag = "" if max_staleness_days is None else f",stale={max_staleness_days}"
+        policy = (
+            f"pit_dynamic_v1(w={window},min={min_obs},k={shrinkage:g},ann={annualization_days},"
+            f"maxw={max_abs_weight:g},starters={int(include_starters)}{stale_tag})"
+        )
 
         if evaluation_key is not None:
             evolved_rows = self.conn.execute(
@@ -362,7 +431,7 @@ class AlphaStore:
 
         evolved_factors: List[PoolFactor] = []
         evolved_evidence: List[FactorWeightEvidence] = []
-        evolved_canon_hashes: set[str] = set()
+        active_evolved_canon_hashes: set[str] = set()
         seen_ids: set[str] = set()
 
         for row in evolved_rows:
@@ -372,8 +441,6 @@ class AlphaStore:
             seen_ids.add(fid)
             expr = str(row["expression"])
             canon = canonicalize_factor_ast(expr)
-            if canon is not None:
-                evolved_canon_hashes.add(canon.canonical_hash)
 
             ic_rows = self.conn.execute(
                 "SELECT realized_at, rank_ic FROM factor_daily_ic "
@@ -388,7 +455,16 @@ class AlphaStore:
             raw_icir: Optional[float] = None
             shrunk_icir: Optional[float] = None
 
-            if n_obs < min_obs:
+            is_stale = False
+            if max_staleness_days is not None and last_realized is not None:
+                lag_days = (as_of_dt - datetime.strptime(last_realized, "%Y%m%d")).days
+                if lag_days > max_staleness_days:
+                    is_stale = True
+
+            if is_stale:
+                weight = 0.0
+                source = "stale_ic"
+            elif n_obs < min_obs:
                 weight = 0.0
                 source = "insufficient_obs"
             else:
@@ -401,6 +477,10 @@ class AlphaStore:
                     shrunk_icir = (float(n_obs) / (float(n_obs) + float(shrinkage))) * raw_icir
                     weight = float(np.clip(shrunk_icir / 2.0, -max_abs_weight, max_abs_weight))
                     source = "pit_rolling_icir"
+
+            # Only ACTIVE evolved factors suppress equivalent starter factors (inactive copies never drop a starter!).
+            if canon is not None and abs(weight) > 1e-12:
+                active_evolved_canon_hashes.add(canon.canonical_hash)
 
             evolved_factors.append(
                 PoolFactor(
@@ -434,7 +514,7 @@ class AlphaStore:
                 if spf.factor_id in seen_ids:
                     continue
                 s_canon = canonicalize_factor_ast(spf.expression)
-                if s_canon is not None and s_canon.canonical_hash in evolved_canon_hashes:
+                if s_canon is not None and s_canon.canonical_hash in active_evolved_canon_hashes:
                     continue
                 seen_ids.add(spf.factor_id)
                 final_factors.append(spf)
@@ -464,6 +544,7 @@ class AlphaStore:
             "factors": [
                 {
                     "factor_id": f.factor_id,
+                    "name": f.name,
                     "expression": f.expression,
                     "category": f.category,
                     "weight": repr(float(f.weight)),
@@ -476,6 +557,9 @@ class AlphaStore:
                     "admitted_asof": e.admitted_asof,
                     "n_obs": e.n_obs,
                     "last_realized_at": e.last_realized_at,
+                    "mean_rank_ic": None if e.mean_rank_ic is None else repr(float(e.mean_rank_ic)),
+                    "rank_icir": None if e.rank_icir is None else repr(float(e.rank_icir)),
+                    "shrunk_icir": None if e.shrunk_icir is None else repr(float(e.shrunk_icir)),
                     "source": e.source,
                     "weight": repr(float(e.weight)),
                 }
@@ -503,56 +587,112 @@ class AlphaStore:
         *,
         allow_revision: bool = False,
     ) -> int:
-        """Append newly matured finite daily IC & LS return rows without silently mutating historical evidence."""
-        row = self.conn.execute("SELECT factor_id FROM factors WHERE factor_id = ?", (factor_id,)).fetchone()
+        """Atomically append newly matured finite daily IC & LS returns after validating factor identity and full batch."""
+        row = self.conn.execute(
+            "SELECT factor_id, expression, ast_hash FROM factors WHERE factor_id = ?",
+            (factor_id,),
+        ).fetchone()
         if row is None:
             raise KeyError(f"Factor {factor_id!r} not found in ledger.")
         if bt.realized_dates is None:
             raise ValueError("BacktestResult.realized_dates is required to persist point-in-time IC history.")
-        n = min(len(bt.dates), len(bt.realized_dates), len(bt.daily_rank_ic), len(bt.ls_daily_returns))
+
+        # Verify incoming BacktestResult actually belongs to `factor_id` (prevent cross-factor contamination!).
+        stored_ast = str(row["ast_hash"] or "")
+        stored_expr = str(row["expression"] or "")
+        if bt.ast_hash and stored_ast and bt.ast_hash != stored_ast:
+            raise ValueError(
+                f"BacktestResult ast_hash ({bt.ast_hash}) does not match stored factor {factor_id!r} ({stored_ast})."
+            )
+        from alphaforge.harness.structure_hook import canonicalize_factor_ast
+
+        c_stored = canonicalize_factor_ast(stored_expr)
+        c_new = canonicalize_factor_ast(bt.expression)
+        if c_stored is not None and c_new is not None and c_stored.canonical_hash != c_new.canonical_hash:
+            raise ValueError(
+                f"BacktestResult expression ({bt.expression!r}) does not match stored factor {factor_id!r} ({stored_expr!r})."
+            )
+
+        validated_rows, _ = _validate_bt_history(bt)
         existing = {
-            str(r["signal_date"]): (str(r["realized_at"]), r["rank_ic"])
+            str(r["signal_date"]): (str(r["realized_at"]), r["rank_ic"], r["ls_return"])
             for r in self.conn.execute(
-                "SELECT signal_date, realized_at, rank_ic FROM factor_daily_ic WHERE factor_id = ?",
+                "SELECT signal_date, realized_at, rank_ic, ls_return FROM factor_daily_ic WHERE factor_id = ?",
                 (factor_id,),
             ).fetchall()
         }
-        inserted = 0
-        for i in range(n):
-            sig_d = normalize_trade_date(str(bt.dates[i]))
-            real_d = normalize_trade_date(str(bt.realized_dates[i]))
-            ic_val = float(bt.daily_rank_ic[i]) if np.isfinite(bt.daily_rank_ic[i]) else None
-            ret_val = float(bt.ls_daily_returns[i]) if np.isfinite(bt.ls_daily_returns[i]) else None
-            if ic_val is None and ret_val is None:
-                continue
+
+        # Validate complete batch BEFORE writing anything so a conflict never leaves partial uncommitted inserts!
+        to_insert: List[Tuple[str, str, str, Optional[float], Optional[float]]] = []
+        to_update: List[Tuple[str, Optional[float], Optional[float], str, str]] = []
+        for sig_d, real_d, ic_val, ret_val in validated_rows:
             if sig_d in existing:
-                old_real, old_ic = existing[sig_d]
+                old_real, old_ic, old_ret = existing[sig_d]
+                # 1e-6 tolerance accommodates float32 NPZ persistence jitter (~1e-8) while catching real revisions.
                 ic_conflict = (
                     (old_ic is None) != (ic_val is None)
-                    or (old_ic is not None and ic_val is not None and abs(float(old_ic) - ic_val) > 1e-9)
+                    or (old_ic is not None and ic_val is not None and abs(float(old_ic) - ic_val) > 1e-6)
                 )
-                if old_real != real_d or ic_conflict:
+                ret_conflict = (
+                    (old_ret is None) != (ret_val is None)
+                    or (old_ret is not None and ret_val is not None and abs(float(old_ret) - ret_val) > 1e-6)
+                )
+                if old_real != real_d or ic_conflict or ret_conflict:
                     if not allow_revision:
                         raise ValueError(
-                            f"Conflicting historical IC for {factor_id} on {sig_d}: "
-                            f"stored=({old_real}, {old_ic}) vs new=({real_d}, {ic_val}). "
+                            f"Conflicting historical IC/return for {factor_id} on {sig_d}: "
+                            f"stored=({old_real}, {old_ic}, {old_ret}) vs new=({real_d}, {ic_val}, {ret_val}). "
                             "Pass allow_revision=True for explicit data revision."
                         )
-                    self.conn.execute(
-                        "UPDATE factor_daily_ic SET realized_at = ?, rank_ic = ?, ls_return = ? "
-                        "WHERE factor_id = ? AND signal_date = ?",
-                        (real_d, ic_val, ret_val, factor_id, sig_d),
-                    )
-                    inserted += 1
+                    to_update.append((real_d, ic_val, ret_val, factor_id, sig_d))
                 continue
-            self.conn.execute(
-                "INSERT INTO factor_daily_ic (factor_id, signal_date, realized_at, rank_ic, ls_return) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (factor_id, sig_d, real_d, ic_val, ret_val),
-            )
-            inserted += 1
-        self.conn.commit()
-        return inserted
+            to_insert.append((factor_id, sig_d, real_d, ic_val, ret_val))
+
+        if not to_insert and not to_update:
+            return 0
+        with self.conn:
+            if to_update:
+                self.conn.executemany(
+                    "UPDATE factor_daily_ic SET realized_at = ?, rank_ic = ?, ls_return = ? "
+                    "WHERE factor_id = ? AND signal_date = ?",
+                    to_update,
+                )
+            if to_insert:
+                self.conn.executemany(
+                    "INSERT INTO factor_daily_ic (factor_id, signal_date, realized_at, rank_ic, ls_return) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    to_insert,
+                )
+        return len(to_insert) + len(to_update)
+
+    def refresh_pool_ic_history(
+        self,
+        panel: MarketPanel,
+        *,
+        as_of_date: Optional[str] = None,
+        config: Optional[BacktestConfig] = None,
+        evaluation_key: Optional[str] = None,
+        allow_revision: bool = False,
+    ) -> Dict[str, int]:
+        """Idempotently refresh newly realized IC & LS observations up to `as_of_date` for all eligible admitted factors."""
+        obs_panel = panel.slice_as_of(as_of_date) if as_of_date else panel
+        cutoff = str(obs_panel.dates[-1])
+        cfg = config or BacktestConfig()
+        clauses = ["in_pool = 1", "admitted_asof IS NOT NULL", "admitted_asof <= ?"]
+        params: List[Any] = [cutoff]
+        if evaluation_key is not None:
+            clauses.append("evaluation_key = ?")
+            params.append(evaluation_key)
+        rows = self.conn.execute(
+            f"SELECT factor_id, expression FROM factors WHERE {' AND '.join(clauses)} ORDER BY admitted_asof ASC, factor_id ASC",
+            params,
+        ).fetchall()
+        updated: Dict[str, int] = {}
+        for r in rows:
+            fid = str(r["factor_id"])
+            bt = backtest_expression(str(r["expression"]), obs_panel, config=cfg)
+            updated[fid] = self.refresh_factor_ic_history(fid, bt, allow_revision=allow_revision)
+        return updated
 
     def list_pool_lineage(self, *, as_of_date: Optional[str] = None) -> List[Dict[str, Any]]:
         """Return deterministic lineage metadata for admitted pool factors (optionally scoped <= as_of_date)."""
@@ -596,37 +736,63 @@ class AlphaStore:
             )
         return out
 
-    def get_factor_expression(self, factor_id: str, *, as_of_date: Optional[str] = None) -> Optional[str]:
+    def get_factor_expression(
+        self,
+        factor_id: str,
+        *,
+        as_of_date: Optional[str] = None,
+        evaluation_key: Optional[str] = None,
+    ) -> Optional[str]:
         if as_of_date is not None:
             cutoff = normalize_trade_date(as_of_date)
-            row = self.conn.execute(
-                "SELECT expression FROM factors WHERE factor_id = ? "
-                "AND COALESCE(admitted_asof, evaluated_asof) IS NOT NULL "
-                "AND COALESCE(admitted_asof, evaluated_asof) <= ?",
-                (factor_id, cutoff),
-            ).fetchone()
+            if evaluation_key is not None:
+                row = self.conn.execute(
+                    "SELECT expression FROM factors WHERE factor_id = ? "
+                    "AND evaluated_asof IS NOT NULL AND evaluated_asof <= ? AND evaluation_key = ?",
+                    (factor_id, cutoff, evaluation_key),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT expression FROM factors WHERE factor_id = ? "
+                    "AND evaluated_asof IS NOT NULL AND evaluated_asof <= ?",
+                    (factor_id, cutoff),
+                ).fetchone()
             return str(row["expression"]) if row else None
         row = self.conn.execute(
             "SELECT expression FROM factors WHERE factor_id = ?", (factor_id,)
         ).fetchone()
         return str(row["expression"]) if row else None
 
-    def diagnose_backtest(self, bt: BacktestResult, *, as_of_date: Optional[str] = None) -> FunnelDiagnosis:
+    def diagnose_backtest(
+        self,
+        bt: BacktestResult,
+        *,
+        as_of_date: Optional[str] = None,
+        evaluation_key: Optional[str] = None,
+    ) -> FunnelDiagnosis:
         """Run upstream correlation wall + peer wall inheritance + 6-stage diagnostic funnel."""
         cutoff = normalize_trade_date(as_of_date) if as_of_date is not None else None
-        if cutoff is not None:
+        if cutoff is not None or evaluation_key is not None:
+            w_clauses = [
+                "stage IN ('correlation_repair', 'quality_and_correlation')",
+                "returns_json IS NOT NULL",
+            ]
+            w_params: List[Any] = []
+            if cutoff is not None:
+                w_clauses.append("evaluated_asof IS NOT NULL AND evaluated_asof <= ?")
+                w_params.append(cutoff)
+            if evaluation_key is not None:
+                w_clauses.append("evaluation_key = ?")
+                w_params.append(evaluation_key)
             walled_rows = self.conn.execute(
-                "SELECT factor_id, conflict_peer_id, returns_json FROM factors "
-                "WHERE stage IN ('correlation_repair', 'quality_and_correlation') "
-                "AND COALESCE(admitted_asof, evaluated_asof) IS NOT NULL "
-                "AND COALESCE(admitted_asof, evaluated_asof) <= ? AND returns_json IS NOT NULL",
-                (cutoff,),
+                f"SELECT factor_id, conflict_peer_id, returns_json FROM factors WHERE {' AND '.join(w_clauses)}",
+                w_params,
             ).fetchall()
             walled_items = [
                 (str(r["factor_id"]), np.asarray(json.loads(r["returns_json"]), dtype=np.float64), r["conflict_peer_id"])
                 for r in walled_rows
             ]
-            pool_map = self.pool_returns_map(as_of_date=cutoff)
+            pool_map = self.pool_returns_map(as_of_date=cutoff, evaluation_key=evaluation_key)
         else:
             walled_items = [(wid, w_ret, None) for wid, w_ret in self._walled_returns.items()]
             pool_map = self._pool_returns
@@ -642,7 +808,7 @@ class AlphaStore:
                         "SELECT conflict_peer_id FROM factors WHERE factor_id = ?", (wid,)
                     ).fetchone()
                     orig_peer = str(peer_row["conflict_peer_id"]) if peer_row and peer_row["conflict_peer_id"] else wid
-                peer_expr = self.get_factor_expression(orig_peer, as_of_date=cutoff)
+                peer_expr = self.get_factor_expression(orig_peer, as_of_date=cutoff, evaluation_key=evaluation_key)
                 quality_ok = (abs(bt.icir) >= self.min_abs_icir) and (bt.coverage >= self.min_coverage)
                 stage = "correlation_repair" if quality_ok else "quality_and_correlation"
                 return FunnelDiagnosis(
@@ -668,7 +834,11 @@ class AlphaStore:
 
         walled = max_corr >= self.corr_limit
         wall_reason = "self_corr" if walled else "clear"
-        conflict_expr = self.get_factor_expression(conflict_id, as_of_date=cutoff) if (walled and conflict_id) else None
+        conflict_expr = (
+            self.get_factor_expression(conflict_id, as_of_date=cutoff, evaluation_key=evaluation_key)
+            if (walled and conflict_id)
+            else None
+        )
 
         quality_ok = (abs(bt.icir) >= self.min_abs_icir) and (bt.coverage >= self.min_coverage)
         turnover_ok = bt.avg_daily_turnover <= self.max_turnover
@@ -724,18 +894,16 @@ class AlphaStore:
         admitted_asof: Optional[str] = None,
         evaluation_key: Optional[str] = None,
     ) -> Tuple[str, FunnelDiagnosis, bool]:
-        """Persist evaluated factor into deterministic lineage ledger and optionally admit to pool."""
-        max_realized: Optional[str] = None
-        if bt.realized_dates is not None and len(bt.realized_dates) > 0:
-            max_realized = normalize_trade_date(str(bt.realized_dates[-1]))
-
+        """Atomically persist evaluated factor & daily IC history with strict causal date verification."""
+        validated_hist, max_realized = _validate_bt_history(bt)
         eval_asof_norm = normalize_trade_date(evaluated_asof) if evaluated_asof is not None else max_realized
         if max_realized is not None and eval_asof_norm is not None and eval_asof_norm < max_realized:
             raise ValueError(
                 f"evaluated_asof ({eval_asof_norm}) precedes latest realized backtest observation ({max_realized})."
             )
 
-        diag = self.diagnose_backtest(bt, as_of_date=eval_asof_norm if evaluated_asof is not None else None)
+        # Always scope diagnosis by the resolved causal date (inferred OR explicit) so future walls never leak!
+        diag = self.diagnose_backtest(bt, as_of_date=eval_asof_norm, evaluation_key=evaluation_key)
         epoch = self.current_epoch()
         raw_key = f"{bt.ast_hash}|{lane}|{parent_id or ''}|{time.time_ns()}"
         factor_id = fixed_factor_id or f"f_{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:10]}"
@@ -752,62 +920,51 @@ class AlphaStore:
             else:
                 adm_asof_norm = eval_asof_norm
 
-        self.conn.execute(
-            """
-            INSERT INTO factors (
-                factor_id, parent_id, lane, category, name, expression, ast_hash, hypothesis,
-                rank_ic, icir, ls_sharpe, excess_ann_return, turnover, coverage,
-                max_corr, conflict_peer_id, stage, wall_reason, epoch, in_pool, returns_json, created_at,
-                evaluated_asof, admitted_asof, evaluation_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                factor_id,
-                parent_id,
-                lane,
-                category,
-                name,
-                bt.expression,
-                bt.ast_hash,
-                hypothesis,
-                float(bt.rank_ic_mean),
-                float(bt.icir),
-                float(bt.ls_sharpe),
-                float(bt.excess_ann_return),
-                float(bt.avg_daily_turnover),
-                float(bt.coverage),
-                float(diag.max_corr),
-                diag.conflict_peer_id,
-                diag.stage,
-                diag.wall_reason,
-                epoch + (1 if admitted else 0),
-                1 if admitted else 0,
-                json.dumps([float(x) for x in bt.ls_daily_returns]),
-                time.time(),
-                eval_asof_norm,
-                adm_asof_norm,
-                evaluation_key,
-            ),
-        )
-        if bt.realized_dates is not None and len(bt.realized_dates) > 0:
-            n_hist = min(len(bt.dates), len(bt.realized_dates), len(bt.daily_rank_ic), len(bt.ls_daily_returns))
-            for i in range(n_hist):
-                ic_v = float(bt.daily_rank_ic[i]) if np.isfinite(bt.daily_rank_ic[i]) else None
-                ret_v = float(bt.ls_daily_returns[i]) if np.isfinite(bt.ls_daily_returns[i]) else None
-                if ic_v is None and ret_v is None:
-                    continue
-                self.conn.execute(
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO factors (
+                    factor_id, parent_id, lane, category, name, expression, ast_hash, hypothesis,
+                    rank_ic, icir, ls_sharpe, excess_ann_return, turnover, coverage,
+                    max_corr, conflict_peer_id, stage, wall_reason, epoch, in_pool, returns_json, created_at,
+                    evaluated_asof, admitted_asof, evaluation_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    factor_id,
+                    parent_id,
+                    lane,
+                    category,
+                    name,
+                    bt.expression,
+                    bt.ast_hash,
+                    hypothesis,
+                    float(bt.rank_ic_mean),
+                    float(bt.icir),
+                    float(bt.ls_sharpe),
+                    float(bt.excess_ann_return),
+                    float(bt.avg_daily_turnover),
+                    float(bt.coverage),
+                    float(diag.max_corr),
+                    diag.conflict_peer_id,
+                    diag.stage,
+                    diag.wall_reason,
+                    epoch + (1 if admitted else 0),
+                    1 if admitted else 0,
+                    json.dumps([float(x) for x in bt.ls_daily_returns]),
+                    time.time(),
+                    eval_asof_norm,
+                    adm_asof_norm,
+                    evaluation_key,
+                ),
+            )
+            if validated_hist:
+                self.conn.executemany(
                     "INSERT INTO factor_daily_ic (factor_id, signal_date, realized_at, rank_ic, ls_return) "
                     "VALUES (?, ?, ?, ?, ?)",
-                    (
-                        factor_id,
-                        normalize_trade_date(str(bt.dates[i])),
-                        normalize_trade_date(str(bt.realized_dates[i])),
-                        ic_v,
-                        ret_v,
-                    ),
+                    [(factor_id, sd, rd, ic_v, ret_v) for sd, rd, ic_v, ret_v in validated_hist],
                 )
-        self.conn.commit()
+
         if admitted:
             self._pool_returns[factor_id] = bt.ls_daily_returns.copy()
         elif diag.stage in {"correlation_repair", "quality_and_correlation"}:
@@ -821,14 +978,10 @@ class AlphaStore:
         *,
         admitted_asof: Optional[str] = None,
     ) -> Tuple[bool, str]:
-        """Re-check against current pool epoch (and causal dates when supplied) before admitting a recorded factor."""
+        """Re-check against causal pool state (always respecting resolved date) before admitting a recorded factor."""
         row = self.conn.execute("SELECT * FROM factors WHERE factor_id = ?", (factor_id,)).fetchone()
         if row is None:
             return False, f"Factor {factor_id} not found."
-        if int(row["in_pool"]) == 1:
-            return True, f"Factor {factor_id} is already in pool."
-        if str(row["stage"]) != "qualified":
-            return False, f"Factor {factor_id} has stage={row['stage']}, cannot admit."
 
         eval_asof = row["evaluated_asof"]
         adm_asof_norm: Optional[str] = None
@@ -844,56 +997,92 @@ class AlphaStore:
         elif eval_asof is not None:
             adm_asof_norm = str(eval_asof)
 
+        if int(row["in_pool"]) == 1:
+            stored_adm = row["admitted_asof"]
+            if admitted_asof is not None and (stored_adm is None or str(stored_adm) > str(adm_asof_norm)):
+                return (
+                    False,
+                    f"LOOKAHEAD_BLOCKED: factor {factor_id} was admitted at {stored_adm}, not available at {adm_asof_norm}.",
+                )
+            return True, f"Factor {factor_id} is already in pool."
+        if str(row["stage"]) != "qualified":
+            return False, f"Factor {factor_id} has stage={row['stage']}, cannot admit."
+
         r_arr = np.asarray(json.loads(row["returns_json"]), dtype=np.float64)
         cand_dated = self._dated_ls_series(factor_id, as_of_date=adm_asof_norm)
         cand_dates = np.asarray(list(cand_dated.keys()), dtype=object) if cand_dated else None
         cand_vals = np.asarray(list(cand_dated.values()), dtype=np.float64) if cand_dated else r_arr
 
-        pool_map = self.pool_returns_map(as_of_date=adm_asof_norm) if admitted_asof is not None else self._pool_returns
+        # Always scope pool correlation check by the resolved causal date (inferred OR explicit)!
+        ev_key = row["evaluation_key"]
+        pool_map = (
+            self.pool_returns_map(as_of_date=adm_asof_norm, evaluation_key=ev_key)
+            if (adm_asof_norm is not None or ev_key is not None)
+            else self._pool_returns
+        )
         for pid, p_ret in pool_map.items():
             c = self._aligned_pnl_corr(cand_dates, cand_vals, pid, p_ret, as_of_date=adm_asof_norm)
             if c >= self.corr_limit:
                 return False, f"Epoch stale: now correlates {c:.3f} >= {self.corr_limit:.2f} with {pid}."
         new_epoch = self.current_epoch() + 1
-        self.conn.execute(
-            "UPDATE factors SET in_pool = 1, epoch = ?, admitted_asof = COALESCE(?, admitted_asof) WHERE factor_id = ?",
-            (new_epoch, adm_asof_norm, factor_id),
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE factors SET in_pool = 1, epoch = ?, admitted_asof = COALESCE(?, admitted_asof) WHERE factor_id = ?",
+                (new_epoch, adm_asof_norm, factor_id),
+            )
         self._pool_returns[factor_id] = r_arr
         return True, f"Admitted {factor_id} into orthogonal pool (epoch={new_epoch})."
 
-    def funnel_summary(self, *, as_of_date: Optional[str] = None) -> Dict[str, Any]:
-        if as_of_date is not None:
-            cutoff = normalize_trade_date(as_of_date)
+    def funnel_summary(
+        self,
+        *,
+        as_of_date: Optional[str] = None,
+        evaluation_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if as_of_date is not None or evaluation_key is not None:
+            cutoff = normalize_trade_date(as_of_date) if as_of_date is not None else None
+            ev_clauses: List[str] = []
+            ev_params: List[Any] = []
+            pool_clauses = ["in_pool = 1"]
+            pool_params: List[Any] = []
+            if cutoff is not None:
+                ev_clauses.append("evaluated_asof IS NOT NULL AND evaluated_asof <= ?")
+                ev_params.append(cutoff)
+                pool_clauses.append("admitted_asof IS NOT NULL AND admitted_asof <= ?")
+                pool_params.append(cutoff)
+            if evaluation_key is not None:
+                ev_clauses.append("evaluation_key = ?")
+                ev_params.append(evaluation_key)
+                pool_clauses.append("evaluation_key = ?")
+                pool_params.append(evaluation_key)
+            ev_where = f"WHERE {' AND '.join(ev_clauses)}" if ev_clauses else ""
+            pool_where = f"WHERE {' AND '.join(pool_clauses)}"
             stage_rows = self.conn.execute(
-                "SELECT stage, COUNT(*) AS cnt FROM factors "
-                "WHERE COALESCE(admitted_asof, evaluated_asof) IS NOT NULL "
-                "AND COALESCE(admitted_asof, evaluated_asof) <= ? GROUP BY stage",
-                (cutoff,),
+                f"SELECT stage, COUNT(*) AS cnt FROM factors {ev_where} GROUP BY stage",
+                ev_params,
             ).fetchall()
             cat_rows = self.conn.execute(
-                "SELECT category, COUNT(*) AS cnt FROM factors "
-                "WHERE in_pool = 1 AND admitted_asof IS NOT NULL AND admitted_asof <= ? GROUP BY category",
-                (cutoff,),
+                f"SELECT category, COUNT(*) AS cnt FROM factors {pool_where} GROUP BY category",
+                pool_params,
             ).fetchall()
+            rep_where = f"WHERE stage = 'correlation_repair' AND {' AND '.join(ev_clauses)}" if ev_clauses else "WHERE stage = 'correlation_repair'"
             repair_candidates = self.conn.execute(
-                "SELECT factor_id, expression, icir, max_corr, conflict_peer_id "
-                "FROM factors WHERE stage = 'correlation_repair' "
-                "AND COALESCE(admitted_asof, evaluated_asof) IS NOT NULL "
-                "AND COALESCE(admitted_asof, evaluated_asof) <= ? "
-                "ORDER BY (max_corr - ?) ASC, ABS(icir) DESC LIMIT 5",
-                (cutoff, self.corr_limit),
+                f"SELECT factor_id, expression, icir, max_corr, conflict_peer_id "
+                f"FROM factors {rep_where} "
+                f"ORDER BY (max_corr - ?) ASC, ABS(icir) DESC LIMIT 5",
+                [*ev_params, self.corr_limit],
             ).fetchall()
             pool_cnt = sum(int(r["cnt"]) for r in cat_rows)
-            return {
-                "as_of_date": cutoff,
+            out_s: Dict[str, Any] = {
                 "epoch": pool_cnt,
                 "pool_size": pool_cnt,
                 "stage_counts": {str(r["stage"]): int(r["cnt"]) for r in stage_rows},
                 "pool_categories": {str(r["category"]): int(r["cnt"]) for r in cat_rows},
                 "top_repair_queue": [dict(r) for r in repair_candidates],
             }
+            if cutoff is not None:
+                out_s["as_of_date"] = cutoff
+            return out_s
         stage_rows = self.conn.execute(
             "SELECT stage, COUNT(*) AS cnt FROM factors GROUP BY stage"
         ).fetchall()
@@ -954,3 +1143,60 @@ class AlphaStore:
 
     def close(self) -> None:
         self.conn.close()
+
+
+def resolve_serving_context(
+    panel: MarketPanel,
+    store: Optional[AlphaStore],
+    *,
+    as_of_date: Optional[str] = None,
+    use_pit_pool: Optional[bool] = None,
+    pinned_snapshot: Optional[FactorPoolSnapshot] = None,
+    strict_as_of_cutoff: Optional[str] = None,
+    evaluation_key: Optional[str] = None,
+    legacy_live_pool: bool = False,
+) -> Tuple[Optional[List[PoolFactor]], Optional[FactorPoolSnapshot], str]:
+    """Unified serving-policy resolver shared across Agent, CLI, MCP, and UI.
+
+    - Validates pinned snapshots strictly against `panel` and `strict_as_of_cutoff`.
+    - Automatically activates PIT snapshots when an explicit historical date (`< panel.dates[-1]`)
+      is requested with a ledger (unless `legacy_live_pool=True` or `use_pit_pool=False`), preventing
+      future admissions from leaking into historical calls.
+    """
+    cutoff_norm = normalize_trade_date(strict_as_of_cutoff) if strict_as_of_cutoff else None
+    if pinned_snapshot is not None:
+        snap_date = resolve_snapshot_date(panel, pinned_snapshot, as_of_date)
+        if cutoff_norm is not None and snap_date > cutoff_norm:
+            raise ValueError(
+                f"LOOKAHEAD_BLOCKED: pinned snapshot as_of_date ({snap_date}) exceeds strict cutoff ({cutoff_norm})."
+            )
+        return None, pinned_snapshot, snap_date
+
+    resolved_date = str(panel.dates[panel.date_index(as_of_date)])
+    if cutoff_norm is not None and resolved_date > cutoff_norm:
+        raise ValueError(
+            f"LOOKAHEAD_BLOCKED: resolved as_of_date ({resolved_date}) exceeds strict cutoff ({cutoff_norm})."
+        )
+
+    is_explicit_historical = (
+        as_of_date is not None
+        and str(as_of_date).strip().lower() not in {"", "latest"}
+        and resolved_date < str(panel.dates[-1])
+    )
+    wants_pit = bool(
+        use_pit_pool is True
+        or cutoff_norm is not None
+        or (store is not None and is_explicit_historical and not legacy_live_pool and use_pit_pool is not False)
+    )
+    if wants_pit:
+        eff_store = store if store is not None else AlphaStore(":memory:")
+        snap = eff_store.get_pool_snapshot(
+            resolved_date,
+            include_starters=True,
+            evaluation_key=evaluation_key,
+        )
+        return None, snap, resolved_date
+
+    if store is not None:
+        return store.get_pool_factors() or None, None, resolved_date
+    return None, None, resolved_date

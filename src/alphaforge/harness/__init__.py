@@ -17,6 +17,7 @@ from alphaforge.harness.ledger import (
     FactorPoolSnapshot,
     FactorWeightEvidence,
     FunnelDiagnosis,
+    resolve_serving_context,
 )
 from alphaforge.harness.repair import (
     ResidualRepairReport,
@@ -65,5 +66,6 @@ __all__ = [
     "interleave_round_tasks",
     "pnl_correlation",
     "render_grounded_pitch",
+    "resolve_serving_context",
     "run_residual_repair",
 ]

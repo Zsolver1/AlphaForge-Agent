@@ -577,11 +577,21 @@ def load_panel_from_sqlite(
     symbols: Optional[Sequence[str]] = None,
     top_n_liquid: Optional[int] = None,
     min_listing_days: int = 60,
+    as_of_date: Optional[str] = None,
 ) -> MarketPanel:
-    """Load an aligned A-share MarketPanel from a local Tushare/BaoStock SQLite database."""
+    """Load an aligned A-share MarketPanel from a local Tushare/BaoStock SQLite database.
+
+    When `as_of_date` is supplied, caps `end_date` to `as_of_date` BEFORE top-N liquidity selection
+    so future trading activity cannot contaminate historical universe membership.
+    """
     path = Path(db_path)
     if not path.exists():
         raise FileNotFoundError(f"SQLite market database not found: {path}")
+
+    eff_end = end_date
+    if as_of_date is not None:
+        as_of_norm = normalize_trade_date(as_of_date)
+        eff_end = min(normalize_trade_date(eff_end), as_of_norm) if eff_end else as_of_norm
 
     with sqlite3.connect(str(path)) as conn:
         available_cols = {
@@ -616,9 +626,9 @@ def load_panel_from_sqlite(
         if start_date:
             clauses.append("trade_date >= ?")
             params.append(normalize_trade_date(start_date))
-        if end_date:
+        if eff_end:
             clauses.append("trade_date <= ?")
-            params.append(normalize_trade_date(end_date))
+            params.append(normalize_trade_date(eff_end))
 
         selected_symbols: Optional[List[str]] = None
         if symbols:
@@ -782,7 +792,19 @@ def load_panel_from_sqlite(
         is_limit_up=masks["is_limit_up"],
         is_limit_down=masks["is_limit_down"],
         is_new_listing=masks["is_new_listing"],
-        metadata={"source": str(path), "table": table},
+        metadata={
+            "source": str(path),
+            "table": table,
+            "has_daily_st": False,
+            "pit_disclosures": {
+                "universe_selection": (
+                    f"top_{top_n_liquid}_liquid_capped_at_{eff_end}"
+                    if (top_n_liquid and eff_end)
+                    else ("top_n_liquid_full_loaded_window" if top_n_liquid else "explicit_symbols")
+                ),
+                "st_status": "static_name_fallback_without_daily_st_history",
+            },
+        },
         is_st_daily=masks["is_st_daily"],
         open_tradable=masks["open_tradable"],
     )

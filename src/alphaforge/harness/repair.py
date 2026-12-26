@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from alphaforge.sandbox.backtester import BacktestConfig, BacktestResult, backtest_factor_matrix
-from alphaforge.sandbox.dsl import evaluate_expression
+from alphaforge.sandbox.dsl import evaluate_expression, validate_expression
 from alphaforge.sandbox.panel import MarketPanel
 
 
@@ -86,6 +86,21 @@ def pnl_correlation(r_a: np.ndarray, r_b: np.ndarray) -> float:
     return float(abs(np.sum(a_m * b_m) / denom))
 
 
+def _strip_outer_rank(expr: str) -> str:
+    s = expr.strip()
+    if s.startswith("rank(") and s.endswith(")"):
+        depth = 0
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    return s
+        return s[5:-1].strip()
+    return s
+
+
 def run_residual_repair(
     candidate_expr: str,
     peer_expr: str,
@@ -99,8 +114,10 @@ def run_residual_repair(
 ) -> Tuple[ResidualRepairReport, Optional[BacktestResult]]:
     """Sweep partial rank-space residual hedges `rank(cand) - w * rank(peer)` to rescue walled factors."""
     cfg = backtest_config or BacktestConfig()
-    cand_rank = evaluate_expression(f"rank({candidate_expr})", panel, max_depth=12, max_length=420)
-    peer_rank = evaluate_expression(f"rank({peer_expr})", panel, max_depth=12, max_length=420)
+    cand_inner = _strip_outer_rank(candidate_expr)
+    peer_inner = _strip_outer_rank(peer_expr)
+    cand_rank = evaluate_expression(f"rank({cand_inner})", panel, max_depth=12, max_length=420)
+    peer_rank = evaluate_expression(f"rank({peer_inner})", panel, max_depth=12, max_length=420)
 
     orig_bt = backtest_factor_matrix(cand_rank, panel, expression=candidate_expr, config=cfg)
     orig_corr = max(
@@ -114,14 +131,22 @@ def run_residual_repair(
 
     for w in w_grid:
         w_f = float(w)
-        rep_expr = f"rank({candidate_expr}) - {w_f:g} * rank({peer_expr})"
+        rep_expr = f"rank({cand_inner}) - {w_f:g} * rank({peer_inner})"
+        val_rep = validate_expression(rep_expr)
         rep_mat = cand_rank - w_f * peer_rank
-        bt = backtest_factor_matrix(rep_mat, panel, expression=rep_expr, config=cfg)
+        bt = backtest_factor_matrix(
+            rep_mat,
+            panel,
+            expression=rep_expr,
+            ast_hash=val_rep.ast_hash if val_rep.valid else "",
+            config=cfg,
+        )
         max_c = max(
             (pnl_correlation(bt.ls_daily_returns, pr) for pr in pool_returns.values()),
             default=0.0,
         )
-        rescued = (max_c < corr_limit) and (abs(bt.icir) >= min_abs_icir)
+        # Only mark rescued when the serialized expression also passes exact serving DSL safety limits!
+        rescued = bool(val_rep.valid) and (max_c < corr_limit) and (abs(bt.icir) >= min_abs_icir)
         pt = ResidualSweepPoint(
             w=w_f,
             expression=rep_expr,

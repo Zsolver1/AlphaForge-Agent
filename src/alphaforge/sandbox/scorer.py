@@ -200,6 +200,20 @@ def default_starter_pool() -> List[PoolFactor]:
     ]
 
 
+def resolve_snapshot_date(panel: MarketPanel, snapshot: Any, as_of_date: Optional[str]) -> str:
+    """Resolve and strictly verify that `snapshot.as_of_date` exists in `panel` and matches the requested trading date."""
+    snap_date = normalize_trade_date(str(snapshot.as_of_date))
+    if as_of_date is None or (isinstance(as_of_date, str) and as_of_date.strip().lower() in {"", "latest"}):
+        resolved = str(panel.dates[panel.date_index(snap_date)])
+    else:
+        resolved = str(panel.dates[panel.date_index(as_of_date)])
+    if resolved != snap_date:
+        raise ValueError(
+            f"snapshot.as_of_date ({snap_date}) does not match resolved panel trading date ({resolved})."
+        )
+    return resolved
+
+
 def score_stock(
     panel: MarketPanel,
     symbol: str,
@@ -216,16 +230,7 @@ def score_stock(
         raise ValueError("Pass either `pool` or `snapshot`, not both.")
     snap_id: Optional[str] = None
     if snapshot is not None:
-        snap_date = normalize_trade_date(str(snapshot.as_of_date))
-        if as_of_date is None or (isinstance(as_of_date, str) and as_of_date.strip().lower() == "latest"):
-            as_of_date = snap_date
-        else:
-            req_idx = panel.date_index(as_of_date)
-            req_resolved = str(panel.dates[req_idx])
-            if req_resolved != snap_date:
-                raise ValueError(
-                    f"snapshot.as_of_date ({snap_date}) does not match resolved as_of_date ({req_resolved})."
-                )
+        as_of_date = resolve_snapshot_date(panel, snapshot, as_of_date)
         factors = list(snapshot.factors)
         snap_id = str(snapshot.snapshot_id)
     else:
@@ -236,6 +241,8 @@ def score_stock(
     for pf in factors:
         if pf.factor_id in seen_fids:
             raise ValueError(f"Duplicate factor_id in pool: {pf.factor_id!r}")
+        if not np.isfinite(float(pf.weight)):
+            raise ValueError(f"Non-finite weight for factor {pf.factor_id!r}: {pf.weight!r}")
         seen_fids.add(pf.factor_id)
 
     target_idx = panel.symbol_index(symbol)
@@ -266,6 +273,24 @@ def score_stock(
 
     log_mv = obs_panel.fields.get("log_mv")
     for pf in factors:
+        w = abs(float(pf.weight))
+        is_active_factor = w > 1e-12
+        if not is_active_factor:
+            contributions.append(
+                FactorContribution(
+                    factor_id=pf.factor_id,
+                    name=pf.name,
+                    category=pf.category,
+                    expression=pf.expression,
+                    weight=pf.weight,
+                    raw_value=None,
+                    percentile=None,
+                    signed_points=0.0,
+                    historical_rank_ic=pf.historical_rank_ic,
+                )
+            )
+            continue
+
         mat = evaluate_expression(pf.expression, obs_panel)
         if neutralize:
             # Neutralize only the final observed day slice (strictly causal).
@@ -282,18 +307,14 @@ def score_stock(
         pct_vec = pd.Series(masked_day).rank(pct=True, method="average").to_numpy(dtype=np.float64)
 
         valid_i = np.isfinite(pct_vec)
-        w = abs(float(pf.weight))
         signed_pct = pct_vec if pf.weight >= 0.0 else (1.0 - pct_vec)
-        is_active_factor = w > 1e-12
-        if is_active_factor:
-            weighted_pct = np.where(valid_i, weighted_pct + w * signed_pct, weighted_pct)
-            weight_sum = np.where(valid_i, weight_sum + w, weight_sum)
+        weighted_pct = np.where(valid_i, weighted_pct + w * signed_pct, weighted_pct)
+        weight_sum = np.where(valid_i, weight_sum + w, weight_sum)
 
         if np.isfinite(signed_pct[target_idx]):
             p_t = float(signed_pct[target_idx])
-            if is_active_factor:
-                factor_pcts_target.append(p_t)
-                factor_weights_target.append(w)
+            factor_pcts_target.append(p_t)
+            factor_weights_target.append(w)
             contributions.append(
                 FactorContribution(
                     factor_id=pf.factor_id,
@@ -384,7 +405,8 @@ def score_stock(
         risk_flags.append("NEW_LISTING_UNDER_60D")
     if uncertainty >= 15.0:
         risk_flags.append("HIGH_FACTOR_DISPERSION")
-    if len(factor_pcts_target) < max(1, len(factors) // 2):
+    active_pool_count = sum(1 for f in factors if abs(float(f.weight)) > 1e-12)
+    if len(factor_pcts_target) < max(1, active_pool_count // 2):
         risk_flags.append("LOW_FACTOR_COVERAGE")
 
     raw_close = float(obs_panel.fields["raw_close"][last_t, target_idx])

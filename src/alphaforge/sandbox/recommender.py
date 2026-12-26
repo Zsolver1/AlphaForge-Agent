@@ -26,8 +26,13 @@ from alphaforge.sandbox.backtester import (
 )
 from alphaforge.sandbox.dsl import evaluate_expression
 from alphaforge.sandbox.evidence import EvidenceBundle, build_recommendation_evidence
-from alphaforge.sandbox.panel import MarketPanel, normalize_trade_date
-from alphaforge.sandbox.scorer import PoolFactor, default_starter_pool, score_stock
+from alphaforge.sandbox.panel import MarketPanel
+from alphaforge.sandbox.scorer import (
+    PoolFactor,
+    default_starter_pool,
+    resolve_snapshot_date,
+    score_stock,
+)
 
 ALL_CHANNELS: Tuple[str, ...] = (
     "ch_factor_composite",  # 1. Grounded orthogonal factor pool composite
@@ -329,8 +334,8 @@ def _compute_cgir_scores(
 
     alpha, beta, gamma = weights
     s_cgir = alpha * sim_not_t + beta * gain_t + gamma * np.nan_to_num(quality_norm, nan=0.0)
-    # Exclude anchor stock itself and non-eligible stocks.
-    mask = eligible.copy()
+    # Require finite underlying quality & finite target-dimension exposure; never recommend NaN-score stocks!
+    mask = eligible & np.isfinite(quality_norm) & np.isfinite(category_pcts[target_dim])
     mask[anchor_idx] = False
     s_cgir = np.where(mask, s_cgir, np.nan)
     return s_cgir, sim_not_t, gain_t * 100.0, target_dim
@@ -353,16 +358,7 @@ def recommend_stocks(
     pref = preference or UserPreference()
     snap_id: Optional[str] = None
     if snapshot is not None:
-        snap_date = normalize_trade_date(str(snapshot.as_of_date))
-        if as_of_date is None or (isinstance(as_of_date, str) and as_of_date.strip().lower() == "latest"):
-            as_of_date = snap_date
-        else:
-            req_idx = panel.date_index(as_of_date)
-            req_resolved = str(panel.dates[req_idx])
-            if req_resolved != snap_date:
-                raise ValueError(
-                    f"snapshot.as_of_date ({snap_date}) does not match resolved as_of_date ({req_resolved})."
-                )
+        as_of_date = resolve_snapshot_date(panel, snapshot, as_of_date)
         factors = list(snapshot.factors)
         snap_id = str(snapshot.snapshot_id)
     else:
@@ -373,6 +369,8 @@ def recommend_stocks(
     for pf in factors:
         if pf.factor_id in seen_fids:
             raise ValueError(f"Duplicate factor_id in pool: {pf.factor_id!r}")
+        if not np.isfinite(float(pf.weight)):
+            raise ValueError(f"Non-finite weight for factor {pf.factor_id!r}: {pf.weight!r}")
         seen_fids.add(pf.factor_id)
 
     as_of_idx = panel.date_index(as_of_date)
@@ -444,6 +442,10 @@ def recommend_stocks(
         eval_mask[anchor_idx] = True
 
     for pf in factors:
+        abs_w = abs(float(pf.weight))
+        if abs_w <= 1e-12:
+            factor_pct_map[pf.factor_id] = np.full(n_stocks, np.nan, dtype=np.float64)
+            continue
         mat = evaluate_expression(pf.expression, obs_panel)
         if neutralize:
             day_vec = neutralize_cross_section(
@@ -460,11 +462,8 @@ def recommend_stocks(
         valid_i = np.isfinite(signed_pct)
 
         boost = float(style_boost.get(pf.category, 1.0))
-        abs_w = abs(float(pf.weight))
         eff_w = abs_w * boost
         factor_pct_map[pf.factor_id] = signed_pct
-        if abs_w <= 1e-12:
-            continue
         weighted_pct = np.where(valid_i, weighted_pct + eff_w * signed_pct, weighted_pct)
         weight_sum = np.where(valid_i, weight_sum + eff_w, weight_sum)
 
@@ -525,13 +524,14 @@ def recommend_stocks(
             pref.cgir_weights,
         )
 
+    has_finite_score = eligible & np.isfinite(debiased_all)
     channel_vectors: Dict[str, np.ndarray] = {
-        "ch_factor_composite": np.where(eligible, debiased_all / 100.0, np.nan),
-        "ch_style_value": np.where(eligible, _cat_or_nan(["value"]), np.nan),
-        "ch_style_reversal": np.where(eligible, _cat_or_nan(["reversal"]), np.nan),
-        "ch_style_lowvol": np.where(eligible, _cat_or_nan(["volatility"]), np.nan),
-        "ch_style_pv_liq": np.where(eligible, _cat_or_nan(["price_volume", "liquidity"]), np.nan),
-        "ch_cgir_i2i": cgir_scores,
+        "ch_factor_composite": np.where(has_finite_score, debiased_all / 100.0, np.nan),
+        "ch_style_value": np.where(has_finite_score, _cat_or_nan(["value"]), np.nan),
+        "ch_style_reversal": np.where(has_finite_score, _cat_or_nan(["reversal"]), np.nan),
+        "ch_style_lowvol": np.where(has_finite_score, _cat_or_nan(["volatility"]), np.nan),
+        "ch_style_pv_liq": np.where(has_finite_score, _cat_or_nan(["price_volume", "liquidity"]), np.nan),
+        "ch_cgir_i2i": np.where(has_finite_score, cgir_scores, np.nan),
     }
 
     # Resolve priorities & quotas across the 6 channels.
@@ -1003,11 +1003,8 @@ def counterfactual_ablate_factor(
     if pool is not None and snapshot is not None:
         raise ValueError("Pass either `pool` or `snapshot`, not both.")
     if snapshot is not None:
+        eff_date = resolve_snapshot_date(panel, snapshot, as_of_date)
         full_pool = tuple(snapshot.factors)
-        snap_date = normalize_trade_date(str(snapshot.as_of_date))
-        eff_date = snap_date if (as_of_date is None or str(as_of_date).strip().lower() == "latest") else str(panel.dates[panel.date_index(as_of_date)])
-        if eff_date != snap_date:
-            raise ValueError(f"snapshot.as_of_date ({snap_date}) does not match resolved as_of_date ({eff_date}).")
         snap_id: Optional[str] = str(snapshot.snapshot_id)
     else:
         full_pool = tuple(pool) if pool is not None else tuple(default_starter_pool())
@@ -1272,9 +1269,22 @@ def evaluate_pit_pool_ablation_long_only(
         for d in oos_dates
     ]
 
-    # Evaluate each unique DSL expression once on causal prefix [0 : end_idx) (DSL ops are strictly causal).
+    # Validate factor_id exists either in OOS snapshots, starters, or ledger (reject completely unknown IDs).
+    known_ids = {pf.factor_id for snap in snapshots for pf in snap.factors}
+    if factor_id not in known_ids:
+        exists_in_store = (
+            store.conn.execute("SELECT 1 FROM factors WHERE factor_id = ?", (factor_id,)).fetchone() is not None
+            if hasattr(store, "conn")
+            else False
+        )
+        if not exists_in_store:
+            raise ValueError(f"Unknown factor_id {factor_id!r}: not found in OOS snapshots or ledger.")
+
+    # Evaluate ONLY active expressions on causal prefix [0 : end_idx) (skip inactive zero-weight factors).
     prefix_panel = panel.slice_by_indices(0, end_idx)
-    uniq_exprs = sorted({pf.expression for snap in snapshots for pf in snap.factors})
+    uniq_exprs = sorted(
+        {pf.expression for snap in snapshots for pf in snap.factors if abs(float(pf.weight)) > 1e-12}
+    )
     expr_mats = {expr: evaluate_expression(expr, prefix_panel) for expr in uniq_exprs}
 
     n_oos = end_idx - oos_start_idx
@@ -1282,7 +1292,7 @@ def evaluate_pit_pool_ablation_long_only(
     full_comp = np.full((n_oos, n_stocks), np.nan, dtype=np.float64)
     wo_comp = np.full((n_oos, n_stocks), np.nan, dtype=np.float64)
     log_mv = prefix_panel.fields.get("log_mv")
-    n_days_active = 0
+    active_by_day = np.zeros(n_oos, dtype=bool)
 
     for rel_t, snap in enumerate(snapshots):
         abs_t = oos_start_idx + rel_t
@@ -1315,13 +1325,12 @@ def evaluate_pit_pool_ablation_long_only(
             num_f = np.where(ok, num_f + abs_w * signed_pct, num_f)
             den_f = np.where(ok, den_f + abs_w, den_f)
             if pf.factor_id == factor_id:
-                active_today = True
+                active_today = bool(np.any(ok))
             else:
                 num_w = np.where(ok, num_w + abs_w * signed_pct, num_w)
                 den_w = np.where(ok, den_w + abs_w, den_w)
 
-        if active_today:
-            n_days_active += 1
+        active_by_day[rel_t] = active_today
         with np.errstate(divide="ignore", invalid="ignore"):
             full_comp[rel_t] = np.where(den_f > 0.0, num_f / den_f, np.nan)
             wo_comp[rel_t] = np.where(den_w > 0.0, num_w / den_w, np.nan)
@@ -1329,6 +1338,8 @@ def evaluate_pit_pool_ablation_long_only(
     oos_panel = panel.slice_by_indices(oos_start_idx, end_idx)
     bt_full = backtest_factor_matrix(full_comp, oos_panel, expression=f"<pit_full:{factor_id}>", config=exec_cfg)
     bt_wo = backtest_factor_matrix(wo_comp, oos_panel, expression=f"<pit_without:{factor_id}>", config=exec_cfg)
+    # Count active days strictly over realizable signal dates `[0 : bt_full.n_days)` (never terminal unrealizable rows!).
+    n_days_active = int(np.sum(active_by_day[: bt_full.n_days]))
 
     def _lo_summary(bt: Any) -> Dict[str, float]:
         assert bt.long_only_daily_returns is not None

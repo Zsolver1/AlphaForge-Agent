@@ -24,6 +24,7 @@ from alphaforge.harness import (
     ScriptedBackend,
     SkillMemory,
     render_grounded_pitch,
+    resolve_serving_context,
 )
 from alphaforge.sandbox import (
     BacktestConfig,
@@ -275,22 +276,27 @@ def _open_ledger_optional(ledger_path: Optional[str]) -> Optional[AlphaStore]:
 def cmd_score(args: argparse.Namespace) -> int:
     panel = _load_panel_auto(args.data)
     store = _open_ledger_optional(getattr(args, "ledger", None))
-    use_pit = bool(getattr(args, "pit_pool", False))
+    use_pit_flag = bool(getattr(args, "pit_pool", False))
+    legacy_live = bool(getattr(args, "legacy_live_pool", False))
+    eval_key = getattr(args, "evaluation_key", None)
     ablate_fid = getattr(args, "ablate_factor", None)
-    pool = None
-    snap = None
     try:
-        if store is not None:
-            if use_pit or ablate_fid:
-                resolved_d = str(panel.dates[panel.date_index(args.as_of)])
-                snap = store.get_pool_snapshot(resolved_d, include_starters=True)
-            else:
-                pool = store.get_pool_factors() or None
-        elif use_pit:
-            resolved_d = str(panel.dates[panel.date_index(args.as_of)])
-            snap = AlphaStore(":memory:").get_pool_snapshot(resolved_d, include_starters=True)
-
-        card = score_stock(panel, args.symbol, pool=pool, snapshot=snap, as_of_date=args.as_of, reveal_horizon=args.reveal)
+        pool, snap, resolved_d = resolve_serving_context(
+            panel,
+            store,
+            as_of_date=args.as_of,
+            use_pit_pool=True if use_pit_flag else None,
+            evaluation_key=eval_key,
+            legacy_live_pool=legacy_live,
+        )
+        card = score_stock(
+            panel,
+            args.symbol,
+            pool=pool,
+            snapshot=snap,
+            as_of_date=resolved_d,
+            reveal_horizon=args.reveal,
+        )
         payload = card.to_dict()
         if ablate_fid:
             payload["ablation"] = counterfactual_ablate_factor(
@@ -299,7 +305,7 @@ def cmd_score(args: argparse.Namespace) -> int:
                 symbol=args.symbol,
                 snapshot=snap,
                 pool=None if snap is not None else pool,
-                as_of_date=args.as_of,
+                as_of_date=resolved_d,
                 reveal_horizon=args.reveal,
             )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -312,7 +318,9 @@ def cmd_score(args: argparse.Namespace) -> int:
 def cmd_recommend(args: argparse.Namespace) -> int:
     panel = _load_panel_auto(args.data)
     store = _open_ledger_optional(getattr(args, "ledger", None))
-    use_pit = bool(getattr(args, "pit_pool", False))
+    use_pit_flag = bool(getattr(args, "pit_pool", False))
+    legacy_live = bool(getattr(args, "legacy_live_pool", False))
+    eval_key = getattr(args, "evaluation_key", None)
     ablate_fid = getattr(args, "ablate_factor", None)
     pref = UserPreference(
         style=args.style,
@@ -322,25 +330,21 @@ def cmd_recommend(args: argparse.Namespace) -> int:
         mmr_lambda=args.mmr_lambda,
         crowding_penalty_alpha=args.crowding_alpha,
     )
-    pool = None
-    snap = None
     try:
-        if store is not None:
-            if use_pit or ablate_fid:
-                resolved_d = str(panel.dates[panel.date_index(args.as_of)])
-                snap = store.get_pool_snapshot(resolved_d, include_starters=True)
-            else:
-                pool = store.get_pool_factors() or None
-        elif use_pit:
-            resolved_d = str(panel.dates[panel.date_index(args.as_of)])
-            snap = AlphaStore(":memory:").get_pool_snapshot(resolved_d, include_starters=True)
-
+        pool, snap, resolved_d = resolve_serving_context(
+            panel,
+            store,
+            as_of_date=args.as_of,
+            use_pit_pool=True if use_pit_flag else None,
+            evaluation_key=eval_key,
+            legacy_live_pool=legacy_live,
+        )
         res = recommend_stocks(
             panel,
             pool=pool,
             snapshot=snap,
             preference=pref,
-            as_of_date=args.as_of,
+            as_of_date=resolved_d,
             reveal_horizon=args.reveal,
         )
         rec_dict = res.to_dict()
@@ -352,7 +356,7 @@ def cmd_recommend(args: argparse.Namespace) -> int:
                 preference=pref,
                 snapshot=snap,
                 pool=None if snap is not None else pool,
-                as_of_date=args.as_of,
+                as_of_date=resolved_d,
                 reveal_horizon=args.reveal,
             )
         if args.json:
@@ -464,7 +468,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("symbol")
     p_sc.add_argument("--data", default=None)
     p_sc.add_argument("--ledger", default=None, help="Optional AlphaStore SQLite ledger path")
-    p_sc.add_argument("--pit-pool", action="store_true", help="Use point-in-time FactorPoolSnapshot with rolling shrunk ICIR weights")
+    p_sc.add_argument("--pit-pool", action="store_true", help="Force point-in-time FactorPoolSnapshot with rolling shrunk ICIR weights")
+    p_sc.add_argument("--legacy-live-pool", action="store_true", help="Explicitly opt into legacy live pool even on historical dates")
+    p_sc.add_argument("--evaluation-key", default=None, help="Optional evaluation_key scope inside ledger")
     p_sc.add_argument("--ablate-factor", default=None, help="Optional factor_id for controlled leave-one-factor-out attribution")
     p_sc.add_argument("--as-of", default="latest")
     p_sc.add_argument("--reveal", type=int, default=0)
@@ -481,7 +487,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--reveal", type=int, default=0)
     p_rec.add_argument("--data", default=None)
     p_rec.add_argument("--ledger", default=None, help="Optional AlphaStore SQLite ledger path")
-    p_rec.add_argument("--pit-pool", action="store_true", help="Use point-in-time FactorPoolSnapshot with rolling shrunk ICIR weights")
+    p_rec.add_argument("--pit-pool", action="store_true", help="Force point-in-time FactorPoolSnapshot with rolling shrunk ICIR weights")
+    p_rec.add_argument("--legacy-live-pool", action="store_true", help="Explicitly opt into legacy live pool even on historical dates")
+    p_rec.add_argument("--evaluation-key", default=None, help="Optional evaluation_key scope inside ledger")
     p_rec.add_argument("--ablate-factor", default=None, help="Optional factor_id for controlled leave-one-factor-out attribution")
     p_rec.add_argument("--json", action="store_true")
     p_rec.set_defaults(func=cmd_recommend)

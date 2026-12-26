@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import List, Optional
 
-from alphaforge.harness.ledger import AlphaStore
+from alphaforge.harness.ledger import AlphaStore, resolve_serving_context
 from alphaforge.harness.skill_memory import SkillMemory
 from alphaforge.sandbox import (
     BacktestConfig,
@@ -25,6 +25,7 @@ from alphaforge.sandbox.recommender import UserPreference
 def create_mcp_server(
     data_path: Optional[str] = None,
     ledger_path: Optional[str] = None,
+    evaluation_key: Optional[str] = None,
 ):
     """Build a FastMCP server exposing A-share factor backtesting, PIT stock scoring, active recommendation, and ablation."""
     try:
@@ -56,23 +57,31 @@ def create_mcp_server(
     skills = SkillMemory()
     mcp = FastMCP("AlphaForge-Agent")
 
-    def _resolve_pool(as_of: Optional[str], use_pit_pool: bool):
-        if use_pit_pool:
-            resolved_d = str(panel.dates[panel.date_index(as_of)])
-            return None, store.get_pool_snapshot(resolved_d, include_starters=True)
-        return store.get_pool_factors() or None, None
+    def _resolve_pool(
+        as_of: Optional[str],
+        use_pit_pool: Optional[bool],
+        eval_key_override: Optional[str] = None,
+    ):
+        return resolve_serving_context(
+            panel,
+            store,
+            as_of_date=as_of,
+            use_pit_pool=use_pit_pool,
+            evaluation_key=eval_key_override if eval_key_override is not None else evaluation_key,
+        )
 
     @mcp.tool()
     def mcp_score_stock(
         symbol: str,
         as_of_date: str = "latest",
         reveal_horizon: int = 0,
-        use_pit_pool: bool = False,
+        use_pit_pool: Optional[bool] = None,
+        eval_key: Optional[str] = None,
     ) -> str:
         """Compute grounded 0-100 A-share quantitative score, factor attribution, and risk flags."""
         as_of = None if as_of_date.lower() == "latest" else as_of_date
-        pool, snap = _resolve_pool(as_of, use_pit_pool)
-        card = score_stock(panel, symbol, pool=pool, snapshot=snap, as_of_date=as_of, reveal_horizon=reveal_horizon)
+        pool, snap, resolved_d = _resolve_pool(as_of, use_pit_pool, eval_key)
+        card = score_stock(panel, symbol, pool=pool, snapshot=snap, as_of_date=resolved_d, reveal_horizon=reveal_horizon)
         return json.dumps(card.to_dict(), ensure_ascii=False)
 
     @mcp.tool()
@@ -83,23 +92,30 @@ def create_mcp_server(
         anchor_symbol: Optional[str] = None,
         improve_dim: Optional[str] = None,
         preferred_industries: Optional[List[str]] = None,
+        excluded_industries: Optional[List[str]] = None,
+        mmr_lambda: float = 0.72,
+        crowding_penalty_alpha: float = 0.15,
         reveal_horizon: int = 0,
-        use_pit_pool: bool = False,
+        use_pit_pool: Optional[bool] = None,
+        eval_key: Optional[str] = None,
     ) -> str:
         """Actively recommend A-share stocks via 6-channel dynamic-quota retrieval + CGIR I2I + Crowding Penalty + MMR."""
         as_of = None if as_of_date.lower() == "latest" else as_of_date
-        pool, snap = _resolve_pool(as_of, use_pit_pool)
+        pool, snap, resolved_d = _resolve_pool(as_of, use_pit_pool, eval_key)
         rec = recommend_stocks(
             panel,
             pool=pool,
             snapshot=snap,
-            as_of_date=as_of,
+            as_of_date=resolved_d,
             preference=UserPreference(
                 style=style,
                 anchor_symbol=anchor_symbol,
                 improve_dim=improve_dim,
                 top_k=max(1, min(10, top_k)),
                 preferred_industries=tuple(preferred_industries or ()),
+                excluded_industries=tuple(excluded_industries or ()),
+                mmr_lambda=mmr_lambda,
+                crowding_penalty_alpha=crowding_penalty_alpha,
             ),
             reveal_horizon=reveal_horizon,
         )
@@ -114,22 +130,33 @@ def create_mcp_server(
         as_of_date: str = "latest",
         anchor_symbol: Optional[str] = None,
         improve_dim: Optional[str] = None,
+        preferred_industries: Optional[List[str]] = None,
+        excluded_industries: Optional[List[str]] = None,
+        mmr_lambda: float = 0.72,
+        crowding_penalty_alpha: float = 0.15,
         reveal_horizon: int = 0,
+        use_pit_pool: Optional[bool] = None,
+        eval_key: Optional[str] = None,
     ) -> str:
-        """Run strict single-variable leave-one-factor-out counterfactual on the PIT FactorPoolSnapshot."""
+        """Run strict single-variable leave-one-factor-out counterfactual sharing the exact recommendation constraints and policy."""
         as_of = None if as_of_date.lower() == "latest" else as_of_date
-        resolved_d = str(panel.dates[panel.date_index(as_of)])
-        snap = store.get_pool_snapshot(resolved_d, include_starters=True)
+        pool, snap, resolved_d = _resolve_pool(as_of, use_pit_pool, eval_key)
         res = counterfactual_ablate_factor(
             panel,
             factor_id=factor_id,
             symbol=symbol,
             snapshot=snap,
+            pool=None if snap is not None else pool,
+            as_of_date=resolved_d,
             preference=UserPreference(
                 style=style,
                 anchor_symbol=anchor_symbol,
                 improve_dim=improve_dim,
                 top_k=max(1, min(10, top_k)),
+                preferred_industries=tuple(preferred_industries or ()),
+                excluded_industries=tuple(excluded_industries or ()),
+                mmr_lambda=mmr_lambda,
+                crowding_penalty_alpha=crowding_penalty_alpha,
             ),
             reveal_horizon=reveal_horizon,
         )
@@ -141,6 +168,7 @@ def create_mcp_server(
         name: str = "mcp_factor",
         category: str = "price_volume",
         as_of_date: Optional[str] = None,
+        eval_key: Optional[str] = None,
     ) -> str:
         """Validate anti-lookahead AST and run realistic A-share vectorized backtest + correlation wall diagnosis."""
         eval_panel = panel.slice_as_of(as_of_date) if as_of_date else panel
@@ -151,6 +179,7 @@ def create_mcp_server(
             category=category,
             lane="mcp_explore",
             evaluated_asof=str(eval_panel.dates[-1]),
+            evaluation_key=eval_key if eval_key is not None else evaluation_key,
         )
         return json.dumps(
             {
@@ -172,6 +201,16 @@ def create_mcp_server(
         """Explicitly admit a qualified recorded factor into the orthogonal pool with causal date verification."""
         ok, msg = store.admit_factor(factor_id, admitted_asof=admitted_asof)
         return json.dumps({"ok": ok, "factor_id": factor_id, "message": msg}, ensure_ascii=False)
+
+    @mcp.tool()
+    def mcp_refresh_pool_ic(as_of_date: Optional[str] = None, eval_key: Optional[str] = None) -> str:
+        """Idempotently refresh newly realized IC history up to `as_of_date` for all eligible admitted factors."""
+        updated = store.refresh_pool_ic_history(
+            panel,
+            as_of_date=as_of_date,
+            evaluation_key=eval_key if eval_key is not None else evaluation_key,
+        )
+        return json.dumps({"updated_rows": updated}, ensure_ascii=False)
 
     @mcp.tool()
     def mcp_retrieve_skills(query: str, task_type: Optional[str] = None) -> str:

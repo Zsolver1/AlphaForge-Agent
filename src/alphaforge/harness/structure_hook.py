@@ -258,16 +258,30 @@ class FactorStructureHook:
         block_exact_isomorphism: bool = True,
         track_near_duplicates: bool = True,
         as_of_date: Optional[str] = None,
+        evaluation_key: Optional[str] = None,
     ) -> None:
         self.store = store
         self.block_exact_isomorphism = bool(block_exact_isomorphism)
         self.track_near_duplicates = bool(track_near_duplicates)
         self.as_of_date = as_of_date
+        self.evaluation_key = evaluation_key
+        self._seed_expressions: Tuple[Tuple[str, str], ...] = tuple(seed_expressions or ())
         self._canon_index: Dict[str, str] = {}
         self._skeleton_index: Dict[str, str] = {}
         self._indexed_pool_ids: Set[str] = set()
         self._indexed_bt_keys: Set[Tuple[int, str]] = set()
-        self._seed_from_store_and_list(seed_expressions or ())
+        self._seed_from_store_and_list(self._seed_expressions)
+
+    def scope_to_as_of(self, as_of_date: str, *, evaluation_key: Optional[str] = None) -> None:
+        """Rebuild the store-backed index strictly <= `as_of_date` so future pool entries cannot leak."""
+        self.as_of_date = as_of_date
+        if evaluation_key is not None:
+            self.evaluation_key = evaluation_key
+        self._canon_index.clear()
+        self._skeleton_index.clear()
+        self._indexed_pool_ids.clear()
+        self._indexed_bt_keys.clear()
+        self._seed_from_store_and_list(self._seed_expressions)
 
     def _register_expr(self, label: str, expr: str) -> None:
         sig = canonicalize_factor_ast(expr)
@@ -285,7 +299,11 @@ class FactorStructureHook:
         if self.store is None:
             return
         if self.as_of_date is not None:
-            snap = self.store.get_pool_snapshot(self.as_of_date, include_starters=False)
+            snap = self.store.get_pool_snapshot(
+                self.as_of_date,
+                include_starters=False,
+                evaluation_key=self.evaluation_key,
+            )
             pool_factors = snap.factors
         else:
             pool_factors = self.store.get_pool_factors()
