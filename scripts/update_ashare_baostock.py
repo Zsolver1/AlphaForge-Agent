@@ -13,9 +13,12 @@ import numpy as np
 import pandas as pd
 
 from alphaforge.sandbox.panel import (
+    PANEL_SCHEMA_VERSION,
     MarketPanel,
     _build_tradability_masks,
     _compute_derived_fields,
+    compute_causal_adj_factor,
+    compute_causal_dv_ttm,
     load_panel_npz,
     save_panel_npz,
 )
@@ -53,7 +56,7 @@ def _fetch_chunk_worker(args: Tuple[List[str], str, str, int]) -> Dict[str, pd.D
                 continue
             rs = bs.query_history_k_data_plus(
                 bs_code,
-                "date,open,high,low,close,preclose,volume,amount,turn,pctChg,peTTM,pbMRQ,psTTM,isST",
+                "date,open,high,low,close,preclose,volume,amount,turn,tradestatus,pctChg,peTTM,pbMRQ,psTTM,isST",
                 start_date=start_iso,
                 end_date=end_date,
                 frequency="d",
@@ -74,12 +77,15 @@ def _fetch_chunk_worker(args: Tuple[List[str], str, str, int]) -> Dict[str, pd.D
                     "volume",
                     "amount",
                     "turn",
+                    "tradestatus",
                     "pctChg",
                     "peTTM",
                     "pbMRQ",
                     "psTTM",
+                    "isST",
                 ):
-                    df[col] = df[col].map(_safe_float)
+                    if col in df.columns:
+                        df[col] = df[col].map(_safe_float)
                 out[ts_code] = df
             if i % 50 == 0 or i == len(chunk):
                 print(
@@ -104,8 +110,15 @@ def extend_panel_via_baostock(
     workers: int = 4,
     max_stocks: int = 0,
     cache_pkl: Optional[Path] = None,
+    dividend_records: Optional[Dict[str, List[Tuple[object, ...]]]] = None,
 ) -> MarketPanel:
     old = load_panel_npz(in_npz)
+    if old.metadata.get("panel_schema_version") == "1":
+        print(
+            "[WARNING] Input snapshot uses legacy schema v1 (pre-causal-HFQ/open-auction). "
+            "For full schema consistency, rebuild via scripts/fetch_ashare_data.py.",
+            flush=True,
+        )
     last_old_date = str(old.dates[-1])
     last_iso = f"{last_old_date[:4]}-{last_old_date[4:6]}-{last_old_date[6:8]}"
     start_iso = (pd.Timestamp(last_iso) - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
@@ -190,27 +203,21 @@ def extend_panel_via_baostock(
             arr[:t_old] = old.fields[k][:, :n_stocks]
         ext[k] = arr
 
+    is_st_daily = np.zeros((t_tot, n_stocks), dtype=bool)
+    is_st_daily[:t_old] = old.is_st[:n_stocks][None, :]
+    trade_status = np.ones((t_tot, n_stocks), dtype=bool)
+    trade_status[:t_old] = ~old.is_suspended[:, :n_stocks]
+
     for j, ts_code in enumerate(symbols):
         df = fetched.get(ts_code)
         if df is None or df.empty:
             continue
 
-        last_af = float(ext["adj_factor"][t_old - 1, j])
-        if not np.isfinite(last_af) or last_af <= 0.0:
-            last_af = 1.0
         last_dv = float(ext["dv_ttm"][t_old - 1, j])
-        last_circ = float(ext["circ_mv"][t_old - 1, j])
-        last_tot = float(ext["total_mv"][t_old - 1, j])
         last_close_old = float(ext["raw_close"][t_old - 1, j])
-        tot_to_circ = (
-            last_tot / last_circ
-            if (np.isfinite(last_tot) and np.isfinite(last_circ) and last_circ > 0.0)
-            else 1.0
-        )
 
         df = df.sort_values("trade_date").reset_index(drop=True)
         prev_raw_close = last_close_old
-        cur_af = last_af
 
         for row in df.itertuples(index=False):
             d = str(row.trade_date)
@@ -222,25 +229,11 @@ def extend_panel_via_baostock(
             if ti is None:
                 continue
 
-            # Exact ex-dividend/split continuity: on ex-date, raw_close_prev / preclose scales HFQ adj_factor.
-            is_ex = False
-            if (
-                np.isfinite(prev_raw_close)
-                and prev_raw_close > 0.0
-                and np.isfinite(row.preclose)
-                and row.preclose > 0.0
-            ):
-                ratio = prev_raw_close / float(row.preclose)
-                if abs(ratio - 1.0) > 1e-4 and 0.1 < ratio < 10.0:
-                    cur_af = cur_af * ratio
-                    is_ex = True
-
             ext["raw_open"][ti, j] = row.open
             ext["raw_high"][ti, j] = row.high
             ext["raw_low"][ti, j] = row.low
             ext["raw_close"][ti, j] = row.close
             ext["raw_pre_close"][ti, j] = row.preclose
-            ext["adj_factor"][ti, j] = cur_af
             ext["volume"][ti, j] = row.volume / 100.0 if np.isfinite(row.volume) else np.nan
             ext["amount"][ti, j] = row.amount / 1000.0 if np.isfinite(row.amount) else np.nan
             ext["pct_chg"][ti, j] = row.pctChg
@@ -249,40 +242,16 @@ def extend_panel_via_baostock(
             ext["pe_ttm"][ti, j] = row.peTTM
             ext["pb"][ti, j] = row.pbMRQ
             ext["ps_ttm"][ti, j] = row.psTTM
+            if hasattr(row, "isST") and np.isfinite(row.isST):
+                is_st_daily[ti, j] = bool(row.isST > 0.5)
+            if hasattr(row, "tradestatus") and np.isfinite(row.tradestatus):
+                trade_status[ti, j] = bool(row.tradestatus > 0.5)
 
-            # Derive circ_mv in 10,000 RMB (matching Tushare daily_basic) cleanly from vol*close/turn (fallback amount/turn).
-            vol_lots = ext["volume"][ti, j]
             if (
-                np.isfinite(vol_lots)
-                and vol_lots > 0.0
+                dividend_records is None
+                and np.isfinite(last_dv)
                 and np.isfinite(row.close)
                 and row.close > 0.0
-                and np.isfinite(row.turn)
-                and row.turn > 1e-4
-            ):
-                est_circ_wan = (float(vol_lots) * float(row.close)) / float(row.turn)
-                ext["circ_mv"][ti, j] = est_circ_wan
-                ext["total_mv"][ti, j] = est_circ_wan * tot_to_circ
-                last_circ = est_circ_wan
-            elif np.isfinite(row.amount) and row.amount > 0.0 and np.isfinite(row.turn) and row.turn > 1e-4:
-                est_circ_wan = (float(row.amount) / (float(row.turn) / 100.0)) / 10000.0
-                ext["circ_mv"][ti, j] = est_circ_wan
-                ext["total_mv"][ti, j] = est_circ_wan * tot_to_circ
-                last_circ = est_circ_wan
-            elif (
-                np.isfinite(last_circ)
-                and np.isfinite(row.close)
-                and np.isfinite(prev_raw_close)
-                and prev_raw_close > 0.0
-            ):
-                est_circ_wan = last_circ * (float(row.close) / prev_raw_close)
-                ext["circ_mv"][ti, j] = est_circ_wan
-                ext["total_mv"][ti, j] = est_circ_wan * tot_to_circ
-                last_circ = est_circ_wan
-
-            if (
-                np.isfinite(last_dv)
-                and np.isfinite(row.close)
                 and np.isfinite(prev_raw_close)
                 and prev_raw_close > 0.0
             ):
@@ -291,9 +260,15 @@ def extend_panel_via_baostock(
 
             if np.isfinite(row.close) and row.close > 0.0:
                 prev_raw_close = float(row.close)
-            elif is_ex and np.isfinite(row.preclose) and row.preclose > 0.0:
-                prev_raw_close = float(row.preclose)
 
+    # Reuse single-source-of-truth causal HFQ adj_factor builder on the extended segment.
+    ext_af_new = compute_causal_adj_factor(
+        ext["raw_close"][t_old:],
+        ext["raw_pre_close"][t_old:],
+        init_adj_factor=ext["adj_factor"][t_old - 1],
+        init_prev_close=ext["raw_close"][t_old - 1],
+    )
+    ext["adj_factor"][t_old:] = ext_af_new
     af_clean = np.where(np.isfinite(ext["adj_factor"]) & (ext["adj_factor"] > 0.0), ext["adj_factor"], 1.0)
     ext["adj_factor"] = af_clean
     ext["open"] = ext["raw_open"] * af_clean
@@ -308,6 +283,12 @@ def extend_panel_via_baostock(
         )
     ext["vwap"] = raw_vwap * af_clean
 
+    # If corporate-action dividend records are supplied, recompute causal dv_ttm with the shared calculator.
+    if dividend_records is not None:
+        dv_new = compute_causal_dv_ttm(all_dates, old.symbols[:n_stocks], ext["raw_close"], dividend_records)
+        ext["dv_ttm"][t_old:] = np.where(np.isfinite(dv_new[t_old:]), dv_new[t_old:], ext["dv_ttm"][t_old:])
+
+    # Shared _compute_derived_fields causally fills returns, 5-day volume_ratio, circ_mv, total_mv (if prior ratio known), and log_mv.
     _compute_derived_fields(ext)
     masks = _build_tradability_masks(
         dates=all_dates,
@@ -320,11 +301,18 @@ def extend_panel_via_baostock(
         raw_close=ext["raw_close"],
         raw_pre_close=ext["raw_pre_close"],
         vol=ext["volume"],
+        is_st_daily=is_st_daily,
+        trade_status=trade_status,
     )
 
     meta = dict(old.metadata)
     meta["extended_via"] = "baostock"
     meta["end_date"] = str(all_dates[-1])
+    meta["panel_schema_version"] = PANEL_SCHEMA_VERSION
+    meta["tradability_policy"] = "open_auction_v2"
+    meta["price_adjustment_policy"] = "causal_hfq_v2"
+    if dividend_records is not None:
+        meta["dividend_policy"] = "causal_ttm_events"
 
     updated = MarketPanel(
         dates=all_dates,

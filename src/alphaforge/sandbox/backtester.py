@@ -238,6 +238,8 @@ def backtest_factor_matrix(
     ic_win_rate = float(np.mean(valid_ic > 0.0)) if valid_ic.size > 0 else 0.0
 
     # 2. Dollar-Neutral Long-Short portfolio (standard pure factor benchmark with costs).
+    # Entry eligibility depends strictly on exec_day open availability (never future exit open!).
+    adj_open = panel.fields["open"]
     ls_weights = np.zeros((eff_days, n_stocks), dtype=np.float64)
     ls_rets = np.zeros(eff_days, dtype=np.float64)
     ls_turnovers = np.zeros(eff_days, dtype=np.float64)
@@ -249,7 +251,7 @@ def backtest_factor_matrix(
     for t in range(eff_days):
         row = sig_used[t]
         exec_day = t + delay
-        can_trade = (~panel.is_suspended[exec_day]) & np.isfinite(fwd_ret[t])
+        can_trade = (~panel.is_suspended[exec_day]) & np.isfinite(adj_open[exec_day]) & (adj_open[exec_day] > 0.0)
         m = np.isfinite(row) & can_trade
         if int(np.sum(m)) >= 4:
             ranks = pd.Series(row[m]).rank(pct=True, method="average").to_numpy(dtype=np.float64) - 0.5
@@ -270,6 +272,15 @@ def backtest_factor_matrix(
         prev_w = ls_weights[t]
 
     # 3. Executable A-Share Top-K Long-Only portfolio (strict T+1 + open-auction limit blocking + swing buffer).
+    # Causal forward-filled open valuation matrix prevents missing/suspended bars from swallowing resumption PnL.
+    causal_open = np.full_like(adj_open, np.nan, dtype=np.float64)
+    last_open = np.full(n_stocks, np.nan, dtype=np.float64)
+    for d_idx in range(t_len):
+        cur_o = adj_open[d_idx]
+        ok_o = np.isfinite(cur_o) & (cur_o > 0.0)
+        last_open = np.where(ok_o, cur_o, last_open)
+        causal_open[d_idx] = last_open
+
     lo_rets = np.zeros(eff_days, dtype=np.float64)
     lo_turnovers = np.zeros(eff_days, dtype=np.float64)
     bench_rets = np.zeros(eff_days, dtype=np.float64)
@@ -287,17 +298,24 @@ def backtest_factor_matrix(
         valid_r = np.isfinite(r_vec) & (~panel.is_suspended[exec_day])
         bench_rets[t] = float(np.mean(r_vec[valid_r])) if np.any(valid_r) else 0.0
 
+        # Valuation return from exec_day open to exec_day+1 open (freezes on missing bar, realizes on resumption).
+        p_ent = causal_open[exec_day]
+        p_ext = causal_open[exec_day + 1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val_ret = np.where((p_ent > 0.0) & (p_ext > 0.0), p_ext / p_ent - 1.0, 0.0)
+        safe_r = np.where(np.isfinite(val_ret), val_ret, 0.0)
+
         should_rebal = (not has_ever_rebalanced) or (days_since_rebal >= rebal_period)
         if should_rebal:
             row = sig_used[t]
             m = np.isfinite(row) & universe_mask[t]
-            target = np.zeros(n_stocks, dtype=np.float64)
             if int(np.sum(m)) > 0:
+                target = np.zeros(n_stocks, dtype=np.float64)
                 has_ever_rebalanced = True
                 days_since_rebal = 0
                 idx_valid = np.where(m)[0]
                 k_eff = min(cfg.top_k_long_only, len(idx_valid))
-                # Deterministic descending rank (preserves legacy tie-breaking compatibility).
+                # Deterministic descending rank (stable tie-break by descending stock index).
                 order_desc = np.argsort(row[idx_valid], kind="stable")[::-1]
                 ranked_idx = idx_valid[order_desc]
 
@@ -317,6 +335,12 @@ def backtest_factor_matrix(
 
                 if chosen:
                     target[chosen] = 1.0 / float(len(chosen))
+            elif has_ever_rebalanced:
+                # All signals missing on a scheduled rebalance day: hold existing portfolio instead of panic-liquidating.
+                target = prev_lo.copy()
+                days_since_rebal = 0
+            else:
+                target = np.zeros(n_stocks, dtype=np.float64)
         else:
             # Holding day between scheduled rebalances: keep current drifted weights unchanged.
             target = prev_lo.copy()
@@ -330,6 +354,7 @@ def backtest_factor_matrix(
 
         desired_delta = target - prev_lo
         actual = prev_lo.copy()
+        cash_start = max(0.0, 1.0 - float(np.sum(prev_lo)))
 
         # Process sells first: blocked if suspended or open-auction limit-down!
         sell_mask = desired_delta < -1e-12
@@ -338,35 +363,32 @@ def backtest_factor_matrix(
         blocked_sells += int(np.sum(blocked_sell_mask))
         actual[allowed_sell_mask] = target[allowed_sell_mask]
 
+        sell_vol = float(np.sum(np.maximum(prev_lo - actual, 0.0)))
+        cash_after_sell = cash_start + sell_vol * (1.0 - sell_cost)
+
         # Process buys: blocked if suspended, ST/new-listing, or open-auction limit-up!
-        # Enforced uniformly for both new entrants and weight top-ups on already-held stocks.
+        # Fee-inclusive cash budget strictly enforces: sum(actual) + cash_after_trade + fees == 1.0.
         buy_mask = desired_delta > 1e-12
         blocked_buy_mask = buy_mask & (~can_buy)
         allowed_buy_mask = buy_mask & can_buy
         blocked_buys += int(np.sum(blocked_buy_mask))
 
-        # Scale allowed buys to respect available cash (strict weight + cash conservation: sum(actual) <= 1.0).
-        used_weight = float(np.sum(actual))
-        avail_cash = max(0.0, 1.0 - used_weight)
+        max_buy_notional = max(0.0, cash_after_sell / (1.0 + buy_cost))
         req_buy = float(np.sum(desired_delta[allowed_buy_mask]))
-        if req_buy > 1e-12 and avail_cash > 1e-12:
-            scale_buy = min(1.0, avail_cash / req_buy)
+        if req_buy > 1e-12 and max_buy_notional > 1e-12:
+            scale_buy = min(1.0, max_buy_notional / req_buy)
             actual[allowed_buy_mask] += desired_delta[allowed_buy_mask] * scale_buy
 
-        realized_delta = actual - prev_lo
-        buy_vol = float(np.sum(np.maximum(realized_delta, 0.0)))
-        sell_vol = float(np.sum(np.maximum(-realized_delta, 0.0)))
+        buy_vol = float(np.sum(np.maximum(actual - prev_lo, 0.0)))
         lo_turnovers[t] = buy_vol + sell_vol
-        cost = buy_vol * buy_cost + sell_vol * sell_cost
-        safe_r = np.where(np.isfinite(r_vec), r_vec, 0.0)
-        lo_rets[t] = float(np.dot(actual, safe_r)) - cost
+        cash_after_trade = max(0.0, cash_after_sell - buy_vol * (1.0 + buy_cost))
 
-        # Mark-to-market drift of holdings into the next opening session (conserves total weight <= 1.0).
-        cash_after = max(0.0, 1.0 - float(np.sum(actual)))
+        # Exact fee-inclusive NAV & mark-to-market drift: V_end == V_start + PnL - fees.
         stock_vals = actual * np.maximum(1.0 + safe_r, 0.0)
-        port_val = cash_after + float(np.sum(stock_vals))
-        if port_val > 1e-12:
-            prev_lo = stock_vals / port_val
+        v_end = cash_after_trade + float(np.sum(stock_vals))
+        lo_rets[t] = v_end - 1.0
+        if v_end > 1e-12:
+            prev_lo = stock_vals / v_end
         else:
             prev_lo = np.zeros(n_stocks, dtype=np.float64)
 

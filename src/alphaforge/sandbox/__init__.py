@@ -23,9 +23,11 @@ from alphaforge.sandbox.evidence import (
     hydrate_evidence_template,
 )
 from alphaforge.sandbox.panel import (
+    PANEL_SCHEMA_VERSION,
     MarketPanel,
     board_limit_pct,
     compute_causal_adj_factor,
+    compute_causal_dv_ttm,
     compute_causal_volume_ratio,
     estimate_causal_circ_mv,
     load_panel_from_sqlite,
@@ -66,6 +68,7 @@ __all__ = [
     "EvidenceItem",
     "FactorContribution",
     "MarketPanel",
+    "PANEL_SCHEMA_VERSION",
     "PoolFactor",
     "RecommendationResult",
     "RecommendedStock",
@@ -79,6 +82,7 @@ __all__ = [
     "build_recommendation_evidence",
     "build_scorecard_evidence",
     "compute_causal_adj_factor",
+    "compute_causal_dv_ttm",
     "compute_causal_volume_ratio",
     "counterfactual_reweight",
     "default_starter_pool",

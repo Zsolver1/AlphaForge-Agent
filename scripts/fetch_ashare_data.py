@@ -10,10 +10,12 @@ import numpy as np
 import pandas as pd
 
 from alphaforge.sandbox.panel import (
+    PANEL_SCHEMA_VERSION,
     MarketPanel,
     _build_tradability_masks,
     _compute_derived_fields,
     compute_causal_adj_factor,
+    compute_causal_dv_ttm,
     save_panel_npz,
 )
 
@@ -27,59 +29,18 @@ def _normalize_ipo_date(raw_date: str) -> str:
     clean = (raw_date or "").strip().replace("-", "").replace("/", "")
     if len(clean) == 8 and clean.isdigit():
         return clean
-    return "19900101"
+    return ""
 
 
-def _compute_causal_dv_ttm(
-    dates: np.ndarray,
-    symbols: np.ndarray,
-    raw_close: np.ndarray,
-    adj_factor: np.ndarray,
-    dividend_records: Optional[Mapping[str, Sequence[Tuple[str, float]]]],
-) -> np.ndarray:
-    """Compute strictly causal trailing-12-month cash dividend yield (%) from ex-dividend records.
-
-    For each day `t`, only ex-dividend events with `date[t] - 365d < ex_date <= date[t]` are summed,
-    split-adjusted causally via `adj_factor[pre_ex] / adj_factor[t]` and divided by `raw_close[t]`.
-    """
-    t_len, n_stocks = raw_close.shape
-    dv_ttm = np.full((t_len, n_stocks), np.nan, dtype=np.float64)
-    if not dividend_records or t_len == 0:
-        return dv_ttm
-
-    date_dt = pd.to_datetime(dates, format="%Y%m%d", errors="coerce").to_numpy(dtype="datetime64[D]")
-    for j, sym in enumerate(symbols):
-        recs = dividend_records.get(str(sym))
-        if recs is None:
-            continue
-        valid_close = np.isfinite(raw_close[:, j]) & (raw_close[:, j] > 0.0)
-        ttm_div = np.zeros(t_len, dtype=np.float64)
-        for ex_str, cash_ps in recs:
-            if not np.isfinite(cash_ps) or cash_ps <= 0.0:
-                continue
-            ex_clean = ex_str.strip().replace("-", "").replace("/", "")
-            if len(ex_clean) != 8 or not ex_clean.isdigit():
-                continue
-            ex_dt = pd.to_datetime(ex_clean, format="%Y%m%d", errors="coerce")
-            if pd.isna(ex_dt):
-                continue
-            ex_day = np.datetime64(ex_dt.date(), "D")
-            k = int(np.searchsorted(dates, ex_clean, side="left"))
-            if k >= t_len:
-                continue
-            pre_ex_af = float(adj_factor[k - 1, j]) if k > 0 else float(adj_factor[0, j])
-            if not np.isfinite(pre_ex_af) or pre_ex_af <= 0.0:
-                pre_ex_af = 1.0
-            delta_days = (date_dt - ex_day).astype("timedelta64[D]").astype(np.int64)
-            in_win = (delta_days >= 0) & (delta_days < 365)
-            if np.any(in_win):
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    scale = np.where(adj_factor[in_win, j] > 0.0, pre_ex_af / adj_factor[in_win, j], 1.0)
-                ttm_div[in_win] += float(cash_ps) * scale
-
-        with np.errstate(divide="ignore", invalid="ignore"):
-            dv_ttm[:, j] = np.where(valid_close, (ttm_div / raw_close[:, j]) * 100.0, np.nan)
-    return dv_ttm
+def _parse_float_or_zero(val: str) -> float:
+    text = (val or "").strip()
+    if not text:
+        return 0.0
+    try:
+        v = float(text)
+        return v if np.isfinite(v) else 0.0
+    except ValueError:
+        return 0.0
 
 
 def build_panel_from_baostock_frames(
@@ -89,10 +50,14 @@ def build_panel_from_baostock_frames(
     names_map: Mapping[str, str],
     ind_map: Mapping[str, str],
     ipo_map: Optional[Mapping[str, str]] = None,
-    dividend_records: Optional[Mapping[str, Sequence[Tuple[str, float]]]] = None,
+    dividend_records: Optional[Mapping[str, Sequence[Tuple[object, ...]]]] = None,
     metadata: Optional[Dict[str, str]] = None,
 ) -> MarketPanel:
-    """Assemble a PIT zero-lookahead MarketPanel from unadjusted BaoStock daily DataFrames."""
+    """Assemble a causal MarketPanel from unadjusted BaoStock daily DataFrames.
+
+    Note: When built from `query_hs300_stocks()` / `query_zz500_stocks()` without historical constituent
+    dates, `metadata["universe_policy"]` is tagged as `static_latest_constituents` (fixed-constituent sample).
+    """
     if not frames:
         raise RuntimeError("No A-share daily data returned from BaoStock.")
 
@@ -122,7 +87,17 @@ def build_panel_from_baostock_frames(
     vol = _piv("volume") / 100.0  # Convert shares -> lots (100 shares)
     amount = _piv("amount") / 1000.0  # Convert RMB -> thousand RMB
 
-    # Strictly causal HFQ adjustment factor derived from unadjusted close vs exchange preclose.
+    is_st_daily: Optional[np.ndarray] = None
+    if "isST" in df.columns:
+        st_mat = _piv("isST")
+        is_st_daily = np.isfinite(st_mat) & (st_mat > 0.5)
+
+    trade_status: Optional[np.ndarray] = None
+    if "tradestatus" in df.columns:
+        ts_mat = _piv("tradestatus")
+        trade_status = np.isfinite(ts_mat) & (ts_mat > 0.5)
+
+    # Strictly causal HFQ adjustment factor derived from consecutive unadjusted close vs exchange preclose.
     adj_factor = compute_causal_adj_factor(raw_close, raw_pre_close)
     adj_open = raw_open * adj_factor
     adj_high = raw_high * adj_factor
@@ -133,7 +108,7 @@ def build_panel_from_baostock_frames(
         raw_vwap = np.where((vol > 0.0) & (amount > 0.0), amount * 10.0 / vol, raw_close)
     adj_vwap = raw_vwap * adj_factor
 
-    dv_ttm = _compute_causal_dv_ttm(dates, sym_arr, raw_close, adj_factor, dividend_records)
+    dv_ttm = compute_causal_dv_ttm(dates, sym_arr, raw_close, dividend_records)
 
     fields: Dict[str, np.ndarray] = {
         "open": adj_open,
@@ -157,10 +132,11 @@ def build_panel_from_baostock_frames(
         "pb": _piv("pbMRQ"),
         "ps_ttm": _piv("psTTM"),
         "dv_ttm": dv_ttm,
+        # total_mv remains NaN because BaoStock daily bars do not include total share count;
+        # circ_mv is causally derived from volume*raw_close/turnover to activate log_mv cap neutralization.
         "total_mv": np.full((t_len, n_stocks), np.nan, dtype=np.float64),
         "circ_mv": np.full((t_len, n_stocks), np.nan, dtype=np.float64),
     }
-    # Causally fills returns, 5-day volume_ratio, circ_mv/total_mv (from vol/amount & turnover), and log_mv.
     _compute_derived_fields(fields)
 
     bs_lookup = {_bs_to_ts(k): k for k in codes}
@@ -183,7 +159,18 @@ def build_panel_from_baostock_frames(
         raw_close=raw_close,
         raw_pre_close=raw_pre_close,
         vol=vol,
+        is_st_daily=is_st_daily,
+        trade_status=trade_status,
     )
+    meta = {
+        "panel_schema_version": PANEL_SCHEMA_VERSION,
+        "tradability_policy": "open_auction_v2",
+        "price_adjustment_policy": "causal_hfq_v2",
+        "dividend_policy": "causal_ttm_events" if dividend_records is not None else "disabled",
+        "universe_policy": "static_latest_constituents",
+    }
+    if metadata:
+        meta.update(metadata)
     return MarketPanel(
         dates=dates,
         symbols=sym_arr,
@@ -198,7 +185,7 @@ def build_panel_from_baostock_frames(
         is_limit_up=masks["is_limit_up"],
         is_limit_down=masks["is_limit_down"],
         is_new_listing=masks["is_new_listing"],
-        metadata=dict(metadata or {}),
+        metadata=meta,
     )
 
 
@@ -255,13 +242,14 @@ def fetch_baostock_universe(
 
         start_year = int(start_date[:4])
         end_year = int(end_date[:4])
-        dividend_records: Optional[Dict[str, List[Tuple[str, float]]]] = {} if fetch_dividends else None
+        dividend_records: Optional[Dict[str, List[Tuple[str, float, float]]]] = {} if fetch_dividends else None
+        div_failed_stocks = 0
 
         frames: List[pd.DataFrame] = []
         for i, bs_code in enumerate(codes, start=1):
             r_k = bs.query_history_k_data_plus(
                 bs_code,
-                "date,code,open,high,low,close,preclose,volume,amount,turn,pctChg,peTTM,pbMRQ,psTTM,isST",
+                "date,code,open,high,low,close,preclose,volume,amount,turn,tradestatus,pctChg,peTTM,pbMRQ,psTTM,isST",
                 start_date=start_date,
                 end_date=end_date,
                 frequency="d",
@@ -276,34 +264,52 @@ def fetch_baostock_universe(
 
             if dividend_records is not None:
                 ts_code = _bs_to_ts(bs_code)
-                recs: List[Tuple[str, float]] = []
+                recs: List[Tuple[str, float, float]] = []
+                had_error = False
                 for yr in range(start_year - 1, end_year + 1):
                     r_d = bs.query_dividend_data(code=bs_code, year=str(yr), yearType="operate")
                     if r_d.error_code != "0":
-                        continue
-                    op_idx = r_d.fields.index("dividOperateDate") if "dividOperateDate" in r_d.fields else -1
+                        had_error = True
+                        break
+                    fields_d = list(r_d.fields)
+                    op_idx = fields_d.index("dividOperateDate") if "dividOperateDate" in fields_d else -1
                     cash_idx = (
-                        r_d.fields.index("dividCashPsBeforeTax")
-                        if "dividCashPsBeforeTax" in r_d.fields
-                        else -1
+                        fields_d.index("dividCashPsBeforeTax") if "dividCashPsBeforeTax" in fields_d else -1
+                    )
+                    stk_idx = fields_d.index("dividStocksPs") if "dividStocksPs" in fields_d else -1
+                    res_idx = (
+                        fields_d.index("dividReserveToStockPs") if "dividReserveToStockPs" in fields_d else -1
                     )
                     if op_idx < 0 or cash_idx < 0:
-                        continue
+                        had_error = True
+                        break
                     while r_d.next():
                         dr = r_d.get_row_data()
-                        if len(dr) > max(op_idx, cash_idx) and dr[op_idx] and dr[cash_idx]:
-                            try:
-                                cash_val = float(dr[cash_idx])
-                            except ValueError:
-                                continue
-                            if cash_val > 0.0:
-                                recs.append((dr[op_idx], cash_val))
-                dividend_records[ts_code] = recs
+                        if len(dr) <= max(op_idx, cash_idx) or not dr[op_idx]:
+                            continue
+                        cash_val = _parse_float_or_zero(dr[cash_idx])
+                        stk_ps = _parse_float_or_zero(dr[stk_idx]) if stk_idx >= 0 and len(dr) > stk_idx else 0.0
+                        res_ps = _parse_float_or_zero(dr[res_idx]) if res_idx >= 0 and len(dr) > res_idx else 0.0
+                        share_mult = 1.0 + max(0.0, stk_ps) + max(0.0, res_ps)
+                        if cash_val > 0.0 or share_mult > 1.0:
+                            recs.append((dr[op_idx], cash_val, share_mult))
+                if had_error:
+                    # Leave stock out of dividend_records so dv_ttm stays NaN (unknown) instead of fake 0.0.
+                    div_failed_stocks += 1
+                else:
+                    dividend_records[ts_code] = recs
 
             if i % 50 == 0 or i == len(codes):
                 print(f"[BaoStock] fetched {i}/{len(codes)} stocks...", flush=True)
     finally:
         bs.logout()
+
+    if fetch_dividends:
+        print(
+            f"[BaoStock] dividend events coverage: {len(dividend_records or {})}/{len(codes)} ok, "
+            f"{div_failed_stocks} failed (marked NaN).",
+            flush=True,
+        )
 
     panel = build_panel_from_baostock_frames(
         frames,
@@ -325,10 +331,10 @@ def main() -> None:
     parser.add_argument("--out", default="data/processed/ashare_csi300.npz")
     parser.add_argument("--limit", type=int, default=0, help="Optional stock cap for quick smoke download.")
     parser.add_argument(
-        "--with-dividends",
+        "--dividends",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Fetch BaoStock cash dividend history to populate causal dv_ttm (use --no-with-dividends to skip).",
+        help="Fetch BaoStock corporate-action dividend/split history for causal dv_ttm (use --no-dividends to skip).",
     )
     args = parser.parse_args()
     saved = fetch_baostock_universe(
@@ -337,7 +343,7 @@ def main() -> None:
         args.end,
         Path(args.out),
         limit=args.limit,
-        fetch_dividends=bool(args.with_dividends),
+        fetch_dividends=bool(args.dividends),
     )
     print(f"Saved snapshot: {saved}")
 

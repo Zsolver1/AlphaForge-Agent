@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+
+PANEL_SCHEMA_VERSION = "2"
 
 
 def normalize_ts_code(code: str) -> str:
@@ -164,12 +167,22 @@ def _build_tradability_masks(
     raw_pre_close: np.ndarray,
     vol: np.ndarray,
     min_listing_days: int = 60,
+    is_st_daily: Optional[np.ndarray] = None,
+    trade_status: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     t_len, n_stocks = raw_close.shape
-    is_st = np.array(
+    is_st_static = np.array(
         [("ST" in str(nm).upper()) or ("退" in str(nm)) for nm in names],
         dtype=bool,
     )
+    if is_st_daily is not None:
+        is_st_mat = is_st_static[None, :] | np.asarray(is_st_daily, dtype=bool)
+        is_st = is_st_static | (is_st_mat[-1] if t_len > 0 else False)
+    else:
+        is_st_mat = np.broadcast_to(is_st_static[None, :], (t_len, n_stocks))
+        is_st = is_st_static
+
+    # End-of-day suspension / invalid-bar indicator.
     is_suspended = (
         np.isnan(raw_close)
         | np.isnan(raw_open)
@@ -178,6 +191,14 @@ def _build_tradability_masks(
         | (raw_close <= 0.0)
         | (raw_open <= 0.0)
     )
+    if trade_status is not None:
+        ts_open = np.asarray(trade_status, dtype=bool)
+        is_suspended = is_suspended | (~ts_open)
+        # Strictly causal 09:30 open availability: uses pre-market trade_status + raw_open only (never raw_close/vol).
+        open_unavailable = (~ts_open) | np.isnan(raw_open) | (raw_open <= 0.0)
+    else:
+        # Daily-bar fallback without explicit pre-market tradestatus: still never reads 15:00 raw_close.
+        open_unavailable = np.isnan(raw_open) | (raw_open <= 0.0) | np.isnan(vol) | (vol <= 0.0)
 
     # Approximate calendar-day age check without lookahead.
     date_dt = pd.to_datetime(dates, format="%Y%m%d", errors="coerce").to_numpy(dtype="datetime64[D]")
@@ -188,39 +209,43 @@ def _build_tradability_masks(
         age_days = (date_dt[:, None] - list_dt[None, valid_list]).astype("timedelta64[D]").astype(np.int64)
         is_new_listing[:, valid_list] = age_days < int(min_listing_days)
 
-    limits = np.array(
-        [board_limit_pct(str(sym), bool(st)) for sym, st in zip(symbols, is_st)],
+    # Compute per-(t, i) board limit pct using point-in-time daily ST status when available.
+    base_limits = np.array(
+        [board_limit_pct(str(sym), False) for sym in symbols],
         dtype=np.float64,
     )[None, :]
+    st_limits = np.array(
+        [board_limit_pct(str(sym), True) for sym in symbols],
+        dtype=np.float64,
+    )[None, :]
+    limits = np.where(is_st_mat, st_limits, base_limits)
 
     valid_pre = np.isfinite(raw_pre_close) & (raw_pre_close > 0.0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        close_ret = np.where(valid_pre, raw_close / raw_pre_close - 1.0, np.nan)
-        open_ret = np.where(valid_pre, raw_open / raw_pre_close - 1.0, np.nan)
+    # Exact 0.01 RMB exchange half-up tick rounding for A-share limit prices (also supports unrounded synthetic floats).
+    exact_up = np.where(valid_pre, raw_pre_close * (1.0 + limits), np.nan)
+    exact_down = np.where(valid_pre, raw_pre_close * (1.0 - limits), np.nan)
+    tick_up = np.where(valid_pre, np.floor(exact_up * 100.0 + 0.5 + 1e-9) / 100.0, np.nan)
+    tick_down = np.where(valid_pre, np.floor(exact_down * 100.0 + 0.5 + 1e-9) / 100.0, np.nan)
+    thresh_up = np.minimum(tick_up, exact_up) - 1e-4
+    thresh_down = np.maximum(tick_down, exact_down) + 1e-4
 
-    # Tolerance covers 0.01 RMB A-share price tick rounding (especially for low-priced stocks < 2.5 RMB).
-    tick_tol = np.where(
-        valid_pre,
-        np.maximum(0.002, 0.005 / np.maximum(raw_pre_close, 1.0)),
-        0.002,
-    )
     # Strictly causal 09:30 call-auction limit checks: depend ONLY on execution-day raw_open vs raw_pre_close.
     # Never use 15:00 raw_close to retroactively block a 09:30 open order (eliminates intraday lookahead bias).
-    open_limit_up = np.isfinite(open_ret) & (open_ret >= limits - tick_tol)
-    open_limit_down = np.isfinite(open_ret) & (open_ret <= -limits + tick_tol)
+    open_limit_up = valid_pre & np.isfinite(raw_open) & (raw_open >= thresh_up)
+    open_limit_down = valid_pre & np.isfinite(raw_open) & (raw_open <= thresh_down)
 
     # Full-day close/open limit flags preserved for end-of-day risk badges (e.g. scorer as_of_date close).
     close_limit_up = (
-        np.isfinite(close_ret) & (close_ret >= limits - tick_tol) & (raw_close >= raw_high - 1e-6)
+        valid_pre & np.isfinite(raw_close) & (raw_close >= thresh_up) & (raw_close >= raw_high - 1e-6)
     )
     close_limit_down = (
-        np.isfinite(close_ret) & (close_ret <= -limits + tick_tol) & (raw_close <= raw_low + 1e-6)
+        valid_pre & np.isfinite(raw_close) & (raw_close <= thresh_down) & (raw_close <= raw_low + 1e-6)
     )
     is_limit_up = close_limit_up | open_limit_up
     is_limit_down = close_limit_down | open_limit_down
 
-    tradable_buy = (~is_suspended) & (~is_st[None, :]) & (~is_new_listing) & (~open_limit_up)
-    tradable_sell = (~is_suspended) & (~open_limit_down)
+    tradable_buy = (~open_unavailable) & (~is_st_mat) & (~is_new_listing) & (~open_limit_up)
+    tradable_sell = (~open_unavailable) & (~open_limit_down)
 
     return {
         "is_st": is_st,
@@ -240,10 +265,11 @@ def compute_causal_adj_factor(
     init_adj_factor: Optional[np.ndarray] = None,
     init_prev_close: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Build strictly causal backward-adjusted (HFQ) factor from unadjusted close vs exchange pre_close.
+    """Build strictly causal backward-adjusted (HFQ) factor from consecutive unadjusted close vs pre_close.
 
-    On any ex-dividend/split day t, `prev_valid_raw_close / raw_pre_close[t]` captures the exact
-    corporate-action adjustment ratio using only information available at day t open (zero lookahead).
+    On consecutive trading bars, `raw_close[t-1] / raw_pre_close[t]` captures the exact ex-dividend/split
+    adjustment ratio using only information available at day t open (zero lookahead). Missing bars break
+    the previous-close chain so data gaps are never misclassified as corporate actions.
     """
     t_len, n_stocks = raw_close.shape
     out = np.ones((t_len, n_stocks), dtype=np.float64)
@@ -275,24 +301,113 @@ def compute_causal_adj_factor(
         out[t] = cur_af
         close_t = raw_close[t]
         has_close = np.isfinite(close_t) & (close_t > 0.0)
-        # If an ex-dividend day is suspended (missing close), advance prev_close to pre_t so we never double-count.
-        prev_close = np.where(has_close, close_t, np.where(is_ex, pre_t, prev_close))
+        # Missing bar resets prev_close to NaN so data gaps cannot trigger spurious adjustments on later days.
+        prev_close = np.where(has_close, close_t, np.nan)
 
     return out
 
 
+def compute_causal_dv_ttm(
+    dates: np.ndarray,
+    symbols: np.ndarray,
+    raw_close: np.ndarray,
+    dividend_records: Optional[Mapping[str, Sequence[Tuple[object, ...]]]],
+) -> np.ndarray:
+    """Compute strictly causal trailing-12-month cash dividend yield (%) from corporate action events.
+
+    Each event record is `(ex_date, cash_ps)` or `(ex_date, cash_ps, share_mult)`, where:
+      - `cash_ps`: pre-tax cash dividend per pre-ex share (RMB),
+      - `share_mult`: `1.0 + stock_dividend_ps + reserve_to_stock_ps` (share count multiplier >= 1.0).
+
+    Pure cash dividends leave `share_mult == 1.0` (never scaled by price `adj_factor`), while stock splits /
+    bonus shares causally scale prior per-share dividends via `pre_ex_share_cum / share_cum[t]`.
+    Stocks omitted from `dividend_records` (or mapped to `None`) remain `NaN` (unknown).
+    """
+    t_len, n_stocks = raw_close.shape
+    dv_ttm = np.full((t_len, n_stocks), np.nan, dtype=np.float64)
+    if not dividend_records or t_len == 0:
+        return dv_ttm
+
+    date_dt = pd.to_datetime(dates, format="%Y%m%d", errors="coerce").to_numpy(dtype="datetime64[D]")
+    for j, sym in enumerate(symbols):
+        recs = dividend_records.get(str(sym))
+        if recs is None:
+            continue
+        valid_close = np.isfinite(raw_close[:, j]) & (raw_close[:, j] > 0.0)
+
+        # Parse and sort corporate actions causally by ex-date to build cumulative share multiplier.
+        parsed: List[Tuple[str, np.datetime64, float, float]] = []
+        for rec in recs:
+            if len(rec) < 2:
+                continue
+            ex_str = str(rec[0]).strip().replace("-", "").replace("/", "")
+            if len(ex_str) != 8 or not ex_str.isdigit():
+                continue
+            ex_dt = pd.to_datetime(ex_str, format="%Y%m%d", errors="coerce")
+            if pd.isna(ex_dt):
+                continue
+            try:
+                cash_ps = float(rec[1])
+                share_mult = float(rec[2]) if len(rec) >= 3 and rec[2] is not None else 1.0
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(cash_ps) or cash_ps < 0.0:
+                cash_ps = 0.0
+            if not np.isfinite(share_mult) or share_mult <= 0.0:
+                share_mult = 1.0
+            parsed.append((ex_str, np.datetime64(ex_dt.date(), "D"), cash_ps, share_mult))
+
+        # Cumulative share multiplier on each trading day t (strictly causal: applies on/after ex_date).
+        share_cum = np.ones(t_len, dtype=np.float64)
+        for _ex_str, ex_day, _cash, sm in sorted(parsed, key=lambda x: x[0]):
+            if sm != 1.0:
+                share_cum = np.where(date_dt >= ex_day, share_cum * sm, share_cum)
+
+        ttm_div = np.zeros(t_len, dtype=np.float64)
+        for ex_str, ex_day, cash_ps, sm in parsed:
+            if cash_ps <= 0.0:
+                continue
+            k = int(np.searchsorted(dates, ex_str, side="left"))
+            if k >= t_len:
+                continue
+            # Cash dividend is declared per PRE-ex share; before this event's split, cumulative mult is share_cum[k-1]
+            # (or share_cum[0] / sm if the event occurred on dates[0] itself).
+            if k > 0:
+                pre_ex_share = float(share_cum[k - 1])
+            elif date_dt[0] == ex_day and sm != 1.0:
+                pre_ex_share = float(share_cum[0]) / sm
+            else:
+                pre_ex_share = float(share_cum[0])
+
+            delta_days = (date_dt - ex_day).astype("timedelta64[D]").astype(np.int64)
+            in_win = (delta_days >= 0) & (delta_days < 365)
+            if np.any(in_win):
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    scale = np.where(share_cum[in_win] > 0.0, pre_ex_share / share_cum[in_win], 1.0)
+                ttm_div[in_win] += cash_ps * scale
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dv_ttm[:, j] = np.where(valid_close, (ttm_div / raw_close[:, j]) * 100.0, np.nan)
+    return dv_ttm
+
+
 def compute_causal_volume_ratio(volume: np.ndarray, window: int = 5) -> np.ndarray:
-    """Compute strictly causal A-share volume ratio: volume[t] / mean(prior `window` active days)."""
-    pos_vol = np.where(np.isfinite(volume) & (volume > 0.0), volume, np.nan)
-    prior_mean = (
-        pd.DataFrame(pos_vol)
-        .shift(1)
-        .rolling(window=max(1, int(window)), min_periods=1)
-        .mean()
-        .to_numpy(dtype=np.float64)
-    )
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return np.where((pos_vol > 0.0) & (prior_mean > 0.0), pos_vol / prior_mean, np.nan)
+    """Compute strictly causal A-share volume ratio: volume[t] / mean(prior `window` active trading days)."""
+    t_len, n_stocks = volume.shape
+    out = np.full((t_len, n_stocks), np.nan, dtype=np.float64)
+    w = max(1, int(window))
+    for j in range(n_stocks):
+        col = volume[:, j]
+        hist: List[float] = []
+        for t in range(t_len):
+            v = float(col[t])
+            if np.isfinite(v) and v > 0.0:
+                if hist:
+                    denom = float(np.mean(hist[-w:]))
+                    if denom > 0.0:
+                        out[t, j] = v / denom
+                hist.append(v)
+    return out
 
 
 def estimate_causal_circ_mv(
@@ -352,18 +467,16 @@ def _compute_derived_fields(fields: Dict[str, np.ndarray]) -> None:
     with np.errstate(divide="ignore", invalid="ignore"):
         fields["returns"] = np.where(prev_close > 0.0, close / prev_close - 1.0, np.nan)
 
-    # Causally backfill missing 5-day volume_ratio when volume is available.
+    # Causally backfill missing/non-positive 5-day volume_ratio using unified validity mask (zero lookahead).
     vol = fields.get("volume")
     if vol is not None:
         vr_existing = fields.get("volume_ratio")
-        if vr_existing is None or not np.all(np.isfinite(vr_existing)):
+        valid_vr = None if vr_existing is None else (np.isfinite(vr_existing) & (vr_existing > 0.0))
+        if valid_vr is None or not np.all(valid_vr):
             vr_est = compute_causal_volume_ratio(vol, window=5)
-            if vr_existing is None:
-                fields["volume_ratio"] = vr_est
-            else:
-                fields["volume_ratio"] = np.where(np.isfinite(vr_existing), vr_existing, vr_est)
+            fields["volume_ratio"] = vr_est if valid_vr is None else np.where(valid_vr, vr_existing, vr_est)
 
-    # Causally backfill missing circ_mv / total_mv from volume/amount & turnover so log_mv works.
+    # Causally backfill missing/non-positive circ_mv using unified validity mask so future NaNs never alter past values.
     raw_close = fields.get("raw_close", close)
     amount = fields.get("amount")
     turnover = fields.get("turnover")
@@ -371,41 +484,42 @@ def _compute_derived_fields(fields: Dict[str, np.ndarray]) -> None:
         turnover = fields.get("turnover_free")
 
     circ_mv = fields.get("circ_mv")
+    valid_circ = None if circ_mv is None else (np.isfinite(circ_mv) & (circ_mv > 0.0))
     if (
-        (circ_mv is None or not np.all(np.isfinite(circ_mv)))
+        (valid_circ is None or not np.all(valid_circ))
         and vol is not None
         and amount is not None
         and turnover is not None
     ):
         circ_est = estimate_causal_circ_mv(raw_close, vol, amount, turnover)
-        if circ_mv is None:
-            circ_mv = circ_est
-        else:
-            circ_mv = np.where(np.isfinite(circ_mv) & (circ_mv > 0.0), circ_mv, circ_est)
+        circ_mv = circ_est if valid_circ is None else np.where(valid_circ, circ_mv, circ_est)
         fields["circ_mv"] = circ_mv
 
     if circ_mv is not None:
         total_mv = fields.get("total_mv")
-        if total_mv is None:
-            fields["total_mv"] = circ_mv.copy()
-        elif not np.all(np.isfinite(total_mv)):
-            # Preserve any causal total_mv / circ_mv ratio where known; fallback to 1.0 * circ_mv.
-            t_len, n_stocks = circ_mv.shape
-            filled_tot = total_mv.copy()
-            last_ratio = np.ones(n_stocks, dtype=np.float64)
-            for t in range(t_len):
-                c_t = circ_mv[t]
-                tot_t = filled_tot[t]
-                both = np.isfinite(tot_t) & (tot_t > 0.0) & np.isfinite(c_t) & (c_t > 0.0)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    last_ratio = np.where(both, tot_t / c_t, last_ratio)
-                miss = (~np.isfinite(tot_t) | (tot_t <= 0.0)) & np.isfinite(c_t) & (c_t > 0.0)
-                if np.any(miss):
-                    filled_tot[t] = np.where(miss, c_t * last_ratio, tot_t)
-            fields["total_mv"] = filled_tot
+        if total_mv is not None:
+            # Only fill gaps in total_mv when an earlier causal total_mv / circ_mv ratio was actually observed;
+            # never fabricate total_mv by silently copying circ_mv when total share count is unavailable.
+            valid_tot = np.isfinite(total_mv) & (total_mv > 0.0)
+            if np.any(valid_tot) and not np.all(valid_tot):
+                t_len, n_stocks = circ_mv.shape
+                filled_tot = total_mv.copy()
+                last_ratio = np.full(n_stocks, np.nan, dtype=np.float64)
+                for t in range(t_len):
+                    c_t = circ_mv[t]
+                    tot_t = filled_tot[t]
+                    c_ok = np.isfinite(c_t) & (c_t > 0.0)
+                    tot_ok = np.isfinite(tot_t) & (tot_t > 0.0)
+                    both = tot_ok & c_ok
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        last_ratio = np.where(both, tot_t / c_t, last_ratio)
+                    can_fill = (~tot_ok) & c_ok & np.isfinite(last_ratio) & (last_ratio > 0.0)
+                    if np.any(can_fill):
+                        filled_tot[t] = np.where(can_fill, c_t * last_ratio, tot_t)
+                fields["total_mv"] = filled_tot
 
         with np.errstate(divide="ignore", invalid="ignore"):
-            fields["log_mv"] = np.where(circ_mv > 0.0, np.log(circ_mv), np.nan)
+            fields["log_mv"] = np.where(np.isfinite(circ_mv) & (circ_mv > 0.0), np.log(circ_mv), np.nan)
     else:
         fields["log_mv"] = np.full_like(close, np.nan)
 
@@ -764,9 +878,13 @@ def make_synthetic_panel(
 
 
 def save_panel_npz(panel: MarketPanel, path: str | Path) -> Path:
-    """Persist a MarketPanel to a fast compressed .npz snapshot (loads in ~0.1s)."""
+    """Persist a MarketPanel to a fast compressed .npz snapshot (loads in ~0.1s) with schema metadata."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = dict(panel.metadata)
+    meta.setdefault("panel_schema_version", PANEL_SCHEMA_VERSION)
+    meta.setdefault("tradability_policy", "open_auction_v2")
+    meta.setdefault("price_adjustment_policy", "causal_hfq_v2")
     payload: Dict[str, np.ndarray] = {
         "__dates__": np.asarray(panel.dates, dtype=str),
         "__symbols__": np.asarray(panel.symbols, dtype=str),
@@ -780,6 +898,7 @@ def save_panel_npz(panel: MarketPanel, path: str | Path) -> Path:
         "__is_limit_up__": panel.is_limit_up.astype(bool),
         "__is_limit_down__": panel.is_limit_down.astype(bool),
         "__is_new_listing__": panel.is_new_listing.astype(bool),
+        "__metadata_json__": np.asarray(json.dumps(meta, ensure_ascii=False, sort_keys=True), dtype=str),
     }
     for k, arr in panel.fields.items():
         payload[f"field__{k}"] = arr.astype(np.float32)
@@ -788,7 +907,7 @@ def save_panel_npz(panel: MarketPanel, path: str | Path) -> Path:
 
 
 def load_panel_npz(path: str | Path) -> MarketPanel:
-    """Load a MarketPanel saved with `save_panel_npz`."""
+    """Load a MarketPanel saved with `save_panel_npz`, preserving schema metadata and flagging legacy v1 snapshots."""
     in_path = Path(path)
     if not in_path.exists():
         raise FileNotFoundError(f"MarketPanel snapshot not found: {in_path}")
@@ -798,6 +917,23 @@ def load_panel_npz(path: str | Path) -> MarketPanel:
             for k in data.files
             if k.startswith("field__")
         }
+        if "__metadata_json__" in data.files:
+            try:
+                loaded_meta = json.loads(str(data["__metadata_json__"].item()))
+                meta = {str(k): str(v) for k, v in loaded_meta.items()}
+            except (ValueError, TypeError):
+                meta = {}
+        else:
+            meta = {
+                "panel_schema_version": "1",
+                "legacy_snapshot_warning": (
+                    "Snapshot predates schema v2 (causal HFQ & open-auction masks); "
+                    "rebuild via scripts/fetch_ashare_data.py."
+                ),
+            }
+        meta.setdefault("source", str(in_path))
+        meta["path"] = str(in_path)
+        meta["format"] = "npz"
         return MarketPanel(
             dates=data["__dates__"].astype(object),
             symbols=data["__symbols__"].astype(object),
@@ -812,7 +948,7 @@ def load_panel_npz(path: str | Path) -> MarketPanel:
             is_limit_up=data["__is_limit_up__"].astype(bool),
             is_limit_down=data["__is_limit_down__"].astype(bool),
             is_new_listing=data["__is_new_listing__"].astype(bool),
-            metadata={"source": str(in_path), "format": "npz"},
+            metadata=meta,
         )
 
 

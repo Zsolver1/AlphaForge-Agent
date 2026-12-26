@@ -10,13 +10,19 @@ import pandas as pd
 import pytest
 
 from alphaforge.sandbox import (
+    PANEL_SCHEMA_VERSION,
     BacktestConfig,
     MarketPanel,
     backtest_expression,
     backtest_factor_matrix,
+    compute_causal_adj_factor,
+    compute_causal_dv_ttm,
+    compute_causal_volume_ratio,
     evaluate_expression,
+    load_panel_npz,
     make_synthetic_panel,
     neutralize_cross_section,
+    save_panel_npz,
     score_stock,
 )
 from alphaforge.sandbox.panel import _build_tradability_masks, _compute_derived_fields
@@ -214,9 +220,9 @@ def test_baostock_builder_restores_circ_mv_and_activates_cap_neutralization() ->
         dividend_records=div_records,
     )
 
-    # 1. Verify exact circ_mv (10,000 RMB) and non-NaN log_mv restoration.
+    # 1. Verify exact circ_mv (10,000 RMB) and non-NaN log_mv restoration, while honest total_mv remains NaN.
     assert np.all(np.isfinite(panel.fields["circ_mv"]))
-    assert np.all(np.isfinite(panel.fields["total_mv"]))
+    assert np.all(np.isnan(panel.fields["total_mv"])), "BaoStock has no total share count; must not fake total_mv."
     assert np.all(np.isfinite(panel.fields["log_mv"]))
     expected_circ_day5 = (true_float_shares * panel.fields["raw_close"][5]) / 10000.0
     np.testing.assert_allclose(panel.fields["circ_mv"][5], expected_circ_day5, rtol=1e-5)
@@ -364,9 +370,12 @@ def test_open_auction_tradability_eliminates_intraday_close_lookahead() -> None:
     )
     assert bt_flat.blocked_buys == 0
     assert bt_flat.long_only_daily_returns is not None
-    expected_ret_day24 = (raw_open[exec_day + 1, 0] / raw_open[exec_day, 0] - 1.0) - 0.0020
+    # Exact fee-inclusive formula: sell 100% prior holding (15bps) -> buy stock 0 (5bps) -> earn open-to-open return.
+    expected_ret_day24 = (
+        ((1.0 - 0.0015) / (1.0 + 0.0005)) * (raw_open[exec_day + 1, 0] / raw_open[exec_day, 0]) - 1.0
+    )
     assert bt_flat.long_only_daily_returns[exec_day - 1] > 0.08
-    assert np.isclose(bt_flat.long_only_daily_returns[exec_day - 1], expected_ret_day24, atol=1e-4)
+    assert np.isclose(bt_flat.long_only_daily_returns[exec_day - 1], expected_ret_day24, atol=1e-12)
 
     # Signal day 24 targets ONLY stock 1 (one-word limit-up open) -> must be blocked on day 25!
     sig_one_word = np.zeros((test_panel.n_days, test_panel.n_stocks), dtype=np.float64)
@@ -536,3 +545,253 @@ def test_buffered_swing_long_only_turnover_lock_and_conservation() -> None:
         backtest_factor_matrix(sig, clean_panel, config=BacktestConfig(hold_buffer_ratio=-0.2))
     with pytest.raises(ValueError, match="top_k_long_only"):
         backtest_factor_matrix(sig, clean_panel, config=BacktestConfig(top_k_long_only=0))
+
+
+def test_audit_regressions_pit_corporate_actions_ticks_and_fee_ledger(tmp_path: Path) -> None:
+    """Deterministic regression suite covering every P1/P2 audit counterexample."""
+    # 1. P1-01: Future NaN in circ_mv MUST NOT mutate historical day-0 circ_mv/log_mv when day-0 was 0.
+    base_fields = {
+        "close": np.full((5, 2), 10.0),
+        "raw_close": np.full((5, 2), 10.0),
+        "volume": np.full((5, 2), 100.0),
+        "amount": np.full((5, 2), 100.0),
+        "turnover": np.full((5, 2), 2.0),
+        "circ_mv": np.array([[0.0, 500.0], [500.0, 500.0], [500.0, 500.0], [500.0, 500.0], [500.0, 500.0]]),
+        "total_mv": np.full((5, 2), np.nan),
+    }
+    pois_fields = {k: v.copy() for k, v in base_fields.items()}
+    pois_fields["circ_mv"][4, 0] = np.nan
+    _compute_derived_fields(base_fields)
+    _compute_derived_fields(pois_fields)
+    np.testing.assert_allclose(base_fields["circ_mv"][:4], pois_fields["circ_mv"][:4], atol=0.0, equal_nan=True)
+    np.testing.assert_allclose(base_fields["log_mv"][:4], pois_fields["log_mv"][:4], atol=0.0, equal_nan=True)
+
+    # 2. P1-02 + P2-02 + P1-07: Open tradability independent of raw_close, exact 0.01 tick limits, dynamic daily isST.
+    dates = np.array(["20240102", "20240103", "20240104"], dtype=object)
+    syms = np.array(["600000.SH", "600001.SH"], dtype=object)
+    names = np.array(["测试A", "测试B"], dtype=object)
+    lists = np.array(["20150101", "20150101"], dtype=object)
+    raw_pre = np.full((3, 2), 10.0)
+    raw_open = np.array([[10.99, 9.01], [11.00, 9.00], [10.00, 10.00]])
+    raw_close_ok = np.array([[10.50, 9.50], [11.00, 9.00], [10.00, 10.00]])
+    raw_close_nan = raw_close_ok.copy()
+    raw_close_nan[0, 0] = np.nan
+    vol = np.full((3, 2), 1000.0)
+    is_st_daily = np.array([[False, False], [False, False], [True, False]])
+    ts_mat = np.ones((3, 2), dtype=bool)
+
+    m_ok = _build_tradability_masks(
+        dates, syms, names, lists, raw_open, raw_open, raw_open, raw_close_ok, raw_pre, vol,
+        is_st_daily=is_st_daily, trade_status=ts_mat,
+    )
+    m_nan = _build_tradability_masks(
+        dates, syms, names, lists, raw_open, raw_open, raw_open, raw_close_nan, raw_pre, vol,
+        is_st_daily=is_st_daily, trade_status=ts_mat,
+    )
+    # 10.99 is NOT limit-up and 9.01 is NOT limit-down; 11.00 IS limit-up and 9.00 IS limit-down.
+    assert bool(m_ok["tradable_buy"][0, 0]) and bool(m_ok["tradable_sell"][0, 1])
+    assert not bool(m_ok["tradable_buy"][1, 0]) and not bool(m_ok["tradable_sell"][1, 1])
+    # Mutating raw_close[0, 0] to NaN MUST NOT change open tradability masks.
+    assert bool(m_nan["tradable_buy"][0, 0]) == bool(m_ok["tradable_buy"][0, 0])
+    assert bool(m_nan["tradable_sell"][0, 0]) == bool(m_ok["tradable_sell"][0, 0])
+    # Dynamic daily ST on day 2 blocks stock 0 only on day 2.
+    assert not bool(m_ok["tradable_buy"][2, 0]) and bool(m_ok["tradable_buy"][2, 1])
+
+    # 3. P1-03: Pure cash dividend vs cash+split dividend yield exactness & expiration.
+    d_div = np.array(["20240102", "20240103", "20250105"], dtype=object)
+    s_div = np.array(["600000.SH", "600001.SH", "600002.SH"], dtype=object)
+    rc_div = np.array([[10.0, 10.0, 10.0], [9.0, 4.5, 10.0], [9.0, 4.5, 10.0]])
+    # Stock 0: pure cash 1 RMB on 20240103 -> 1/9 = 11.1111% (not 10%!), expires by 20250105 (>365d) -> 0%.
+    # Stock 1: 1 RMB cash + 10-for-10 split (share_mult=2.0) on 20240103 -> (1/2)/4.5 = 11.1111%.
+    # Stock 2: omitted (query failure) -> stays NaN.
+    dv = compute_causal_dv_ttm(
+        d_div,
+        s_div,
+        rc_div,
+        dividend_records={
+            "600000.SH": [("2024-01-03", 1.0, 1.0)],
+            "600001.SH": [("2024-01-03", 1.0, 2.0)],
+        },
+    )
+    assert np.isclose(dv[0, 0], 0.0, atol=1e-12)
+    assert np.isclose(dv[1, 0], 100.0 / 9.0, atol=1e-8)
+    assert np.isclose(dv[2, 0], 0.0, atol=1e-12)
+    assert np.isclose(dv[1, 1], 100.0 / 9.0, atol=1e-8)
+    assert np.all(np.isnan(dv[:, 2]))
+
+    # 4. P1-04: Data gap [10, NaN, 11] MUST NOT fabricate an ex-dividend adj_factor.
+    af_gap = compute_causal_adj_factor(
+        np.array([[10.0], [np.nan], [11.0]]),
+        np.array([[10.0], [10.0], [11.0]]),
+    )
+    np.testing.assert_allclose(af_gap[:, 0], [1.0, 1.0, 1.0], atol=1e-12)
+
+    # 5. P2-03: Volume ratio after 5 consecutive zero-volume suspended days still uses prior active days.
+    vol_susp = np.array([[100.0], [200.0], [0.0], [0.0], [0.0], [0.0], [0.0], [300.0]])
+    vr_susp = compute_causal_volume_ratio(vol_susp, window=5)
+    assert np.isclose(vr_susp[7, 0], 300.0 / 150.0, atol=1e-12)
+
+    # 6. P1-05 + P1-08 + P1-09 + P2-07: Fee-inclusive cash ledger, suspension resumption PnL,
+    #    no LS exit-open lookahead, and all-NaN rebalance day holds existing portfolio.
+    p = make_synthetic_panel(n_days=12, n_stocks=6, seed=11, plant_reversal_signal=False)
+    for k in ("open", "high", "low", "close", "vwap", "raw_open", "raw_high", "raw_low", "raw_close", "raw_pre_close"):
+        p.fields[k][:] = 10.0
+    p.fields["volume"][:] = 1e5
+    # Plant a suspension/missing-open gap on stock 0 at day 2, resuming at 9.10 (-9%) on day 3.
+    p.fields["open"][2, 0] = np.nan
+    p.fields["raw_open"][2, 0] = np.nan
+    p.fields["open"][3:, 0] = 9.10
+    p.fields["raw_open"][3:, 0] = 9.10
+    p.fields["close"][3:, 0] = 9.10
+    p.fields["raw_close"][3:, 0] = 9.10
+    names6 = np.array([f"净股{i}" for i in range(6)], dtype=object)
+    lists6 = np.array(["20150101"] * 6, dtype=object)
+    m6 = _build_tradability_masks(
+        p.dates, p.symbols, names6, lists6,
+        p.fields["raw_open"], p.fields["raw_high"], p.fields["raw_low"], p.fields["raw_close"],
+        p.fields["raw_pre_close"], p.fields["volume"],
+    )
+    p6 = MarketPanel(
+        dates=p.dates, symbols=p.symbols, names=names6, industries=p.industries, list_dates=lists6,
+        fields=p.fields, tradable_buy=m6["tradable_buy"], tradable_sell=m6["tradable_sell"],
+        is_suspended=m6["is_suspended"], is_st=m6["is_st"], is_limit_up=m6["is_limit_up"],
+        is_limit_down=m6["is_limit_down"], is_new_listing=m6["is_new_listing"],
+    )
+    # Hold ONLY stock 0 from day 0 across the day-2 NaN gap with 5 bps buy fee and 5-day rebalance.
+    sig_hold0 = np.tile(np.array([10.0, 1.0, 1.0, 1.0, 1.0, 1.0]), (12, 1))
+    # Also make day 5 all-NaN signal (scheduled rebalance day) -> must hold existing portfolio with 0 fee!
+    sig_hold0[5, :] = np.nan
+    bt_fee = backtest_factor_matrix(
+        sig_hold0,
+        p6,
+        config=BacktestConfig(
+            top_k_long_only=1,
+            neutralize_industry_and_cap=False,
+            rebalance_period=5,
+            commission_buy_bps=5.0,
+            commission_sell_bps=15.0,
+        ),
+    )
+    assert bt_fee.long_only_daily_returns is not None
+    # Day 0: buy stock 0 with fee-inclusive budget max_buy = 1 / 1.0005, flat return -> v_end = 1 / 1.0005!
+    expected_day0 = (1.0 / 1.0005) - 1.0
+    assert np.isclose(bt_fee.long_only_daily_returns[0], expected_day0, atol=1e-12)
+    # Day 1 (exec_day=2 open=NaN -> exec_day+1=3 open=9.10): exact -9% resumption loss realized!
+    assert np.isclose(bt_fee.long_only_daily_returns[1], -0.09, atol=1e-12)
+    # Day 5 (all-NaN signal on rebalance day): holds existing position cleanly -> 0 return, 0 panic sell fee!
+    assert np.isclose(bt_fee.long_only_daily_returns[5], 0.0, atol=1e-12)
+
+    # P1-08: LS portfolio on day 0 must not depend on future exit open[2] (verify identical return when exit_open[2, 5] changes).
+    p_ls_a = make_synthetic_panel(n_days=15, n_stocks=8, seed=21, plant_reversal_signal=False)
+    p_ls_b = p_ls_a.slice_by_indices(0, p_ls_a.n_days)
+    # Mutate stock 7's open on day 2 (exit open for signal day 0) to NaN; stocks 0..6 are untouched.
+    # On signal day 0, if LS weights depended on fwd_ret[0], stock 7 would be dropped and weights of 0..6 would change!
+    p_ls_b.fields["open"][2, 7] = np.nan
+    sig_ls = np.tile(np.arange(8, dtype=np.float64), (15, 1))
+    # Set day 0->1 returns of stocks 0..6 to +1% and stock 7 to 0% so weight shift on stocks 0..6 is immediately visible.
+    p_ls_a.fields["open"][2, :7] = p_ls_a.fields["open"][1, :7] * 1.01
+    p_ls_a.fields["open"][2, 7] = p_ls_a.fields["open"][1, 7] * 1.00
+    p_ls_b.fields["open"][2, :7] = p_ls_b.fields["open"][1, :7] * 1.01
+    bt_a = backtest_factor_matrix(sig_ls, p_ls_a, config=BacktestConfig(neutralize_industry_and_cap=False))
+    bt_b = backtest_factor_matrix(sig_ls, p_ls_b, config=BacktestConfig(neutralize_industry_and_cap=False))
+    assert np.isclose(bt_a.ls_daily_returns[0], bt_b.ls_daily_returns[0], atol=1e-12)
+
+    # 7. P1-10: Schema v2 metadata round-trip (preserving original source tag) + legacy v1 snapshot warning detection.
+    p6.metadata["source"] = "synthetic_calibrated_demo"
+    npz_v2 = tmp_path / "panel_v2.npz"
+    save_panel_npz(p6, npz_v2)
+    loaded_v2 = load_panel_npz(npz_v2)
+    assert loaded_v2.metadata.get("panel_schema_version") == PANEL_SCHEMA_VERSION
+    assert loaded_v2.metadata.get("tradability_policy") == "open_auction_v2"
+    assert loaded_v2.metadata.get("source") == "synthetic_calibrated_demo"
+    assert loaded_v2.metadata.get("path") == str(npz_v2)
+
+    # Simulate legacy v1 snapshot without __metadata_json__.
+    npz_v1 = tmp_path / "panel_v1.npz"
+    with np.load(str(npz_v2), allow_pickle=False) as d_in:
+        v1_payload = {k: d_in[k] for k in d_in.files if k != "__metadata_json__"}
+    np.savez_compressed(str(npz_v1), **v1_payload)
+    loaded_v1 = load_panel_npz(npz_v1)
+    assert loaded_v1.metadata.get("panel_schema_version") == "1"
+    assert "legacy_snapshot_warning" in loaded_v1.metadata
+
+    # 8. P2-08: Raw-frame BaoStock future-poisoning zero-drift proof (rebuilds panel from scratch).
+    fetch_mod = _load_fetch_module()
+    raw_dates = pd.bdate_range("2024-02-01", periods=24)
+    raw_codes = [f"sh.{600100 + i:06d}" for i in range(6)]
+    raw_names = {c: f"原料{i}" for i, c in enumerate(raw_codes)}
+    raw_inds = {c: "工业" for c in raw_codes}
+    raw_ipos = {c: "2010-01-01" for c in raw_codes}
+    rng_raw = np.random.default_rng(77)
+
+    clean_frames = []
+    poison_frames = []
+    t_cut = 14
+    for i, bc in enumerate(raw_codes):
+        rows_c, rows_p = [], []
+        px = 12.0 + i
+        for t, dt in enumerate(raw_dates):
+            pre = px
+            c_px = pre * (1.0 + float(rng_raw.normal(0.0, 0.01)))
+            o_px = pre * (1.0 + float(rng_raw.normal(0.0, 0.005)))
+            h_px = max(o_px, c_px) * 1.005
+            l_px = min(o_px, c_px) * 0.995
+            v_sh = 1e6 * (1.0 + 0.1 * i)
+            turn = 1.5
+            row_c = {
+                "date": dt.strftime("%Y-%m-%d"),
+                "code": bc,
+                "open": f"{o_px:.4f}",
+                "high": f"{h_px:.4f}",
+                "low": f"{l_px:.4f}",
+                "close": f"{c_px:.4f}",
+                "preclose": f"{pre:.4f}",
+                "volume": f"{v_sh:.2f}",
+                "amount": f"{v_sh * c_px:.2f}",
+                "turn": f"{turn:.4f}",
+                "tradestatus": "1",
+                "pctChg": f"{(c_px / pre - 1.0) * 100.0:.4f}",
+                "peTTM": "15.0",
+                "pbMRQ": "1.8",
+                "psTTM": "2.2",
+                "isST": "0",
+            }
+            rows_c.append(row_c)
+            row_p = dict(row_c)
+            if t > t_cut:
+                # Violently poison tail prices, volumes, turnover, and inject NaNs after t_cut!
+                row_p["open"] = f"{o_px * 3.7:.4f}"
+                row_p["close"] = "" if t == t_cut + 2 else f"{c_px * 0.25:.4f}"
+                row_p["volume"] = "0" if t == t_cut + 1 else f"{v_sh * 9.0:.2f}"
+                row_p["turn"] = "" if t == t_cut + 3 else "19.5"
+            rows_p.append(row_p)
+            px = c_px
+        clean_frames.append(pd.DataFrame(rows_c))
+        poison_frames.append(pd.DataFrame(rows_p))
+
+    div_clean = {f"{600100 + i:06d}.SH": [(raw_dates[5].strftime("%Y-%m-%d"), 0.5, 1.0)] for i in range(6)}
+    # Add a future dividend + 2-for-1 split strictly AFTER t_cut in the poisoned run!
+    div_poison = {
+        f"{600100 + i:06d}.SH": [
+            (raw_dates[5].strftime("%Y-%m-%d"), 0.5, 1.0),
+            (raw_dates[t_cut + 2].strftime("%Y-%m-%d"), 2.0, 2.0),
+        ]
+        for i in range(6)
+    }
+    pan_c = fetch_mod.build_panel_from_baostock_frames(
+        clean_frames, codes=raw_codes, names_map=raw_names, ind_map=raw_inds, ipo_map=raw_ipos, dividend_records=div_clean
+    )
+    pan_p = fetch_mod.build_panel_from_baostock_frames(
+        poison_frames, codes=raw_codes, names_map=raw_names, ind_map=raw_inds, ipo_map=raw_ipos, dividend_records=div_poison
+    )
+    for fld in ("adj_factor", "open", "close", "vwap", "circ_mv", "log_mv", "volume_ratio", "dv_ttm", "returns"):
+        np.testing.assert_allclose(
+            pan_c.fields[fld][: t_cut + 1],
+            pan_p.fields[fld][: t_cut + 1],
+            rtol=0.0,
+            atol=1e-12,
+            equal_nan=True,
+        )
+    np.testing.assert_array_equal(pan_c.tradable_buy[: t_cut + 1], pan_p.tradable_buy[: t_cut + 1])
+    np.testing.assert_array_equal(pan_c.tradable_sell[: t_cut + 1], pan_p.tradable_sell[: t_cut + 1])
+
