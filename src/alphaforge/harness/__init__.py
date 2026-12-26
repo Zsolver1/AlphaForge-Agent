@@ -12,7 +12,12 @@ from alphaforge.harness.agent import (
     extract_json_action,
     render_grounded_pitch,
 )
-from alphaforge.harness.ledger import AlphaStore, FunnelDiagnosis
+from alphaforge.harness.ledger import (
+    AlphaStore,
+    FactorPoolSnapshot,
+    FactorWeightEvidence,
+    FunnelDiagnosis,
+)
 from alphaforge.harness.repair import (
     ResidualRepairReport,
     ResidualSweepPoint,
@@ -39,7 +44,9 @@ __all__ = [
     "AlphaForgeAgent",
     "AlphaStore",
     "CanonicalASTSignature",
+    "FactorPoolSnapshot",
     "FactorStructureHook",
+    "FactorWeightEvidence",
     "FunnelDiagnosis",
     "ModelBackend",
     "OpenAICompatBackend",

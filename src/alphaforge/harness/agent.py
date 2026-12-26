@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
-from alphaforge.harness.ledger import AlphaStore
+from alphaforge.harness.ledger import AlphaStore, FactorPoolSnapshot
 from alphaforge.harness.repair import run_residual_repair
 from alphaforge.harness.skill_memory import SkillMemory
 from alphaforge.sandbox.backtester import BacktestConfig, backtest_expression
@@ -24,6 +24,7 @@ from alphaforge.sandbox.panel import MarketPanel, normalize_trade_date
 from alphaforge.sandbox.recommender import (
     RecommendationResult,
     UserPreference,
+    counterfactual_ablate_factor,
     counterfactual_reweight,
     explain_why_not_recommended,
     recommend_stocks,
@@ -239,6 +240,9 @@ class AlphaForgeAgent:
         default_as_of_date: Optional[str] = None,
         strict_as_of_cutoff: Optional[str] = None,
         pre_tool_hooks: Optional[Sequence[PreToolHook]] = None,
+        use_pit_pool: bool = False,
+        pinned_snapshot: Optional[FactorPoolSnapshot] = None,
+        evaluation_key: Optional[str] = None,
     ) -> None:
         self.panel = panel
         self.store = store if store is not None else AlphaStore(":memory:")
@@ -248,6 +252,27 @@ class AlphaForgeAgent:
         self.default_as_of_date = default_as_of_date
         self.strict_as_of_cutoff = normalize_trade_date(strict_as_of_cutoff) if strict_as_of_cutoff else None
         self.pre_tool_hooks: List[PreToolHook] = list(pre_tool_hooks or [])
+        self.use_pit_pool = bool(use_pit_pool)
+        self.pinned_snapshot = pinned_snapshot
+        self.evaluation_key = evaluation_key
+
+    def _resolve_serving_pool(
+        self, as_of_date: Optional[str]
+    ) -> Tuple[Optional[List[PoolFactor]], Optional[FactorPoolSnapshot]]:
+        """Resolve either a pinned/PIT FactorPoolSnapshot or the legacy live pool."""
+        if self.pinned_snapshot is not None:
+            return None, self.pinned_snapshot
+        if self.use_pit_pool or self.strict_as_of_cutoff is not None:
+            eff_req = as_of_date or self.default_as_of_date or self.strict_as_of_cutoff
+            d_idx = self.panel.date_index(eff_req)
+            resolved_date = str(self.panel.dates[d_idx])
+            snap = self.store.get_pool_snapshot(
+                resolved_date,
+                include_starters=True,
+                evaluation_key=self.evaluation_key,
+            )
+            return None, snap
+        return self.active_pool(), None
 
     def _resolve_as_of_date(self, requested: Any) -> Tuple[Optional[str], Optional[str]]:
         """Resolve requested as_of_date against default_as_of_date and enforce strict_as_of_cutoff if set."""
@@ -306,8 +331,10 @@ class AlphaForgeAgent:
     ) -> Dict[str, Any]:
         """Execute one deterministic sandbox/harness tool with hard anti-lookahead guards."""
         if tool_name == "inspect_pool":
-            summary = self.store.funnel_summary()
-            pool = self.active_pool()
+            scope_asof = self.strict_as_of_cutoff
+            summary = self.store.funnel_summary(as_of_date=scope_asof)
+            pool_opt, snap = self._resolve_serving_pool(scope_asof or self.default_as_of_date)
+            active_factors = list(snap.factors) if snap is not None else (pool_opt or self.active_pool())
             summary["active_scoring_pool"] = [
                 {
                     "factor_id": f.factor_id,
@@ -316,8 +343,11 @@ class AlphaForgeAgent:
                     "expression": f.expression,
                     "weight": round(f.weight, 3),
                 }
-                for f in pool
+                for f in active_factors
             ]
+            if snap is not None:
+                summary["snapshot_id"] = snap.snapshot_id
+                summary["snapshot_as_of_date"] = snap.as_of_date
             artifacts["last_pool_summary"] = summary
             return {"ok": True, "tool": tool_name, "result": summary}
 
@@ -337,7 +367,7 @@ class AlphaForgeAgent:
                     "violations": list(val.violations),
                     "hint": "Fix syntax/operator/lookahead violations. All rolling windows must be positive integers.",
                 }
-            dup_id = self.store.has_ast_hash(val.ast_hash)
+            dup_id = self.store.has_ast_hash(val.ast_hash, as_of_date=self.strict_as_of_cutoff)
             if dup_id is not None:
                 return {
                     "ok": False,
@@ -348,6 +378,7 @@ class AlphaForgeAgent:
                 }
             eval_panel = self._effective_factor_panel()
             bt = backtest_expression(expr, eval_panel, config=self.backtest_config)
+            eval_asof = str(eval_panel.dates[-1])
             fid, diag, _ = self.store.record_factor(
                 bt,
                 name=name,
@@ -355,6 +386,8 @@ class AlphaForgeAgent:
                 lane="explore",
                 hypothesis=hypothesis,
                 auto_admit_if_qualified=False,
+                evaluated_asof=eval_asof,
+                evaluation_key=self.evaluation_key,
             )
             res = {
                 "factor_id": fid,
@@ -377,7 +410,7 @@ class AlphaForgeAgent:
             peer_id = str(args.get("peer_id", "")).strip()
             name = str(args.get("name", f"repaired_{peer_id}")).strip()
             category = str(args.get("category", "repaired")).strip()
-            peer_expr = self.store.get_factor_expression(peer_id)
+            peer_expr = self.store.get_factor_expression(peer_id, as_of_date=self.strict_as_of_cutoff)
             if not peer_expr:
                 return {"ok": False, "tool": tool_name, "error": f"peer_id {peer_id!r} not found in ledger."}
             val = validate_expression(cand_expr)
@@ -388,7 +421,7 @@ class AlphaForgeAgent:
                 cand_expr,
                 peer_expr,
                 eval_panel,
-                self.store.pool_returns_map(),
+                self.store.pool_returns_map(as_of_date=self.strict_as_of_cutoff),
                 corr_limit=self.store.corr_limit,
                 min_abs_icir=self.store.min_abs_icir,
                 backtest_config=self.backtest_config,
@@ -403,6 +436,8 @@ class AlphaForgeAgent:
                     hypothesis=f"Rank-space partial hedge w={rep.best_point.w} vs {peer_id}",
                     parent_id=peer_id,
                     auto_admit_if_qualified=False,
+                    evaluated_asof=str(eval_panel.dates[-1]),
+                    evaluation_key=self.evaluation_key,
                 )
                 out_dict["rescued_factor_id"] = fid
                 out_dict["rescued_stage"] = diag.stage
@@ -411,7 +446,8 @@ class AlphaForgeAgent:
 
         if tool_name == "commit_factor":
             fid = str(args.get("factor_id", "")).strip()
-            ok, msg = self.store.admit_factor(fid)
+            adm_asof = args.get("admitted_asof") or self.strict_as_of_cutoff
+            ok, msg = self.store.admit_factor(fid, admitted_asof=adm_asof)
             if ok:
                 artifacts.setdefault("committed_factors", []).append(fid)
             return {"ok": ok, "tool": tool_name, "factor_id": fid, "message": msg}
@@ -423,10 +459,12 @@ class AlphaForgeAgent:
                 artifacts["syntax_lookahead_violation"] = True
                 return {"ok": False, "tool": tool_name, "error": cutoff_err}
             try:
+                pool_opt, snap = self._resolve_serving_pool(as_of)
                 card = score_stock(
                     self.panel,
                     sym,
-                    pool=self.active_pool(),
+                    pool=pool_opt,
+                    snapshot=snap,
                     as_of_date=as_of,
                     reveal_horizon=0,
                 )
@@ -436,6 +474,9 @@ class AlphaForgeAgent:
             eb = build_scorecard_evidence(res)
             res["evidence"] = eb.to_prompt_table()
             artifacts["last_evidence_bundle"] = eb
+            artifacts["last_symbol"] = card.ts_code
+            if snap is not None:
+                artifacts["last_snapshot"] = snap
             artifacts.setdefault("scorecards", []).append(res)
             return {"ok": True, "tool": tool_name, "result": res}
 
@@ -460,9 +501,11 @@ class AlphaForgeAgent:
             ch_prios = args.get("channel_priorities")
             channel_priorities = {str(k): float(v) for k, v in ch_prios.items()} if isinstance(ch_prios, dict) else None
             try:
+                pool_opt, snap = self._resolve_serving_pool(as_of)
                 rec = recommend_stocks(
                     self.panel,
-                    pool=self.active_pool(),
+                    pool=pool_opt,
+                    snapshot=snap,
                     as_of_date=as_of,
                     preference=UserPreference(
                         style=style,
@@ -480,15 +523,59 @@ class AlphaForgeAgent:
                 return {"ok": False, "tool": tool_name, "error": str(exc)}
             res = rec.to_dict()
             artifacts["last_rec_obj"] = rec
+            if snap is not None:
+                artifacts["last_snapshot"] = snap
             artifacts["last_evidence_bundle"] = build_recommendation_evidence(res)
             artifacts.setdefault("recommendations", []).append(res)
             return {"ok": True, "tool": tool_name, "result": res}
 
         if tool_name == "counterfactual_check":
+            mode = str(args.get("mode", "reweight")).strip()
             base_rec: Optional[RecommendationResult] = artifacts.get("last_rec_obj")
+            if mode == "ablate_factor":
+                fid = str(args.get("factor_id", "")).strip()
+                if not fid:
+                    return {"ok": False, "tool": tool_name, "error": "ablate_factor requires 'factor_id'."}
+                sym = str(args.get("symbol") or artifacts.get("last_symbol") or "").strip() or None
+                snap = (
+                    (base_rec._diagnostics.get("snapshot") if base_rec is not None else None)
+                    or artifacts.get("last_snapshot")
+                    or self.pinned_snapshot
+                )
+                pool_bound = (
+                    (base_rec._diagnostics.get("pool") if base_rec is not None else None)
+                    if snap is None
+                    else None
+                )
+                as_of_bound = (
+                    base_rec.as_of_date
+                    if base_rec is not None
+                    else (snap.as_of_date if snap is not None else self.default_as_of_date)
+                )
+                pref_bound = (
+                    base_rec._diagnostics.get("pref")
+                    if base_rec is not None
+                    else UserPreference(style=str(args.get("style", "balanced")))
+                )
+                try:
+                    if snap is None and pool_bound is None:
+                        pool_bound, snap = self._resolve_serving_pool(as_of_bound)
+                    cf = counterfactual_ablate_factor(
+                        self.panel,
+                        factor_id=fid,
+                        symbol=sym,
+                        preference=pref_bound,
+                        snapshot=snap,
+                        pool=None if snap is not None else pool_bound,
+                        as_of_date=as_of_bound,
+                    )
+                except Exception as exc:
+                    return {"ok": False, "tool": tool_name, "error": str(exc)}
+                artifacts.setdefault("counterfactuals", []).append(cf)
+                return {"ok": True, "tool": tool_name, "result": cf}
+
             if base_rec is None:
                 return {"ok": False, "tool": tool_name, "error": "Call recommend_stocks first before counterfactual_check."}
-            mode = str(args.get("mode", "reweight")).strip()
             if mode == "why_not":
                 other = str(args.get("other_symbol", "")).strip()
                 if not other:
@@ -499,10 +586,16 @@ class AlphaForgeAgent:
                     return {"ok": False, "tool": tool_name, "error": str(exc)}
                 artifacts.setdefault("counterfactuals", []).append(cf)
                 return {"ok": True, "tool": tool_name, "result": cf}
-            new_style = str(args.get("new_style", "low_vol")).strip() or "low_vol"
-            cf = counterfactual_reweight(self.panel, base_rec, new_style=new_style, pool=self.active_pool())
-            artifacts.setdefault("counterfactuals", []).append(cf)
-            return {"ok": True, "tool": tool_name, "result": cf}
+            if mode == "reweight":
+                new_style = str(args.get("new_style", "low_vol")).strip() or "low_vol"
+                cf = counterfactual_reweight(self.panel, base_rec, new_style=new_style)
+                artifacts.setdefault("counterfactuals", []).append(cf)
+                return {"ok": True, "tool": tool_name, "result": cf}
+            return {
+                "ok": False,
+                "tool": tool_name,
+                "error": f"Unknown counterfactual mode {mode!r}. Valid modes: reweight, why_not, ablate_factor.",
+            }
 
         return {
             "ok": False,

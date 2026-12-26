@@ -29,6 +29,7 @@ from alphaforge.sandbox import (
     BacktestConfig,
     MarketPanel,
     UserPreference,
+    counterfactual_ablate_factor,
     load_panel_from_sqlite,
     load_panel_npz,
     make_synthetic_panel,
@@ -259,15 +260,60 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def _open_ledger_optional(ledger_path: Optional[str]) -> Optional[AlphaStore]:
+    if not ledger_path:
+        return None
+    p = Path(ledger_path)
+    if not p.exists():
+        raise FileNotFoundError(
+            f"Explicitly specified --ledger path does not exist: {p}. "
+            "Provide an existing AlphaStore SQLite ledger or omit --ledger to use the starter pool."
+        )
+    return AlphaStore(p)
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     panel = _load_panel_auto(args.data)
-    card = score_stock(panel, args.symbol, as_of_date=args.as_of, reveal_horizon=args.reveal)
-    print(json.dumps(card.to_dict(), ensure_ascii=False, indent=2))
+    store = _open_ledger_optional(getattr(args, "ledger", None))
+    use_pit = bool(getattr(args, "pit_pool", False))
+    ablate_fid = getattr(args, "ablate_factor", None)
+    pool = None
+    snap = None
+    try:
+        if store is not None:
+            if use_pit or ablate_fid:
+                resolved_d = str(panel.dates[panel.date_index(args.as_of)])
+                snap = store.get_pool_snapshot(resolved_d, include_starters=True)
+            else:
+                pool = store.get_pool_factors() or None
+        elif use_pit:
+            resolved_d = str(panel.dates[panel.date_index(args.as_of)])
+            snap = AlphaStore(":memory:").get_pool_snapshot(resolved_d, include_starters=True)
+
+        card = score_stock(panel, args.symbol, pool=pool, snapshot=snap, as_of_date=args.as_of, reveal_horizon=args.reveal)
+        payload = card.to_dict()
+        if ablate_fid:
+            payload["ablation"] = counterfactual_ablate_factor(
+                panel,
+                factor_id=ablate_fid,
+                symbol=args.symbol,
+                snapshot=snap,
+                pool=None if snap is not None else pool,
+                as_of_date=args.as_of,
+                reveal_horizon=args.reveal,
+            )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    finally:
+        if store is not None:
+            store.close()
     return 0
 
 
 def cmd_recommend(args: argparse.Namespace) -> int:
     panel = _load_panel_auto(args.data)
+    store = _open_ledger_optional(getattr(args, "ledger", None))
+    use_pit = bool(getattr(args, "pit_pool", False))
+    ablate_fid = getattr(args, "ablate_factor", None)
     pref = UserPreference(
         style=args.style,
         top_k=args.top_k,
@@ -276,12 +322,48 @@ def cmd_recommend(args: argparse.Namespace) -> int:
         mmr_lambda=args.mmr_lambda,
         crowding_penalty_alpha=args.crowding_alpha,
     )
-    res = recommend_stocks(panel, preference=pref, as_of_date=args.as_of, reveal_horizon=args.reveal)
-    rec_dict = res.to_dict()
-    if args.json:
-        print(json.dumps(rec_dict, ensure_ascii=False, indent=2))
-    else:
-        print(render_grounded_pitch(rec_dict))
+    pool = None
+    snap = None
+    try:
+        if store is not None:
+            if use_pit or ablate_fid:
+                resolved_d = str(panel.dates[panel.date_index(args.as_of)])
+                snap = store.get_pool_snapshot(resolved_d, include_starters=True)
+            else:
+                pool = store.get_pool_factors() or None
+        elif use_pit:
+            resolved_d = str(panel.dates[panel.date_index(args.as_of)])
+            snap = AlphaStore(":memory:").get_pool_snapshot(resolved_d, include_starters=True)
+
+        res = recommend_stocks(
+            panel,
+            pool=pool,
+            snapshot=snap,
+            preference=pref,
+            as_of_date=args.as_of,
+            reveal_horizon=args.reveal,
+        )
+        rec_dict = res.to_dict()
+        if ablate_fid:
+            rec_dict["ablation"] = counterfactual_ablate_factor(
+                panel,
+                factor_id=ablate_fid,
+                symbol=args.anchor or None,
+                preference=pref,
+                snapshot=snap,
+                pool=None if snap is not None else pool,
+                as_of_date=args.as_of,
+                reveal_horizon=args.reveal,
+            )
+        if args.json:
+            print(json.dumps(rec_dict, ensure_ascii=False, indent=2))
+        else:
+            print(render_grounded_pitch(rec_dict))
+            if ablate_fid and "ablation" in rec_dict:
+                print("\n" + rec_dict["ablation"]["summary"])
+    finally:
+        if store is not None:
+            store.close()
     return 0
 
 
@@ -349,6 +431,12 @@ def cmd_ui(args: argparse.Namespace) -> int:
         if p.suffix.lower() not in {".npz", ".db"}:
             raise ValueError(f"Unsupported --data extension {p.suffix!r} for {p}; expected '.npz' or '.db'.")
         env["ALPHAFORGE_DATA_PATH"] = str(p)
+    env_ledger = getattr(args, "ledger", None)
+    if env_ledger:
+        lp = Path(env_ledger)
+        if not lp.exists():
+            raise FileNotFoundError(f"Explicitly specified --ledger path does not exist: {lp}")
+        env["ALPHAFORGE_LEDGER_PATH"] = str(lp)
     cmd = [sys.executable, "-m", "streamlit", "run", str(app_file), "--server.port", str(args.port)]
     return subprocess.call(cmd, env=env)
 
@@ -375,6 +463,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc = sub.add_parser("score", help="Compute grounded 0-100 stock score and factor attributions")
     p_sc.add_argument("symbol")
     p_sc.add_argument("--data", default=None)
+    p_sc.add_argument("--ledger", default=None, help="Optional AlphaStore SQLite ledger path")
+    p_sc.add_argument("--pit-pool", action="store_true", help="Use point-in-time FactorPoolSnapshot with rolling shrunk ICIR weights")
+    p_sc.add_argument("--ablate-factor", default=None, help="Optional factor_id for controlled leave-one-factor-out attribution")
     p_sc.add_argument("--as-of", default="latest")
     p_sc.add_argument("--reveal", type=int, default=0)
     p_sc.set_defaults(func=cmd_score)
@@ -389,6 +480,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--as-of", default="latest")
     p_rec.add_argument("--reveal", type=int, default=0)
     p_rec.add_argument("--data", default=None)
+    p_rec.add_argument("--ledger", default=None, help="Optional AlphaStore SQLite ledger path")
+    p_rec.add_argument("--pit-pool", action="store_true", help="Use point-in-time FactorPoolSnapshot with rolling shrunk ICIR weights")
+    p_rec.add_argument("--ablate-factor", default=None, help="Optional factor_id for controlled leave-one-factor-out attribution")
     p_rec.add_argument("--json", action="store_true")
     p_rec.set_defaults(func=cmd_recommend)
 
@@ -399,6 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ui = sub.add_parser("ui", help="Launch dark fintech Streamlit cockpit")
     p_ui.add_argument("--data", default=None)
+    p_ui.add_argument("--ledger", default=None, help="Optional AlphaStore SQLite ledger path")
     p_ui.add_argument("--port", type=int, default=8501)
     p_ui.set_defaults(func=cmd_ui)
 

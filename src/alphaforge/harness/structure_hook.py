@@ -257,10 +257,12 @@ class FactorStructureHook:
         seed_expressions: Optional[Sequence[Tuple[str, str]]] = None,
         block_exact_isomorphism: bool = True,
         track_near_duplicates: bool = True,
+        as_of_date: Optional[str] = None,
     ) -> None:
         self.store = store
         self.block_exact_isomorphism = bool(block_exact_isomorphism)
         self.track_near_duplicates = bool(track_near_duplicates)
+        self.as_of_date = as_of_date
         self._canon_index: Dict[str, str] = {}
         self._skeleton_index: Dict[str, str] = {}
         self._indexed_pool_ids: Set[str] = set()
@@ -282,7 +284,12 @@ class FactorStructureHook:
     def _sync_store(self) -> None:
         if self.store is None:
             return
-        for pf in self.store.get_pool_factors():
+        if self.as_of_date is not None:
+            snap = self.store.get_pool_snapshot(self.as_of_date, include_starters=False)
+            pool_factors = snap.factors
+        else:
+            pool_factors = self.store.get_pool_factors()
+        for pf in pool_factors:
             if pf.factor_id not in self._indexed_pool_ids:
                 self._indexed_pool_ids.add(pf.factor_id)
                 self._register_expr(pf.factor_id, pf.expression)
