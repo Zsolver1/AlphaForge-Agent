@@ -16,7 +16,7 @@
       "anchor": "middle"
     },
     {
-      "text": "物理零前视 A 股金融沙箱 × 多轮智能体与可验证记忆 × 现代三栏金融工作台",
+      "text": "物理截断因果 A 股沙箱 × 版本化 FactorRegistry 闭环 × 安全加固 FastAPI / CLI / MCP",
       "x": 620,
       "y": 65,
       "font_size": 13,
@@ -43,7 +43,7 @@
     },
     {
       "id": "grp_sandbox",
-      "label": "③ A 股物理零前视沙箱",
+      "label": "③ A 股因果截断与防前视沙箱",
       "node_ids": ["sb_score", "sb_rec", "sb_bt"],
       "fill": "#ECFDF5",
       "stroke": "#A7F3D0",
@@ -62,7 +62,7 @@
     {
       "id": "ui_web",
       "label": "现代三栏 Web App (FastAPI)",
-      "sublabel": "TradingView K线 · 6项纪律 · 拼音自选 · 双主题",
+      "sublabel": "K线 · 6项纪律 · 因子影响预览 · CORS/Bearer 鉴权",
       "x": 215,
       "y": 152,
       "width": 290,
@@ -75,8 +75,8 @@
     },
     {
       "id": "ui_cli",
-      "label": "双轨 CLI & 盘后日报推送",
-      "sublabel": "alphaforge demo/fetch/score/digest · Webhook",
+      "label": "双轨 CLI & SSRF 安全日报推送",
+      "sublabel": "alphaforge demo/fetch/score/digest · IP 固定 Webhook",
       "x": 620,
       "y": 152,
       "width": 290,
@@ -118,7 +118,7 @@
     {
       "id": "ag_core",
       "label": "Multi-Turn Tool-Calling Agent",
-      "sublabel": "本地 Qwen3.5 / OpenAI API · 多步编排与追问",
+      "sublabel": "OpenAI Chat & /v1/responses 安全回退 · 本地 Qwen",
       "x": 620,
       "y": 344,
       "width": 290,
@@ -201,8 +201,8 @@
     },
     {
       "id": "fd_data",
-      "label": "双轨行情数据与 SQLite 持久账本",
-      "sublabel": "因果后复权 A 股快照 + 5 秒仿真演示包 · AlphaStore 因子库 & 自选/日报存储",
+      "label": "双轨行情数据 · FactorRegistry 版本池 · SQLite WAL",
+      "sublabel": "因果后复权快照 + 5 秒仿真包 · 活跃因子快照 & 一键回滚 · 自选/日报账本",
       "x": 910,
       "y": 706,
       "width": 500,

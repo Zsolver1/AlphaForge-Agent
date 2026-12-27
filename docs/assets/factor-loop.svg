@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 380" width="1360" height="380" font-family="'PingFang SC', 'Microsoft YaHei', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif">
+  <rect width="1360" height="380" fill="#FFFFFF"/>
+  <defs>
+    <marker id="arrow-default" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#555555"/>
+    </marker>
+    <marker id="arrow-c0" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#2563EB"/>
+    </marker>
+    <marker id="arrow-c1" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#10B981"/>
+    </marker>
+    <marker id="arrow-c2" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#7C3AED"/>
+    </marker>
+    <marker id="arrow-c3" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#EA580C"/>
+    </marker>
+    <marker id="arrow-c4" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#C62828"/>
+    </marker>
+    <marker id="arrow-c5" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#0D47A1"/>
+    </marker>
+    <marker id="arrow-c6" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#1B5E20"/>
+    </marker>
+    <marker id="arrow-c7" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#4A148C"/>
+    </marker>
+    <marker id="arrow-c8" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#BF360C"/>
+    </marker>
+    <marker id="arrow-c9" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <polygon points="0 0, 8 4, 0 8" fill="#37474F"/>
+    </marker>
+  </defs>
+  <rect x="14.0" y="107.0" width="502.0" height="126.0" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1" rx="8"/>
+  <text x="22.0" y="123.0" font-size="12" fill="#999999" font-weight="bold">研究验证（零 eval · 因果截断）</text>
+  <rect x="556.0" y="107.0" width="513.0" height="126.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1" rx="8"/>
+  <text x="564.0" y="123.0" font-size="12" fill="#999999" font-weight="bold">上线门控（Before vs After · 乐观锁）</text>
+  <rect x="1104.0" y="107.0" width="242.0" height="126.0" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1" rx="8"/>
+  <text x="1112.0" y="123.0" font-size="12" fill="#999999" font-weight="bold">线上生效（单一事实源）</text>
+  <path d="M 230.0,170.0 L 300.0,170.0" stroke="#2563EB" stroke-width="2" fill="none"/>
+  <rect x="240.1" y="152.0" width="49.8" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
+  <text x="265.0" y="164.0" font-size="11" fill="#777777" text-anchor="middle">IS 指标</text>
+  <path d="M 490.0,170.0 L 582.0,170.0" stroke="#059669" stroke-width="2" fill="none"/>
+  <rect x="499.0" y="152.0" width="74.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
+  <text x="536.0" y="164.0" font-size="11" fill="#777777" text-anchor="middle">|r| &lt; 0.70</text>
+  <path d="M 778.0,170.0 L 847.0,170.0" stroke="#059669" stroke-width="2" fill="none"/>
+  <rect x="786.5" y="152.0" width="52.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
+  <text x="812.5" y="164.0" font-size="11" fill="#777777" text-anchor="middle">确认入池</text>
+  <path d="M 1043.0,170.0 L 1130.0,170.0" stroke="#6366F1" stroke-width="2" fill="none"/>
+  <rect x="1060.5" y="152.0" width="52.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
+  <text x="1086.5" y="164.0" font-size="11" fill="#777777" text-anchor="middle">快照生效</text>
+  <path d="M 921.2,207.0 L 868.6,289.0" stroke="#EA580C" stroke-width="2" fill="none"/>
+  <rect x="868.9" y="230.0" width="52.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
+  <text x="894.9" y="242.0" font-size="11" fill="#777777" text-anchor="middle">写入快照</text>
+  <path d="M 923.5,289.0 L 1131.2,207.0" stroke="#EA580C" stroke-width="2" fill="none" stroke-dasharray="8,4"/>
+  <rect x="990.4" y="230.0" width="74.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
+  <text x="1027.4" y="242.0" font-size="11" fill="#777777" text-anchor="middle">一键回滚恢复</text>
+  <rect x="40.0" y="133.0" width="190.0" height="74.0" fill="#FFFFFF" stroke="#2563EB" stroke-width="2" rx="8"/>
+  <text x="135.0" y="166.9" font-size="14" fill="#111827" text-anchor="middle" font-weight="bold">1. AST 安全回测</text>
+  <text x="135.0" y="182.9" font-size="11" fill="#888888" text-anchor="middle">禁负滞后 · T+1 · 涨跌停 · 扣费</text>
+  <rect x="300.0" y="133.0" width="190.0" height="74.0" fill="#FFFFFF" stroke="#2563EB" stroke-width="2" rx="8"/>
+  <text x="395.0" y="166.9" font-size="14" fill="#111827" text-anchor="middle" font-weight="bold">2. 去冗余门控</text>
+  <text x="395.0" y="182.9" font-size="11" fill="#888888" text-anchor="middle">0.70 相关性墙 · 秩空间 w-Sweep</text>
+  <rect x="582.0" y="133.0" width="196.0" height="74.0" fill="#FFFFFF" stroke="#059669" stroke-width="2" rx="8"/>
+  <text x="680.0" y="166.9" font-size="14" fill="#111827" text-anchor="middle" font-weight="bold">3. 排名影响预览</text>
+  <text x="680.0" y="182.9" font-size="11" fill="#888888" text-anchor="middle">Before/After Top-K 与个股分差</text>
+  <rect x="847.0" y="133.0" width="196.0" height="74.0" fill="#FFFFFF" stroke="#059669" stroke-width="2" rx="8"/>
+  <text x="945.0" y="166.9" font-size="14" fill="#111827" text-anchor="middle" font-weight="bold">4. 版本化准入</text>
+  <text x="945.0" y="182.9" font-size="11" fill="#888888" text-anchor="middle">Active / Shadow · 乐观锁 HTTP 409</text>
+  <rect x="1130.0" y="133.0" width="190.0" height="74.0" fill="#FFFFFF" stroke="#6366F1" stroke-width="2" rx="8"/>
+  <text x="1225.0" y="166.9" font-size="14" fill="#111827" text-anchor="middle" font-weight="bold">5. 实时联动线上</text>
+  <text x="1225.0" y="182.9" font-size="11" fill="#888888" text-anchor="middle">诊股评分 · 6 路智选榜 · 盘后日报</text>
+  <rect x="580.0" y="289.0" width="540.0" height="58.0" fill="#FFF7ED" stroke="#EA580C" stroke-width="2" rx="8"/>
+  <text x="850.0" y="315.0" font-size="13.5" fill="#111827" text-anchor="middle" font-weight="bold">不可变历史快照池（pool_revisions v1 → v2 → vN）</text>
+  <text x="850.0" y="330.5" font-size="10.5" fill="#888888" text-anchor="middle">任意时刻一键回滚至历史版本，生成新 revision 并即时恢复上线前排名</text>
+  <text x="680.0" y="34.0" font-size="21" fill="#111827" text-anchor="middle">因子研究到实盘选股闭环（FactorRegistry 版本化治理）</text>
+  <text x="680.0" y="58.0" font-size="12.5" fill="#6B7280" text-anchor="middle">每一步严格截断至 &lt;= as_of_date · 入池预览与上线结果 100% 同源一致 · 任意版本支持一键回滚</text>
+
+  <polygon points="300.0,170.0 290.5,174.6 290.5,165.4" fill="#2563EB" />
+  <polygon points="582.0,170.0 572.5,174.6 572.5,165.4" fill="#059669" />
+  <polygon points="847.0,170.0 837.5,174.6 837.5,165.4" fill="#059669" />
+  <polygon points="1130.0,170.0 1120.5,174.6 1120.5,165.4" fill="#6366F1" />
+  <polygon points="868.6,289.0 869.9,278.5 877.6,283.5" fill="#EA580C" />
+  <polygon points="1131.2,207.0 1124.1,214.8 1120.7,206.2" fill="#EA580C" />
+</svg>

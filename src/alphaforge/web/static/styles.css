@@ -163,7 +163,7 @@ html, body {
   border-radius: 7px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 150ms ease, color 150ms ease;
+  transition: color 120ms ease;
 }
 .nav-btn:hover { color: var(--text-primary); }
 .nav-btn.active {
@@ -214,7 +214,7 @@ html, body {
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: border-color 150ms ease, background-color 150ms ease;
+  transition: border-color 120ms ease;
 }
 .hdr-btn:hover { border-color: var(--accent); background-color: var(--bg-hover); }
 .hdr-btn.icon-only { width: 32px; padding: 0; justify-content: center; }
@@ -360,7 +360,7 @@ html, body {
   font: inherit;
   font-size: 12.5px;
   outline: none;
-  transition: border-color 150ms ease, background 150ms ease;
+  transition: border-color 120ms ease;
 }
 .search-input:focus, .input-ctrl:focus, .textarea-ctrl:focus {
   border-color: var(--accent);
@@ -412,7 +412,7 @@ html, body {
   border-radius: 8px;
   border-left: 3px solid transparent;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: border-color 120ms ease;
   position: relative;
 }
 .wl-row:hover { background: var(--bg-hover); }
@@ -771,7 +771,7 @@ html, body {
   cursor: pointer;
   white-space: nowrap;
   text-align: center;
-  transition: all 140ms ease;
+  transition: border-color 120ms ease, color 120ms ease;
 }
 .style-pill:hover { border-color: var(--accent); color: var(--accent); }
 .style-pill.active {
@@ -817,7 +817,7 @@ html, body {
   background-color: var(--bg-elevated);
   color: var(--text-primary);
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color 120ms ease;
 }
 .rec-card:hover { border-color: var(--accent); background-color: var(--bg-hover); }
 .rec-card.active {
@@ -933,7 +933,7 @@ html, body {
   padding: 7px 12px;
   cursor: pointer;
   white-space: nowrap;
-  transition: all 140ms ease;
+  transition: border-color 120ms ease, color 120ms ease;
 }
 .btn-primary { background-color: var(--accent); color: #FFFFFF; border: 1px solid var(--accent); }
 .btn-primary:hover { background-color: var(--accent-hover); color: #FFFFFF; }
@@ -957,7 +957,7 @@ html, body {
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
-  transition: all 140ms ease;
+  transition: border-color 120ms ease, color 120ms ease;
 }
 .pool-badge-btn:hover { background-color: var(--accent); border-color: var(--accent); color: #FFFFFF; }
 .btn-sm { padding: 5px 10px; font-size: 12px; }
@@ -1123,7 +1123,7 @@ html, body {
   background: var(--bg-subtle);
   color: var(--text-primary);
   cursor: pointer;
-  transition: all 140ms ease;
+  transition: border-color 120ms ease, color 120ms ease;
 }
 .preset-btn:hover, .preset-btn.active { border-color: var(--accent); background: var(--accent-soft); }
 .preset-btn-t { font-size: 12.5px; font-weight: 600; }

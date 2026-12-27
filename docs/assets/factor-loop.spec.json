@@ -1,0 +1,147 @@
+{
+  "title": "AlphaForge-Agent Factor Research Closed Loop",
+  "canvas": {"width": 1360, "height": 380},
+  "style": {
+    "font_family": "'PingFang SC', 'Microsoft YaHei', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
+    "font_size": 14,
+    "bg_color": "#FFFFFF"
+  },
+  "labels": [
+    {
+      "text": "因子研究到实盘选股闭环（FactorRegistry 版本化治理）",
+      "x": 680,
+      "y": 34,
+      "font_size": 21,
+      "color": "#111827",
+      "anchor": "middle"
+    },
+    {
+      "text": "每一步严格截断至 <= as_of_date · 入池预览与上线结果 100% 同源一致 · 任意版本支持一键回滚",
+      "x": 680,
+      "y": 58,
+      "font_size": 12.5,
+      "color": "#6B7280",
+      "anchor": "middle"
+    }
+  ],
+  "groups": [
+    {
+      "id": "grp_forge",
+      "label": "研究验证（零 eval · 因果截断）",
+      "node_ids": ["s_dsl", "s_gate"],
+      "fill": "#EFF6FF",
+      "stroke": "#BFDBFE",
+      "padding": 26
+    },
+    {
+      "id": "grp_govern",
+      "label": "上线门控（Before vs After · 乐观锁）",
+      "node_ids": ["s_preview", "s_registry"],
+      "fill": "#ECFDF5",
+      "stroke": "#A7F3D0",
+      "padding": 26
+    },
+    {
+      "id": "grp_live",
+      "label": "线上生效（单一事实源）",
+      "node_ids": ["s_live"],
+      "fill": "#F5F3FF",
+      "stroke": "#DDD6FE",
+      "padding": 26
+    }
+  ],
+  "nodes": [
+    {
+      "id": "s_dsl",
+      "label": "1. AST 安全回测",
+      "sublabel": "禁负滞后 · T+1 · 涨跌停 · 扣费",
+      "x": 135,
+      "y": 170,
+      "width": 190,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#2563EB",
+      "text_color": "#111827",
+      "font_size": 14
+    },
+    {
+      "id": "s_gate",
+      "label": "2. 去冗余门控",
+      "sublabel": "0.70 相关性墙 · 秩空间 w-Sweep",
+      "x": 395,
+      "y": 170,
+      "width": 190,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#2563EB",
+      "text_color": "#111827",
+      "font_size": 14
+    },
+    {
+      "id": "s_preview",
+      "label": "3. 排名影响预览",
+      "sublabel": "Before/After Top-K 与个股分差",
+      "x": 680,
+      "y": 170,
+      "width": 196,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#059669",
+      "text_color": "#111827",
+      "font_size": 14
+    },
+    {
+      "id": "s_registry",
+      "label": "4. 版本化准入",
+      "sublabel": "Active / Shadow · 乐观锁 HTTP 409",
+      "x": 945,
+      "y": 170,
+      "width": 196,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#059669",
+      "text_color": "#111827",
+      "font_size": 14
+    },
+    {
+      "id": "s_live",
+      "label": "5. 实时联动线上",
+      "sublabel": "诊股评分 · 6 路智选榜 · 盘后日报",
+      "x": 1225,
+      "y": 170,
+      "width": 190,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#6366F1",
+      "text_color": "#111827",
+      "font_size": 14
+    },
+    {
+      "id": "s_rollback",
+      "label": "不可变历史快照池（pool_revisions v1 → v2 → vN）",
+      "sublabel": "任意时刻一键回滚至历史版本，生成新 revision 并即时恢复上线前排名",
+      "x": 850,
+      "y": 318,
+      "width": 540,
+      "height": 58,
+      "shape": "rounded",
+      "fill": "#FFF7ED",
+      "stroke": "#EA580C",
+      "text_color": "#111827",
+      "font_size": 13.5
+    }
+  ],
+  "edges": [
+    {"from": "s_dsl", "to": "s_gate", "label": "IS 指标", "color": "#2563EB", "thickness": 2},
+    {"from": "s_gate", "to": "s_preview", "label": "|r| < 0.70", "color": "#059669", "thickness": 2},
+    {"from": "s_preview", "to": "s_registry", "label": "确认入池", "color": "#059669", "thickness": 2},
+    {"from": "s_registry", "to": "s_live", "label": "快照生效", "color": "#6366F1", "thickness": 2},
+    {"from": "s_registry", "to": "s_rollback", "label": "写入快照", "color": "#EA580C", "thickness": 2},
+    {"from": "s_rollback", "to": "s_live", "label": "一键回滚恢复", "style": "dashed", "color": "#EA580C", "thickness": 2}
+  ]
+}

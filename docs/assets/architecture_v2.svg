@@ -40,54 +40,54 @@
   <rect x="44.0" y="281.0" width="1152.0" height="126.0" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1" rx="8"/>
   <text x="52.0" y="297.0" font-size="13" fill="#999999" font-weight="bold">② 智能体决策与自进化层 · 可验证记忆 · 多轮编排 · Agentic RL</text>
   <rect x="44.0" y="475.0" width="1152.0" height="126.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1" rx="8"/>
-  <text x="52.0" y="491.0" font-size="13" fill="#999999" font-weight="bold">③ A 股物理零前视沙箱</text>
+  <text x="52.0" y="491.0" font-size="13" fill="#999999" font-weight="bold">③ A 股因果截断与防前视沙箱</text>
   <rect x="56.0" y="648.0" width="1128.0" height="116.0" fill="#FFF7ED" stroke="#FED7AA" stroke-width="1" rx="8"/>
   <text x="64.0" y="664.0" font-size="13" fill="#999999" font-weight="bold">④ 零幻觉证据护栏与双轨数据基座</text>
-  <path d="M 293.0,189.0 L 542.0,307.0" stroke="#2563EB" stroke-width="2" fill="none" marker-end="url(#arrow-c0)"/>
+  <path d="M 293.0,189.0 L 542.0,307.0" stroke="#2563EB" stroke-width="2" fill="none"/>
   <rect x="376.3" y="230.0" width="82.4" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="417.5" y="242.0" font-size="12" fill="#777777" text-anchor="middle">REST / 追问</text>
-  <path d="M 620.0,189.0 L 620.0,307.0" stroke="#2563EB" stroke-width="2" fill="none" marker-end="url(#arrow-c0)"/>
+  <path d="M 620.0,189.0 L 620.0,307.0" stroke="#2563EB" stroke-width="2" fill="none"/>
   <rect x="592.0" y="230.0" width="56.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="620.0" y="242.0" font-size="12" fill="#777777" text-anchor="middle">任务路由</text>
-  <path d="M 947.0,189.0 L 698.0,307.0" stroke="#2563EB" stroke-width="2" fill="none" marker-end="url(#arrow-c0)"/>
+  <path d="M 947.0,189.0 L 698.0,307.0" stroke="#2563EB" stroke-width="2" fill="none"/>
   <rect x="792.1" y="230.0" width="60.8" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="822.5" y="242.0" font-size="12" fill="#777777" text-anchor="middle">MCP 工具</text>
-  <path d="M 360.0,344.0 L 475.0,344.0" stroke="#6366F1" stroke-width="2" fill="none" marker-end="url(#arrow-default)"/>
+  <path d="M 360.0,344.0 L 475.0,344.0" stroke="#6366F1" stroke-width="2" fill="none"/>
   <rect x="389.5" y="326.0" width="56.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="417.5" y="338.0" font-size="12" fill="#777777" text-anchor="middle">经验注入</text>
-  <path d="M 880.0,344.0 L 765.0,344.0" stroke="#6366F1" stroke-width="2" fill="none" marker-end="url(#arrow-default)" stroke-dasharray="8,4"/>
+  <path d="M 880.0,344.0 L 765.0,344.0" stroke="#6366F1" stroke-width="2" fill="none" stroke-dasharray="8,4"/>
   <rect x="794.5" y="326.0" width="56.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="822.5" y="338.0" font-size="12" fill="#777777" text-anchor="middle">策略进化</text>
-  <path d="M 542.8,381.0 L 292.2,501.0" stroke="#059669" stroke-width="2" fill="none" marker-end="url(#arrow-default)"/>
+  <path d="M 542.8,381.0 L 292.2,501.0" stroke="#059669" stroke-width="2" fill="none"/>
   <rect x="389.5" y="423.0" width="56.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="417.5" y="435.0" font-size="12" fill="#777777" text-anchor="middle">个股体检</text>
-  <path d="M 620.0,381.0 L 620.0,501.0" stroke="#059669" stroke-width="2" fill="none" marker-end="url(#arrow-default)"/>
+  <path d="M 620.0,381.0 L 620.0,501.0" stroke="#059669" stroke-width="2" fill="none"/>
   <rect x="592.0" y="423.0" width="56.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="620.0" y="435.0" font-size="12" fill="#777777" text-anchor="middle">多路选股</text>
-  <path d="M 697.2,381.0 L 947.8,501.0" stroke="#059669" stroke-width="2" fill="none" marker-end="url(#arrow-default)"/>
+  <path d="M 697.2,381.0 L 947.8,501.0" stroke="#059669" stroke-width="2" fill="none"/>
   <rect x="790.9" y="423.0" width="63.2" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="822.5" y="435.0" font-size="12" fill="#777777" text-anchor="middle">回测/修复</text>
-  <path d="M 360.0,538.0 L 475.0,538.0" stroke="#E53935" stroke-width="2" fill="none" marker-end="url(#arrow-default)"/>
+  <path d="M 360.0,538.0 L 475.0,538.0" stroke="#E53935" stroke-width="2" fill="none"/>
   <rect x="389.5" y="520.0" width="56.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="417.5" y="532.0" font-size="12" fill="#777777" text-anchor="middle">短板联动</text>
-  <path d="M 1025.0,501.0 L 1025.0,381.0" stroke="#6366F1" stroke-width="2" fill="none" marker-end="url(#arrow-default)" stroke-dasharray="8,4"/>
+  <path d="M 1025.0,501.0 L 1025.0,381.0" stroke="#6366F1" stroke-width="2" fill="none" stroke-dasharray="8,4"/>
   <rect x="991.0" y="423.0" width="68.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="1025.0" y="435.0" font-size="12" fill="#777777" text-anchor="middle">RLVR 反馈</text>
-  <path d="M 244.7,575.0 L 322.7,672.0" stroke="#EA580C" stroke-width="2" fill="none" marker-end="url(#arrow-c3)"/>
+  <path d="M 244.7,575.0 L 322.7,672.0" stroke="#EA580C" stroke-width="2" fill="none"/>
   <rect x="255.7" y="605.5" width="56.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="283.7" y="617.5" font-size="12" fill="#777777" text-anchor="middle">证据回填</text>
-  <path d="M 560.5,575.0 L 404.6,672.0" stroke="#EA580C" stroke-width="2" fill="none" marker-end="url(#arrow-c3)"/>
+  <path d="M 560.5,575.0 L 404.6,672.0" stroke="#EA580C" stroke-width="2" fill="none"/>
   <rect x="448.6" y="605.5" width="68.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="482.6" y="617.5" font-size="12" fill="#777777" text-anchor="middle">零幻觉话术</text>
-  <path d="M 999.7,575.0 L 933.3,672.0" stroke="#EA580C" stroke-width="2" fill="none" marker-end="url(#arrow-c3)"/>
+  <path d="M 999.7,575.0 L 933.3,672.0" stroke="#EA580C" stroke-width="2" fill="none"/>
   <rect x="938.5" y="605.5" width="56.0" height="16" fill="#FFFFFF" rx="3" opacity="0.85"/>
   <text x="966.5" y="617.5" font-size="12" fill="#777777" text-anchor="middle">因子读写</text>
   <rect x="70.0" y="115.0" width="290.0" height="74.0" fill="#FFFFFF" stroke="#2563EB" stroke-width="2" rx="8"/>
   <text x="215.0" y="148.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">现代三栏 Web App (FastAPI)</text>
-  <text x="215.0" y="165.8" font-size="12" fill="#888888" text-anchor="middle">TradingView K线 · 6项纪律 · 拼音自选 · 双主题</text>
+  <text x="215.0" y="165.8" font-size="12" fill="#888888" text-anchor="middle">K线 · 6项纪律 · 因子影响预览 · CORS/Bearer 鉴权</text>
   <rect x="475.0" y="115.0" width="290.0" height="74.0" fill="#FFFFFF" stroke="#2563EB" stroke-width="2" rx="8"/>
-  <text x="620.0" y="148.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">双轨 CLI &amp; 盘后日报推送</text>
-  <text x="620.0" y="165.8" font-size="12" fill="#888888" text-anchor="middle">alphaforge demo/fetch/score/digest · Webhook</text>
+  <text x="620.0" y="148.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">双轨 CLI &amp; SSRF 安全日报推送</text>
+  <text x="620.0" y="165.8" font-size="12" fill="#888888" text-anchor="middle">alphaforge demo/fetch/score/digest · IP 固定 Webhook</text>
   <rect x="880.0" y="115.0" width="290.0" height="74.0" fill="#FFFFFF" stroke="#2563EB" stroke-width="2" rx="8"/>
   <text x="1025.0" y="148.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">FastMCP 标准工具协议</text>
   <text x="1025.0" y="165.8" font-size="12" fill="#888888" text-anchor="middle">外部 Agent 接入 · PreToolHook 前置安全门控</text>
@@ -96,7 +96,7 @@
   <text x="215.0" y="357.8" font-size="12" fill="#888888" text-anchor="middle">冲突裁决 · Bootstrap 95% CI 门控 · 防毒丸自愈</text>
   <rect x="475.0" y="307.0" width="290.0" height="74.0" fill="#FFFFFF" stroke="#4F46E5" stroke-width="2" rx="8"/>
   <text x="620.0" y="340.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">Multi-Turn Tool-Calling Agent</text>
-  <text x="620.0" y="357.8" font-size="12" fill="#888888" text-anchor="middle">本地 Qwen3.5 / OpenAI API · 多步编排与追问</text>
+  <text x="620.0" y="357.8" font-size="12" fill="#888888" text-anchor="middle">OpenAI Chat &amp; /v1/responses 安全回退 · 本地 Qwen</text>
   <rect x="880.0" y="307.0" width="290.0" height="74.0" fill="#FFFFFF" stroke="#6366F1" stroke-width="2" rx="8"/>
   <text x="1025.0" y="340.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">Agentic RL 自进化训练闭环</text>
   <text x="1025.0" y="357.8" font-size="12" fill="#888888" text-anchor="middle">Action-Only SFT + 在线 GRPO · 打破模式坍缩</text>
@@ -113,8 +113,22 @@
   <text x="350.0" y="702.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">Evidence-ID {{E#}} 确定性填数与合规红线</text>
   <text x="350.0" y="719.8" font-size="12" fill="#888888" text-anchor="middle">所有股价 / 评分 / 排名直连沙箱回填 · FActScore-F1 91.2% · 红线违约 0.0%</text>
   <rect x="660.0" y="672.0" width="500.0" height="68.0" fill="#FFFFFF" stroke="#EA580C" stroke-width="2" rx="8"/>
-  <text x="910.0" y="702.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">双轨行情数据与 SQLite 持久账本</text>
-  <text x="910.0" y="719.8" font-size="12" fill="#888888" text-anchor="middle">因果后复权 A 股快照 + 5 秒仿真演示包 · AlphaStore 因子库 &amp; 自选/日报存储</text>
+  <text x="910.0" y="702.8" font-size="15" fill="#111827" text-anchor="middle" font-weight="bold">双轨行情数据 · FactorRegistry 版本池 · SQLite WAL</text>
+  <text x="910.0" y="719.8" font-size="12" fill="#888888" text-anchor="middle">因果后复权快照 + 5 秒仿真包 · 活跃因子快照 &amp; 一键回滚 · 自选/日报账本</text>
   <text x="620.0" y="38.0" font-size="25" fill="#111827" text-anchor="middle">AlphaForge-Agent 系统总体架构</text>
-  <text x="620.0" y="65.0" font-size="13" fill="#6B7280" text-anchor="middle">物理零前视 A 股金融沙箱 × 多轮智能体与可验证记忆 × 现代三栏金融工作台</text>
+  <text x="620.0" y="65.0" font-size="13" fill="#6B7280" text-anchor="middle">物理截断因果 A 股沙箱 × 版本化 FactorRegistry 闭环 × 安全加固 FastAPI / CLI / MCP</text>
+
+  <polygon points="542.0,307.0 531.4,307.1 535.4,298.8" fill="#2563EB" />
+  <polygon points="620.0,307.0 615.4,297.5 624.6,297.5" fill="#2563EB" />
+  <polygon points="698.0,307.0 704.6,298.8 708.6,307.1" fill="#2563EB" />
+  <polygon points="475.0,344.0 465.5,348.6 465.5,339.4" fill="#6366F1" />
+  <polygon points="765.0,344.0 774.5,339.4 774.5,348.6" fill="#6366F1" />
+  <polygon points="292.2,501.0 298.8,492.7 302.8,501.0" fill="#059669" />
+  <polygon points="620.0,501.0 615.4,491.5 624.6,491.5" fill="#059669" />
+  <polygon points="947.8,501.0 937.2,501.0 941.2,492.7" fill="#059669" />
+  <polygon points="475.0,538.0 465.5,542.6 465.5,533.4" fill="#E53935" />
+  <polygon points="1025.0,381.0 1029.6,390.5 1020.4,390.5" fill="#6366F1" />
+  <polygon points="322.7,672.0 313.2,667.5 320.3,661.7" fill="#EA580C" />
+  <polygon points="404.6,672.0 410.2,663.1 415.1,670.9" fill="#EA580C" />
+  <polygon points="933.3,672.0 934.9,661.6 942.5,666.8" fill="#EA580C" />
 </svg>
