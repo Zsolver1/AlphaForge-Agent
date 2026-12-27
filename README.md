@@ -16,7 +16,7 @@
 
 </div>
 
-![AlphaForge-Agent 智选量化 Web 工作台预览](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/webapp_preview_light.jpg)
+![AlphaForge-Agent 智选量化现代三栏金融 Web App 预览](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/webapp_v2_trading_workspace.jpg)
 
 ---
 
@@ -26,7 +26,8 @@
 
 | 模块 | 普通用户能直接用什么 | 底层硬核保障 |
 | :--- | :--- | :--- |
-| **个股全面体检** | 搜索任意 A 股或点自选股，查看行情/K线、0–100 综合得分、行业排名、核心亮点与短板提示，并可回看历史任意日期做「事后盲测验证」 | 物理截断日期零前视；`{{E#}}` 证据编号确定性填数，**`FActScore-F1 91.2%`**、**违规承诺 `0.0%`** |
+| **个股全面体检 & 6 项交易纪律** | 三栏原生金融工作台：拼音/代码搜股（如 `gzmt` → 贵州茅台）、SQLite 持久化自选股与批量导入、TradingView 原生 K 线、**6 项量化纪律检查**（均线排列 / MA5 乖离防追高 / 20日波动 / 行业估值 / 换手冷静度 / ST·涨跌停安全）+ 0–100 综合分与时光机盲测 | 物理截断日期零前视；`{{E#}}` 证据编号确定性填数，**`FActScore-F1 91.2%`**、**违规承诺 `0.0%`** |
+| **大盘板块轮动 & 盘后日报推送** | 顶部实时盘面情绪条 + **领涨/领跌行业前 5 与龙头一键直达**；右上角一键生成盘后 Markdown 日报，支持复制或直推飞书/企微 Webhook，支持**浅色 / 深色双主题切换** | 所有盘面与板块指标严格按选定交易日截面实时计算，绝无未来信息泄漏 |
 | **今日智选榜 & 找更优替代** | 一键切换 5 种投资风格（稳健红利 / 均衡优选 / 低波防守 / 超跌反弹 / 趋势强势）；查到某只股的短板后，一键找**同类更优替代股** | 6 路动态配额补位 + CGIR 扬长补短 + 高换手降温 + MMR 去雷同，**组合相关性直降 `-58.7%`**（`0.356 → 0.147`） |
 | **对榜单实时追问重算** | 点按钮即可现场解答：「为什么第 1 名领跑？」「为什么某只股没上榜？」「改选低波防守会换谁？」 | 拒绝套话模板，全部基于当日截面与权重真实重算返回对比差异 |
 | **A 股实盘约束策略回测** | 内置 4 套白话选股模板（也支持自定义公式），一键回测并检查新策略与旧策略是否重复，自动剥离重叠部分 | 零 `eval` 安全 AST 拦截未来函数；内置 T+1、分板块涨跌停拦截、ST/停牌过滤与买 5 / 卖 15 bps 成本 |
@@ -45,35 +46,35 @@ cd AlphaForge-Agent
 pip install -e ".[dev,ui,data]"
 ```
 
-### 2. 轨道 A：5 秒内置演示直接启动 Web 界面（零下载 · 开箱即用）
+### 2. 轨道 A：5 秒启动现代 FastAPI 金融 Web 工作台（零构建 · 开箱即用）
 
 ```bash
-# 校验内置仿真演示包并一键拉起 Web 工作台（默认 http://localhost:8501）
-alphaforge demo --launch-ui
-```
+# 方式 1：直接启动现代三栏金融 Web App（FastAPI + TradingView K线，默认 http://127.0.0.1:8000）
+alphaforge ui --port 8000
 
-或直接运行 Streamlit 前端：
-
-```bash
-# Linux / macOS
-PYTHONPATH=src streamlit run src/alphaforge/ui/app.py
+# 或在源码目录直接运行
+PYTHONPATH=src python -m alphaforge.web --port 8000
 
 # Windows PowerShell
 $env:PYTHONPATH = "src"
-streamlit run src\alphaforge\ui\app.py
+python -m alphaforge.web --port 8000
+
+# 方式 2：5 秒纯合成校准演示并自动拉起 Web 工作台（零行情下载）
+alphaforge demo --launch-ui --port 8000
 ```
 
-> 启动后点击右上角 **「⚙️ 设置」** 即可按需接入你的本地模型（如 Qwen3.5 / Ollama / vLLM）或任意 OpenAI 兼容 API（Base URL + Model ID + API Key）；不填 Key 也能正常使用全部诊股、选股、问答重算与策略回测功能。
+> 启动后打开 http://127.0.0.1:8000 即可体验完整三栏交易工作台（支持 `Ctrl+K` 拼音快捷搜股、浅/深色主题切换与盘后日报抽屉）；点击右上角 **「设置」** 即可按需接入本地 Qwen / Ollama / OpenAI 兼容 API（不填 Key 也可完整使用诊股、选股、回测与日报功能）。如需旧版 Streamlit 看板可附加 `--legacy-streamlit`。
 
-### 3. 轨道 B：按需拉取本地真实 A 股 · CLI · 严谨评测 · FastMCP
+### 3. 轨道 B：按需拉取本地真实 A 股 · CLI · 日报推送 · 严谨评测 · FastMCP
 
 ```bash
 # 1) 本地按需拉取真实沪深 300 日线（遵守源站条款，行情数据不进入 Git 仓库）
 alphaforge fetch --source baostock --universe csi300 --start 2024-01-01 --end 2026-12-25
 
-# 2) CLI 极速体验个股真实打分 & 同类扬长补短荐股
+# 2) CLI 极速体验个股真实打分、同类扬长补短荐股与盘后日报生成/推送
 alphaforge score 贵州茅台 --as-of latest
 alphaforge recommend --style defensive_value --anchor 000001.SZ --improve-dim volatility
+alphaforge digest --style defensive_value --as-of latest
 
 # 3) 一键运行组合边际 ΔSharpe + 32 截面 MMR Pareto + 记忆污染自愈全套评测
 alphaforge eval --data data/processed/ashare_top500.npz --out runs/rigorous_eval_report.json
@@ -201,8 +202,9 @@ AlphaForge-Agent/
 │   ├── harness/      # 可验证持久记忆（冲突检测+Bootstrap CI 裁决）、0.70 相关性墙、w-Sweep、PreToolHook 与 FastMCP
 │   ├── rl/           # Action-Only SFT + 在线 GRPO + 验证门控 H-Step 自进化闭环
 │   ├── eval/         # 60 题封存评测、Walk-Forward、组合 ΔSharpe、MMR IR Pareto、记忆污染自愈与 5 组外部 Baseline
-│   ├── cli.py        # 双轨 CLI（alphaforge demo | fetch | score | recommend | eval | ui）
-│   └── ui/           # 清爽浅色金融 App 4 页工作台（诊股选股联动 · 策略回测 · AI 经验与实测 · 思考过程回放）
+│   ├── cli.py        # 双轨 CLI（alphaforge demo | fetch | score | recommend | digest | eval | ui）
+│   ├── web/          # FastAPI REST 后端 + 零构建现代三栏金融 Web App（TradingView K线 · 6项纪律检查 · 拼音搜股 · 浅/深双主题 · 日报推送）
+│   └── ui/           # 兼容保留的 Streamlit 4 页工作台（`alphaforge ui --legacy-streamlit`）
 ├── data/demo/        # 固定种子纯合成校准演示包（含 SHA-256 清单与预计算轨迹，零版权风险 5 秒开箱）
 ├── playbook/         # Context-as-Code 进化技能库 (skills.json / skills.md)
 └── tests/            # 20 项严格零告警单测（防前视扰动、涨跌停、相关性墙、CGIR、冲突裁决、记忆污染与双轨 CLI）

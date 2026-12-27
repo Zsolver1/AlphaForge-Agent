@@ -330,12 +330,32 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
-    app_file = Path(__file__).resolve().parent / "ui" / "app.py"
     env_data = args.data
     if env_data and not Path(env_data).exists():
         build_demo_bundle(DEMO_DIR)
-    cmd = [sys.executable, "-m", "streamlit", "run", str(app_file), "--server.port", str(args.port)]
+    if getattr(args, "legacy_streamlit", False):
+        app_file = Path(__file__).resolve().parent / "ui" / "app.py"
+        cmd = [sys.executable, "-m", "streamlit", "run", str(app_file), "--server.port", str(args.port)]
+        return subprocess.call(cmd)
+    cmd = [sys.executable, "-m", "alphaforge.web", "--host", getattr(args, "host", "127.0.0.1"), "--port", str(args.port)]
+    if env_data:
+        cmd.extend(["--data", str(env_data)])
     return subprocess.call(cmd)
+
+
+def cmd_digest(args: argparse.Namespace) -> int:
+    from alphaforge.web.analytics import WatchlistStore, generate_daily_digest, push_digest_webhook
+
+    panel = _load_panel_auto(args.data)
+    target_date = str(panel.dates[-1]) if args.as_of == "latest" else args.as_of
+    wl_store = WatchlistStore(Path("runs/cockpit_user.db"))
+    wl = wl_store.ensure_defaults(panel)
+    digest = generate_daily_digest(panel, as_of_date=target_date, style=args.style, watchlist_codes=wl, top_k=args.top_k)
+    print(digest["markdown"])
+    if args.push_webhook:
+        res = push_digest_webhook(args.push_webhook, f"智选量化 · A股盘后体检日报 ({target_date})", digest["markdown"])
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -382,10 +402,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--out", default="runs/rigorous_eval_report.json")
     p_ev.set_defaults(func=cmd_eval)
 
-    p_ui = sub.add_parser("ui", help="Launch dark fintech Streamlit cockpit")
+    p_ui = sub.add_parser("ui", help="Launch modern FastAPI Web App (or --legacy-streamlit)")
     p_ui.add_argument("--data", default=None)
-    p_ui.add_argument("--port", type=int, default=8501)
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=8000)
+    p_ui.add_argument("--legacy-streamlit", action="store_true")
     p_ui.set_defaults(func=cmd_ui)
+
+    p_dig = sub.add_parser("digest", help="Generate daily A-share digest Markdown (optionally push to webhook)")
+    p_dig.add_argument("--data", default=None)
+    p_dig.add_argument("--as-of", default="latest")
+    p_dig.add_argument("--style", default="defensive_value")
+    p_dig.add_argument("--top-k", type=int, default=5)
+    p_dig.add_argument("--push-webhook", default="")
+    p_dig.set_defaults(func=cmd_digest)
 
     return p
 

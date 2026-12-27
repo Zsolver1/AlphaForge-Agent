@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>智选量化 · A股诊股、智能选股与策略回测工作台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <script defer src="/static/vendor/lightweight-charts.js"></script>
+  <script defer src="/static/app.js?v=3"></script>
+</head>
+<body>
+  <!-- Sticky 52px App Topbar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand" id="brand-home" title="返回首页">
+        <div class="brand-mark">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 17 9 11 13 15 21 7"></polyline>
+            <polyline points="15 7 21 7 21 13"></polyline>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">智选量化 <span class="brand-tag">AlphaForge</span></div>
+          <div class="brand-sub" id="data-source-badge">加载行情中…</div>
+        </div>
+      </div>
+
+      <nav class="main-nav" role="tablist">
+        <button class="nav-btn active" data-tab="workspace" role="tab">诊股选股</button>
+        <button class="nav-btn" data-tab="backtest" role="tab">策略回测</button>
+        <button class="nav-btn" data-tab="experience" role="tab">AI 经验与实测</button>
+        <button class="nav-btn" data-tab="replay" role="tab">思考过程回放</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <button class="cmd-trigger" id="btn-open-cmd" title="快捷键 Ctrl+K">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span>搜股票 / 拼音</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+
+      <div class="popover-anchor">
+        <button class="hdr-btn" id="btn-date-popover" title="切换历史回看日期（物理零前视）">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+          <span id="date-btn-label">回看日期</span>
+        </button>
+        <div class="popover-panel hidden" id="date-popover">
+          <div class="pop-title">历史时光机（物理零前视）</div>
+          <p class="pop-desc">仅使用选定交易日及之前行情，绝不偷看未来价格。</p>
+          <label class="field-lbl" for="select-as-of">回看交易日</label>
+          <select id="select-as-of" class="input-ctrl"></select>
+          <label class="field-lbl" for="select-reveal" style="margin-top:10px;">事后盲测验证窗口</label>
+          <select id="select-reveal" class="input-ctrl">
+            <option value="0">不查看后续（纯盲测）</option>
+            <option value="5">验证后 5 个交易日</option>
+            <option value="10" selected>验证后 10 个交易日</option>
+            <option value="20">验证后 20 个交易日</option>
+          </select>
+        </div>
+      </div>
+
+      <button class="hdr-btn" id="btn-open-digest" title="生成今日盘后体检日报并支持复制或推送">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/><path d="M18 14h-8M15 18h-5M10 6h8v4h-8V6Z"/></svg>
+        <span>日报</span>
+      </button>
+
+      <button class="hdr-btn icon-only" id="btn-toggle-theme" title="切换浅色 / 深色主题">
+        <svg id="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <svg id="icon-moon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      </button>
+
+      <button class="hdr-btn" id="btn-open-settings" title="AI 大模型连接与系统设置">
+        <span class="status-dot off" id="ai-status-dot"></span>
+        <span>设置</span>
+      </button>
+
+      <button class="hdr-btn mobile-only" id="btn-toggle-right-rail">
+        <span>智选榜</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- 38px Market Pulse & Sector Rotation Bar -->
+  <div class="market-bar" id="market-bar">
+    <div class="market-breadth" id="market-breadth">
+      <span class="muted">盘面数据加载中…</span>
+    </div>
+    <div class="sector-strip" id="sector-strip"></div>
+  </div>
+
+  <!-- TAB 1: 3-Column Trading Workspace -->
+  <main class="view active" id="view-workspace">
+    <div class="workspace-grid">
+      <!-- Left Rail (248px): Persistent Watchlist & Pinyin Search -->
+      <aside class="rail-left panel">
+        <div class="rail-header">
+          <span class="rail-title">我的自选</span>
+          <button class="link-btn" id="btn-open-import">+ 批量导入</button>
+        </div>
+
+        <div class="search-wrap">
+          <input
+            type="text"
+            id="rail-search-input"
+            class="search-input"
+            placeholder="搜代码 / 名称 / 拼音 (如 gzmt)"
+            autocomplete="off"
+          />
+          <div class="search-dropdown hidden" id="rail-search-dropdown"></div>
+        </div>
+
+        <div class="watchlist-scroll" id="watchlist-list">
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+        </div>
+
+        <div class="rail-footer">
+          点击任意股票立即切换行情与诊股
+        </div>
+      </aside>
+
+      <!-- Center Stage: Quote -> K-Line -> 6-Item Discipline Checklist -> Diagnosis -->
+      <section class="center-stage">
+        <!-- Quote & K-Line Panel -->
+        <div class="panel quote-panel">
+          <div class="quote-top">
+            <div class="quote-identity">
+              <h1 class="stock-name" id="q-name">--</h1>
+              <span class="stock-code" id="q-code">--</span>
+              <span class="pill pill-slate" id="q-industry">--</span>
+              <span class="pill" id="q-grade-badge">--</span>
+              <div class="risk-badges" id="q-risk-badges"></div>
+            </div>
+            <div class="quote-actions">
+              <button class="btn btn-secondary btn-sm" id="btn-star-current">☆ 加自选</button>
+            </div>
+          </div>
+
+          <div class="quote-hero">
+            <div class="quote-price-col">
+              <div class="price-big" id="q-close">--</div>
+              <div class="price-delta" id="q-delta">--</div>
+            </div>
+            <div class="quote-metrics" id="q-metrics-grid"></div>
+          </div>
+
+          <div class="chart-toolbar">
+            <div class="chart-ohlc-readout" id="chart-readout">
+              <span class="muted">移动鼠标查看每日开高低收与均线</span>
+            </div>
+            <div class="seg-group" id="kline-period-group">
+              <button class="seg-btn" data-days="20">20日</button>
+              <button class="seg-btn active" data-days="60">60日</button>
+              <button class="seg-btn" data-days="120">120日</button>
+              <button class="seg-btn" data-days="0">全部</button>
+            </div>
+          </div>
+          <div class="kline-container" id="kline-chart"></div>
+        </div>
+
+        <!-- 6-Item Quantitative Discipline Checklist -->
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">6 项量化交易纪律检查</h2>
+              <p class="panel-sub">基于截至当日真实行情自动计算（不含未来数据），快速排查追高、高波与交易限制风险</p>
+            </div>
+            <span class="pill pill-blue" id="checklist-summary-pill">--</span>
+          </div>
+          <div class="checklist-grid" id="checklist-grid"></div>
+        </div>
+
+        <!-- Grounded Diagnosis & Factor Attribution -->
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">综合量化体检报告</h2>
+              <p class="panel-sub" id="diag-rank-line">--</p>
+            </div>
+            <div class="score-big-wrap">
+              <span class="score-big" id="diag-score">--</span>
+              <span class="score-denom">/ 100</span>
+            </div>
+          </div>
+
+          <div class="score-meter">
+            <div class="score-meter-band" id="diag-meter-band"></div>
+            <div class="score-meter-dot" id="diag-meter-dot"></div>
+          </div>
+          <div class="score-scale">
+            <span>0 偏弱</span><span>50 全市场均值</span><span>100 强势</span>
+          </div>
+
+          <div class="tm-banner hidden" id="diag-tm-banner"></div>
+
+          <div class="diag-split">
+            <div class="diag-box diag-pos">
+              <div class="diag-box-title up">核心亮点（加分项）</div>
+              <div id="diag-pos-list"></div>
+            </div>
+            <div class="diag-box diag-neg">
+              <div class="diag-box-title down">主要短板（扣分项）</div>
+              <div id="diag-neg-list"></div>
+            </div>
+          </div>
+
+          <div class="factor-bars" id="diag-factor-bars"></div>
+
+          <div class="diag-cta-row">
+            <button class="btn btn-primary btn-full" id="btn-cgir-upgrade">
+              找和该股风格相近、但补齐短板的更优替代股 →
+            </button>
+          </div>
+
+          <!-- Optional Live AI Question Bar -->
+          <div class="ai-inline-bar">
+            <input
+              type="text"
+              id="ai-ask-input"
+              class="input-ctrl"
+              placeholder="连接大模型后，可在此直接用大白话追问这只股票（点击右上角「设置」填入 API）"
+            />
+            <button class="btn btn-secondary" id="btn-ai-ask">AI 追问</button>
+          </div>
+          <div class="ai-answer-box hidden" id="ai-answer-box"></div>
+        </div>
+      </section>
+
+      <!-- Right Rail (364px): Smart Picks + Counterfactuals -->
+      <aside class="rail-right panel" id="right-rail">
+        <div class="rail-header">
+          <div>
+            <div class="rail-title">今日智选榜</div>
+            <div class="rail-sub-hint">点选风格 · 点击卡片联动左图</div>
+          </div>
+          <div class="popover-anchor">
+            <button class="btn btn-secondary btn-xs" id="btn-rec-filter">🎛️ 筛选</button>
+            <div class="popover-panel popover-right hidden" id="rec-filter-popover">
+              <div class="pop-title">筛选偏好微调</div>
+              <label class="field-lbl">推荐数量：<b id="lbl-topk">5</b> 只</label>
+              <input type="range" id="range-topk" min="3" max="8" step="1" value="5" class="range-ctrl" />
+              <label class="field-lbl">避开过热股力度：<b id="lbl-crowd">0.15</b></label>
+              <input type="range" id="range-crowd" min="0" max="0.4" step="0.05" value="0.15" class="range-ctrl" />
+              <label class="field-lbl">集中 vs 分散 (MMR λ)：<b id="lbl-mmr">0.72</b></label>
+              <input type="range" id="range-mmr" min="0.4" max="1.0" step="0.02" value="0.72" class="range-ctrl" />
+              <div class="pop-divider"></div>
+              <label class="field-lbl">同类替代重点改善维度</label>
+              <select id="select-improve-dim" class="input-ctrl"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="style-pills" id="style-pills"></div>
+        <div class="rec-health-row" id="rec-health-row"></div>
+
+        <div class="anchor-banner hidden" id="anchor-banner">
+          <div id="anchor-banner-text"></div>
+          <button class="btn btn-secondary btn-xs" id="btn-clear-anchor">恢复全市场</button>
+        </div>
+
+        <div class="rec-list" id="rec-list">
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+        </div>
+
+        <!-- Live Counterfactual Q&A (Non-destructive) -->
+        <div class="cf-section">
+          <div class="cf-title">对榜单有疑问？现场重算解答</div>
+          <div class="cf-btn-row">
+            <button class="btn btn-secondary btn-xs" id="btn-cf-why1">💡 为什么第1名领跑？</button>
+            <button class="btn btn-secondary btn-xs" id="btn-cf-reweight">🛡️ 改选低波会换谁？</button>
+          </div>
+          <div class="cf-whynot-row">
+            <input type="text" id="cf-whynot-input" class="input-ctrl input-sm" placeholder="输入股票名或代码查落选原因（如 贵州茅台）" />
+            <button class="btn btn-secondary btn-xs" id="btn-cf-whynot">查原因</button>
+          </div>
+          <div class="cf-result hidden" id="cf-result-box"></div>
+        </div>
+
+        <details class="clean-details">
+          <summary>查看底层 6 路选股通道与纯文本话术</summary>
+          <div id="channel-audit-wrap" class="channel-audit-wrap"></div>
+          <div class="pitch-copy-head">
+            <span>确定性数据话术</span>
+            <button class="link-btn" id="btn-copy-pitch">复制文本</button>
+          </div>
+          <pre class="pitch-pre" id="grounded-pitch-pre"></pre>
+        </details>
+      </aside>
+    </div>
+  </main>
+
+  <!-- TAB 2: Strategy Backtest & Overlap Deduplication -->
+  <main class="view" id="view-backtest">
+    <div class="page-wrap">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">选股策略历史实盘回测</h2>
+            <p class="panel-sub">内置 A 股真实约束（次日开盘成交 · T+1 限制 · 分板块涨跌停拦截 · 买5/卖15bps 手续费 · 行业市值中性化）</p>
+          </div>
+        </div>
+        <div class="step-label"><span class="step-num">1</span> 点选现成策略模板，或直接在下方自定义修改</div>
+        <div class="preset-grid" id="preset-grid"></div>
+        <p class="preset-tagline" id="preset-tagline"></p>
+
+        <div class="bt-inputs">
+          <div class="bt-field">
+            <label class="field-lbl" for="bt-expr">策略公式（量化表达式）</label>
+            <input type="text" id="bt-expr" class="input-ctrl mono" />
+          </div>
+          <div class="bt-field">
+            <label class="field-lbl" for="bt-peer">用于查重的旧策略公式（可选）</label>
+            <input type="text" id="bt-peer" class="input-ctrl mono" />
+          </div>
+        </div>
+
+        <details class="clean-details" style="margin:10px 0 12px 0;">
+          <summary>📖 看不懂公式？展开查看常用指标白话对照</summary>
+          <div class="cheatsheet">
+            <div><b>行情字段：</b><code>close</code> 收盘价 · <code>open</code> 开盘价 · <code>returns</code> 日涨跌幅 · <code>volume</code> 成交量 · <code>turnover</code> 换手率</div>
+            <div><b>估值字段：</b><code>pe_ttm</code> 市盈率 · <code>pb</code> 市净率 · <code>dv_ttm</code> 股息率</div>
+            <div><b>常用函数：</b><code>rank(x)</code> 全市场排名 · <code>group_rank(x)</code> 行业内排名 · <code>ts_mean(x, d)</code> 近 d 日均值 · <code>ts_std(x, d)</code> 近 d 日波动 · <code>decay_linear(x, d)</code> 线性衰减平滑</div>
+            <div><b>防偷看红线：</b><code>delay(x, n)</code> 中 <code>n</code> 必须为正整数，负数会触发零前视安全门控拦截。</div>
+          </div>
+        </details>
+
+        <div class="bt-btn-row">
+          <button class="btn btn-primary" id="btn-run-bt">▶ 运行 A 股实盘约束回测</button>
+          <button class="btn btn-secondary" id="btn-run-repair">⚖️ 策略查重与自动去重优化 (0.70 相关性墙)</button>
+        </div>
+        <div class="error-banner hidden" id="bt-error"></div>
+      </div>
+
+      <div class="panel hidden" id="bt-result-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">历史实盘回测成绩单</h2>
+            <p class="panel-sub" id="bt-period-sub">--</p>
+          </div>
+        </div>
+        <div class="kpi-grid-4" id="bt-kpi-grid"></div>
+        <div class="chart-section-title">累计净值走势（起点 = 1.00）</div>
+        <div class="svg-chart-box" id="bt-equity-chart"></div>
+      </div>
+
+      <div class="panel hidden" id="repair-result-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">策略查重与自动去重优化</h2>
+            <p class="panel-sub">扫描不同剥离比例，在保留选股能力的同时把与旧策略相似度压至 0.70 红线以下</p>
+          </div>
+        </div>
+        <div class="svg-chart-box" id="repair-chart"></div>
+        <div class="table-wrap" id="repair-table"></div>
+      </div>
+    </div>
+  </main>
+
+  <!-- TAB 3: AI Experience Library & Verified OOS Benchmarks -->
+  <main class="view" id="view-experience">
+    <div class="page-wrap">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title" id="skills-title">AI 实战经验库</h2>
+            <p class="panel-sub">系统在历史回测与诊股实战中总结有效规律，并经验证门控淘汰失效规则</p>
+          </div>
+        </div>
+        <div class="skills-grid" id="skills-grid"></div>
+      </div>
+
+      <div class="panel" id="bench-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">真实历史样本外实测成绩（纯盲测对比）</h2>
+            <p class="panel-sub">与 Direct-RAG、ReAct、Reflexion、AlphaAgent、RD-Agent(Q) 放在同一批未见过的真实 A 股日期上公平对比</p>
+          </div>
+        </div>
+        <div class="bench-charts-grid" id="bench-charts-grid"></div>
+        <div id="retrieval-6way-wrap" style="margin-top:16px;"></div>
+      </div>
+    </div>
+  </main>
+
+  <!-- TAB 4: AI Thinking & Safety Interception Replay -->
+  <main class="view" id="view-replay">
+    <div class="page-wrap">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">AI 思考与风控拦截过程回放</h2>
+            <p class="panel-sub">透明展示 AI 每一步调用了什么工具、拿到哪些数据，以及遇到偷看未来等违规指令时如何当场拦截并修正（内置脱敏演示样本）</p>
+          </div>
+        </div>
+        <div class="replay-selector-row">
+          <select id="select-replay-case" class="input-ctrl" style="max-width:520px;"></select>
+        </div>
+        <div class="kpi-grid-4" id="replay-kpi-grid" style="margin-top:12px;"></div>
+        <div class="replay-query" id="replay-query"></div>
+        <div class="timeline" id="replay-timeline"></div>
+        <div class="replay-final" id="replay-final"></div>
+      </div>
+
+      <div class="panel hidden" id="poison-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">抗干扰测试：历史经验被混入 20% 错误规则时能否自动自愈？</h2>
+            <p class="panel-sub">往经验库刻意混入 20% 毒丸规则后，对比各架构的任务成功率与误用错误经验比例</p>
+          </div>
+        </div>
+        <div class="svg-chart-box" id="poison-chart"></div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    风险提示：本工作台所有打分、纪律检查、榜单排序与历史回测均基于历史公开行情与量化规则自动计算，不含未来数据，仅供量化研究与复盘学习参考，不构成任何投资建议。
+  </footer>
+
+  <!-- Slide-Over Drawer Backdrop -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+
+  <!-- Slide-Over Drawer: Daily Digest & Push -->
+  <aside class="drawer hidden" id="drawer-digest">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title">盘后体检日报</div>
+        <div class="drawer-sub">大盘情绪 · 板块轮动 · 自选体检 · 今日智选</div>
+      </div>
+      <button class="icon-close" data-close-drawer>✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-actions">
+        <button class="btn btn-primary btn-sm" id="btn-gen-digest">刷新日报</button>
+        <button class="btn btn-secondary btn-sm" id="btn-copy-digest-md">复制 Markdown</button>
+        <button class="btn btn-secondary btn-sm" id="btn-copy-digest-txt">复制纯文本</button>
+      </div>
+      <pre class="digest-preview" id="digest-preview">正在生成日报…</pre>
+      <div class="pop-divider"></div>
+      <div class="field-lbl">可选：推送到飞书 / 企业微信 / 自定义 Webhook</div>
+      <div class="webhook-row">
+        <input type="text" id="digest-webhook-url" class="input-ctrl" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+        <button class="btn btn-secondary btn-sm" id="btn-push-digest">发送</button>
+      </div>
+      <div class="muted" id="digest-push-status" style="margin-top:6px;font-size:12px;"></div>
+    </div>
+  </aside>
+
+  <!-- Slide-Over Drawer: Settings & AI Model Config -->
+  <aside class="drawer hidden" id="drawer-settings">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title">系统与 AI 助手设置</div>
+        <div class="drawer-sub">密钥仅保存在本机浏览器中，不会写入代码仓库</div>
+      </div>
+      <button class="icon-close" data-close-drawer>✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="setting-row">
+        <div>
+          <div class="setting-lbl">启用 AI 智能对话追问</div>
+          <div class="setting-hint">支持 CC Switch / OpenAI 兼容中转或本地 Qwen3.5 / Ollama</div>
+        </div>
+        <input type="checkbox" id="cfg-use-llm" class="toggle-chk" />
+      </div>
+      <label class="field-lbl" for="cfg-base-url">接口地址 (Base URL，以 /v1 结尾)</label>
+      <input type="text" id="cfg-base-url" class="input-ctrl" placeholder="http://127.0.0.1:8000/v1" />
+      <label class="field-lbl" for="cfg-model" style="margin-top:10px;">模型名称 (Model ID)</label>
+      <input type="text" id="cfg-model" class="input-ctrl" placeholder="gpt-4o-mini / Qwen/Qwen3.5-4B" />
+      <label class="field-lbl" for="cfg-api-key" style="margin-top:10px;">API Key（留空则尝试读取环境变量）</label>
+      <input type="password" id="cfg-api-key" class="input-ctrl" placeholder="sk-..." />
+      <button class="btn btn-primary btn-full" id="btn-save-settings" style="margin-top:14px;">保存配置</button>
+      <div class="pop-divider"></div>
+      <div class="setting-info" id="settings-data-info"></div>
+    </div>
+  </aside>
+
+  <!-- Modal: Batch Watchlist Import -->
+  <div class="modal hidden" id="modal-import">
+    <div class="modal-card">
+      <div class="drawer-head">
+        <div>
+          <div class="drawer-title">批量导入自选股</div>
+          <div class="drawer-sub">粘贴代码、中文名或 CSV 列，自动去重识别</div>
+        </div>
+        <button class="icon-close" data-close-modal>✕</button>
+      </div>
+      <div class="modal-body">
+        <textarea id="import-textarea" class="textarea-ctrl" rows="5" placeholder="例如：&#10;600519 贵州茅台&#10;000001.SZ, 300750, 中国平安, 招商银行"></textarea>
+        <div class="import-mode-row">
+          <label><input type="radio" name="import-mode" value="merge" checked /> 合并到当前自选</label>
+          <label><input type="radio" name="import-mode" value="replace" /> 替换当前自选</label>
+        </div>
+        <div class="import-feedback hidden" id="import-feedback"></div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" data-close-modal>取消</button>
+          <button class="btn btn-primary" id="btn-submit-import">解析并导入</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Ctrl+K Quick Stock Command Palette -->
+  <div class="modal hidden" id="modal-cmd">
+    <div class="modal-card cmd-card">
+      <div class="cmd-input-wrap">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input type="text" id="cmd-search-input" placeholder="输入股票代码、中文名、行业或拼音首字母（如 gzmt / ndsd / yinhang）…" autocomplete="off" />
+        <kbd>ESC</kbd>
+      </div>
+      <div class="cmd-results" id="cmd-results"></div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+</body>
+</html>

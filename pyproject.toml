@@ -31,6 +31,9 @@ mcp = [
     "fastmcp>=2.0.0",
 ]
 ui = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pypinyin>=0.51.0",
     "streamlit>=1.36.0",
     "plotly>=5.22.0",
     "networkx>=3.2",
@@ -52,6 +55,9 @@ alphaforge = "alphaforge.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"alphaforge.web" = ["static/*", "static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
