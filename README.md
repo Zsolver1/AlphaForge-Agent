@@ -1,73 +1,114 @@
 <div align="center">
 
-# AlphaForge-Agent
+# 📈 AlphaForge-Agent · 智选量化
 
-**面向 A 股的自进化量化因子挖掘、个股可解释打分与可控多路主动荐股 Agent 框架**
+**A 股智能诊股、可控多路选股与自进化策略回测 Agent 工作台**
 
 [![CI](https://github.com/Zsolver1/AlphaForge-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Zsolver1/AlphaForge-Agent/actions/workflows/ci.yml)
-[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-38BDF8?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
-[![FastMCP](https://img.shields.io/badge/Protocol-FastMCP-818CF8)](src/alphaforge/harness/mcp_server.py)
-[![Local LLM](https://img.shields.io/badge/Model-Local%20LLM%20%7C%20OpenAI%20API-F59E0B)](#快速开始)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-1D4ED8?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-00A854.svg)](LICENSE)
+[![FastMCP](https://img.shields.io/badge/Protocol-FastMCP-6366F1)](src/alphaforge/harness/mcp_server.py)
+[![Model Support](https://img.shields.io/badge/LLM-Local%20Model%20%7C%20OpenAI%20API-F59E0B)](#快速开始5-秒开箱)
 
-**零幻觉证据填数** · **6 路动态配额 & CGIR 扬长补短** · **可验证持久记忆防污染自愈** · **5 秒双轨开箱 CLI**
+> 基于真实历史行情与多轮 Agent 的 **A 股诊股与智能选股工作台**：打开清爽 Web 界面即可搜股体检、按风格挑好股、一键找同类更优替代、按实盘规则回测策略，全程**零前视、零数字编造**，支持本地模型 / OpenAI 兼容 API / FastMCP。
+
+[**核心功能**](#-核心功能一览) · [**快速开始**](#-快速开始5-秒开箱) · [**系统架构**](#-系统架构) · [**设计决策**](#-核心模块设计决策why--对比方案--实测提升) · [**硬核实测**](#-核心评测表现) · [**项目结构**](#-项目结构)
 
 </div>
 
-![AlphaForge-Agent Dark Fintech Cockpit](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/cockpit_preview.jpg)
+![AlphaForge-Agent 智选量化 Web 工作台预览](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/webapp_preview_light.jpg)
 
 ---
 
-## 为什么选择 AlphaForge-Agent？
+## ✨ 核心功能一览
 
-传统量化 Agent 往往割裂成两派：**因子挖掘脚本**只输出公式却无法回答「某只股票现在值几分」，而**个股问答助手**缺乏真回测约束、容易编造数字且推荐高度同质化。
+传统股票 AI 往往割裂成两类：**量化回测脚本**只吐公式、普通人看不懂怎么选股；而**通用 AI 聊股助手**容易拍脑袋编造价格、忽视交易约束且推荐高度同质。`AlphaForge-Agent` 将**真实行情诊股**、**可控分散选股**与**自进化量化策略引擎**融为一体：
 
-`AlphaForge-Agent` 将**离线正交因子自进化**、**在线个股真实打分**与**搜推级多路可控荐股**融为一体，带来四大生产级优势：
-
-| 核心能力 | 解决什么痛点 | 实际收益 |
+| 模块 | 普通用户能直接用什么 | 底层硬核保障 |
 | :--- | :--- | :--- |
-| **可解释个股打分 & 证据填数** | LLM 聊股爱拍脑袋、易编造价格与收益承诺 | 0–100 全市场真实截面分 + 逐因子归因 + `{{E#}}` 确定性填数，**`FActScore-F1 91.2%`**、**对抗红线违约 `0.0%`** |
-| **CGIR 左右联动 & 6 路动态配额** | 荐股结果高度同质化、缺乏组合风控与可解释性 | 查出锚点短板后一键定向补齐，**组合相关性直降 `-58.7%`**（`0.356 → 0.147`）、**`NDCG@5 +18.6%`**，支持真实重算反事实解释 |
-| **防坑 A 股向量化沙箱** | 回测暗藏未来函数、忽视 T+1 / 涨跌停 / 高换手扣费 | 零 `eval` 安全 AST 物理杜绝前视，内置分板块涨跌停、ST/停牌过滤与买 5 / 卖 15 bps 成本，单测零告警 |
-| **自进化 RSI Skill Harness** | 因子挖掘撞相关性墙反复重复、策略退化无人把关 | `0.70` 相关性墙 + 秩空间残差 `w-Sweep` + 验证门控技能进化，**正交过墙率 `100%`**、**OOS 净夏普 `2.39`**、**最大回撤 `2.8%`** |
+| **个股全面体检** | 搜索任意 A 股或点自选股，查看行情/K线、0–100 综合得分、行业排名、核心亮点与短板提示，并可回看历史任意日期做「事后盲测验证」 | 物理截断日期零前视；`{{E#}}` 证据编号确定性填数，**`FActScore-F1 91.2%`**、**违规承诺 `0.0%`** |
+| **今日智选榜 & 找更优替代** | 一键切换 5 种投资风格（稳健红利 / 均衡优选 / 低波防守 / 超跌反弹 / 趋势强势）；查到某只股的短板后，一键找**同类更优替代股** | 6 路动态配额补位 + CGIR 扬长补短 + 高换手降温 + MMR 去雷同，**组合相关性直降 `-58.7%`**（`0.356 → 0.147`） |
+| **对榜单实时追问重算** | 点按钮即可现场解答：「为什么第 1 名领跑？」「为什么某只股没上榜？」「改选低波防守会换谁？」 | 拒绝套话模板，全部基于当日截面与权重真实重算返回对比差异 |
+| **A 股实盘约束策略回测** | 内置 4 套白话选股模板（也支持自定义公式），一键回测并检查新策略与旧策略是否重复，自动剥离重叠部分 | 零 `eval` 安全 AST 拦截未来函数；内置 T+1、分板块涨跌停拦截、ST/停牌过滤与买 5 / 卖 15 bps 成本 |
+| **AI 经验自进化与过程回放** | 查看 AI 从实战中总结出的有效规则，以及每一步工具调用与拦截违规指令的完整过程回放 | 冲突检测 + Bootstrap 95% CI 门控 + 多轮在线 GRPO，**20% 错误记忆注入下毒丸复用 `0.0%`**、**OOS 净夏普 `2.39`** |
+| **零 API 锁定 & MCP 生态** | 不连大模型也能完整使用诊股/选股/回测；接入任意 OpenAI 兼容接口或本地模型（Qwen / vLLM / Ollama）即可开启 AI 追问 | 提供标准 **FastMCP Server**，支持外部 Agent 与自定义 `PreToolHook` 安全插件接入 |
 
 ---
 
-## 个股打分 & CGIR 主动荐股预览
+## 🚀 快速开始（5 秒开箱）
 
-每一项个股得分、置信区间、行业排名与逐因子加减分归因均由真实 A 股截面矩阵确定性算出，并支持任意历史日期**零前视时光机盲测**与一键右侧 **CGIR 扬长补短荐股**：
+### 1. 安装依赖
 
-![Grounded Stock Scoring and CGIR Active Recommendation Showcase](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/scoring_showcase.jpg)
+```bash
+git clone https://github.com/Zsolver1/AlphaForge-Agent.git
+cd AlphaForge-Agent
+pip install -e ".[dev,ui,data]"
+```
 
-- **实时反事实实验室**：内置 *为什么推第 1 名* / *为什么不推指定股票* / *切换低波动权重如何重排* 三类工具，点击后真实改权重重算排序，拒绝空话解释。
-- **零 API 锁定**：原生兼容本地开源模型（`Qwen3.5` / `Qwen3` / vLLM / Ollama）及任意 OpenAI 兼容接口，同时提供标准 **FastMCP Server** 供外部 Agent 直接调用。
+### 2. 轨道 A：5 秒内置演示直接启动 Web 界面（零下载 · 开箱即用）
+
+```bash
+# 校验内置仿真演示包并一键拉起 Web 工作台（默认 http://localhost:8501）
+alphaforge demo --launch-ui
+```
+
+或直接运行 Streamlit 前端：
+
+```bash
+# Linux / macOS
+PYTHONPATH=src streamlit run src/alphaforge/ui/app.py
+
+# Windows PowerShell
+$env:PYTHONPATH = "src"
+streamlit run src\alphaforge\ui\app.py
+```
+
+> 启动后点击右上角 **「⚙️ 设置」** 即可按需接入你的本地模型（如 Qwen3.5 / Ollama / vLLM）或任意 OpenAI 兼容 API（Base URL + Model ID + API Key）；不填 Key 也能正常使用全部诊股、选股、问答重算与策略回测功能。
+
+### 3. 轨道 B：按需拉取本地真实 A 股 · CLI · 严谨评测 · FastMCP
+
+```bash
+# 1) 本地按需拉取真实沪深 300 日线（遵守源站条款，行情数据不进入 Git 仓库）
+alphaforge fetch --source baostock --universe csi300 --start 2024-01-01 --end 2026-12-25
+
+# 2) CLI 极速体验个股真实打分 & 同类扬长补短荐股
+alphaforge score 贵州茅台 --as-of latest
+alphaforge recommend --style defensive_value --anchor 000001.SZ --improve-dim volatility
+
+# 3) 一键运行组合边际 ΔSharpe + 32 截面 MMR Pareto + 记忆污染自愈全套评测
+alphaforge eval --data data/processed/ashare_top500.npz --out runs/rigorous_eval_report.json
+
+# 4) 作为标准 FastMCP Server 暴露全部确定性金融工具
+pip install -e ".[mcp]"
+python -m alphaforge.harness.mcp_server
+```
 
 ---
 
-## 系统架构
+## 🧩 系统架构
 
 ```mermaid
 flowchart LR
-    U["用户查股 / 主动荐股 / 因子挖掘"] --> A["Multi-Turn Agent<br/>(本地开源模型 / OpenAI API)"]
-    SM["RSI Skill Memory Harness<br/>(在线可靠度 · 失败复盘 · 验证门控)"] -->|"Top-K 技能注入"| A
+    U["用户查股 / 主动选股 / 策略回测"] --> A["Multi-Turn Agent<br/>(本地开源模型 / OpenAI API)"]
+    SM["可验证经验记忆 Harness<br/>(在线可靠度 · 冲突裁决 · 验证门控)"] -->|"Top-K 技能注入"| A
     A -->|"Tool Calling / FastMCP"| T["确定性金融工具箱"]
 
     subgraph Sandbox["A 股实盘防坑沙箱 (零前视 · T+1 · 涨跌停 · 5/15bps · 行业市值中性化)"]
-        T --> F["正交因子工厂<br/>零 eval AST · 0.70 相关性墙 · w-Sweep"]
-        T --> S["左侧个股真实打分<br/>0-100 截面分 · 因子归因 · 时光机"]
-        T --> R["右侧 6 路动态配额 & CGIR<br/>动态补位 · 拥挤度惩罚 · MMR · 反事实"]
+        T --> F["正交策略回测引擎<br/>零 eval AST · 0.70 相关性墙 · w-Sweep"]
+        T --> S["左侧个股真实打分<br/>0-100 截面分 · 亮点短板归因 · 时光机"]
+        T --> R["右侧 6 路动态配额 & CGIR<br/>动态补位 · 高换手降温 · MMR · 反事实重算"]
     end
 
-    S -->|"发现短板维度，一键联动"| R
-    Sandbox -->|"Evidence-ID {{E#}} 确定性填数"| H["零幻觉推荐话术框"]
+    S -->|"识别短板，一键联动"| R
+    Sandbox -->|"Evidence-ID {{E#}} 确定性填数"| H["零幻觉选股解读"]
     Sandbox -->|"RLVR 闭环反馈"| SM
 ```
 
 ---
 
-## 核心模块设计决策（Why → 对比方案 → 实测提升）
+## 🔍 核心模块设计决策（Why → 对比方案 → 实测提升）
 
-每个模块均围绕真实落地痛点引入，并与主流方案在严格时间留出 OOS 集上完成对照验证：
+每个底层模块均针对真实金融 Agent 落地痛点设计，并在严格时间留出 OOS 集上与主流方案完成对照验证：
 
 | 核心模块 | 为什么要加（痛点） | 对比技术 / 基线 | 实测提升（严格 OOS） |
 | :--- | :--- | :--- | :--- |
@@ -80,15 +121,15 @@ flowchart LR
 
 ---
 
-## 核心评测表现
+## 📊 核心评测表现
 
-基于两年真实 A 股行情（500 活跃标的，严格时间切分留出 OOS 窗口），在 **`τ-bench` / `ToolSandbox` / `FActScore` / `Qlib`** 等业界无饱和基准上，与 **5 个公开主流框架（`Direct-RAG` / `ReAct` / `Reflexion` / `AlphaAgent` / `RD-Agent(Q)`）** 及全市场遍历检索基线进行同底座公平对照：
+基于两年真实 A 股行情（500 活跃标的，严格时间切分留出 OOS 窗口），在 **`τ-bench` / `ToolSandbox` / `FActScore` / `Qlib`** 等业界无饱和基准上，与 **5 个公开主流框架（`Direct-RAG` / `ReAct` / `Reflexion` / `AlphaAgent` / `RD-Agent(Q)`）** 及全市场遍历检索基线完成同底座公平对照：
 
 ![AlphaForge-Agent Benchmark Highlights Dashboard](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/benchmark_dashboard.jpg)
 
 ### 深度归因审计：记忆污染自愈 × 组合边际 ΔSharpe × 32 截面风险调整前沿
 
-围绕工业界最关心的三个硬核追问——**「记忆被污染后能否自愈？」**、**「新正交因子并入现有池是否真增厚组合夏普？」**、**「多路 MMR 降相关性是否以牺牲 Alpha 为代价？」**，通过 `alphaforge eval` 输出带 **Bootstrap 95% 置信区间** 的全量审计：
+围绕三个关键工程问题——**「记忆被污染后能否自愈？」**、**「新正交因子并入现有池是否真增厚组合夏普？」**、**「多路 MMR 降相关性是否以牺牲 Alpha 为代价？」**，通过 `alphaforge eval` 输出带 **Bootstrap 95% 置信区间** 的全量审计：
 
 ![AlphaForge-Agent Rigorous Audit Dashboard](https://cdn.jsdelivr.net/gh/Zsolver1/AlphaForge-Agent@main/docs/assets/rigorous_audit_dashboard.jpg)
 
@@ -151,45 +192,7 @@ flowchart LR
 
 ---
 
-## 快速开始（双轨 CLI · 5 秒开箱）
-
-### 1. 安装与单测校验
-
-```bash
-git clone https://github.com/Zsolver1/AlphaForge-Agent.git
-cd AlphaForge-Agent
-pip install -e ".[dev,ui,data]"
-pytest -q -W error::RuntimeWarning
-```
-
-### 2. 轨道 A：5 秒纯合成校准演示（零下载 · 零版权风险 · 含轨迹回放）
-
-```bash
-# 校验固定种子仿真演示包（SHA-256）并一键拉起 4-Tab 暗黑交互终端（含决策轨迹回放）
-alphaforge demo --launch-ui
-```
-
-### 3. 轨道 B：按需拉取本地真实 A 股 · 全套严谨评测 · MCP 接入
-
-```bash
-# 本地按需拉取真实沪深 300 日线（遵守源站条款，不进入 Git 仓库）
-alphaforge fetch --source baostock --universe csi300 --start 2024-01-01 --end 2026-12-25
-
-# 一键运行组合边际 ΔSharpe + 32 截面 MMR Pareto + 0%/20% 记忆污染自愈全套评测
-alphaforge eval --data data/processed/ashare_top500.npz --out runs/rigorous_eval_report.json
-
-# CLI 极速体验个股真实打分 & CGIR 扬长补短荐股
-alphaforge score 贵州茅台 --as-of latest
-alphaforge recommend --style defensive_value --anchor 000001.SZ --improve-dim volatility
-
-# 作为标准 FastMCP Server 暴露全部确定性金融工具（支持挂载外部 PreToolHook）
-pip install -e ".[mcp]"
-python -m alphaforge.harness.mcp_server
-```
-
----
-
-## 项目结构
+## 📁 项目结构
 
 ```text
 AlphaForge-Agent/
@@ -198,8 +201,8 @@ AlphaForge-Agent/
 │   ├── harness/      # 可验证持久记忆（冲突检测+Bootstrap CI 裁决）、0.70 相关性墙、w-Sweep、PreToolHook 与 FastMCP
 │   ├── rl/           # Action-Only SFT + 在线 GRPO + 验证门控 H-Step 自进化闭环
 │   ├── eval/         # 60 题封存评测、Walk-Forward、组合 ΔSharpe、MMR IR Pareto、记忆污染自愈与 5 组外部 Baseline
-│   ├── cli.py        # 工业级双轨 CLI（alphaforge demo | fetch | score | recommend | eval | ui）
-│   └── ui/           # 暗黑金融终端 4-Tab 工作台（打分/CGIR/反事实 · 因子工厂 · 评测基准 · 轨迹回放审计）
+│   ├── cli.py        # 双轨 CLI（alphaforge demo | fetch | score | recommend | eval | ui）
+│   └── ui/           # 清爽浅色金融 App 4 页工作台（诊股选股联动 · 策略回测 · AI 经验与实测 · 思考过程回放）
 ├── data/demo/        # 固定种子纯合成校准演示包（含 SHA-256 清单与预计算轨迹，零版权风险 5 秒开箱）
 ├── playbook/         # Context-as-Code 进化技能库 (skills.json / skills.md)
 └── tests/            # 20 项严格零告警单测（防前视扰动、涨跌停、相关性墙、CGIR、冲突裁决、记忆污染与双轨 CLI）
@@ -207,6 +210,7 @@ AlphaForge-Agent/
 
 ---
 
-## License
+## ⚠️ 免责声明 & License
 
-Released under the [MIT License](LICENSE).
+- 本项目所有评分、排名、选股解读与历史回测均基于历史行情与量化规则自动计算，**仅供量化研究、学习与复盘参考，不构成任何投资建议**。
+- Released under the [MIT License](LICENSE).

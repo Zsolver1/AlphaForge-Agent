@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "alphaforge-agent"
 version = "0.1.0"
-description = "Self-evolving A-share factor discovery, grounded stock scoring & controllable CGIR active recommender agent with verifiable persistent skill memory."
+description = "Grounded A-share stock scoring, controllable multi-channel recommendation & self-evolving quant strategy agent with clean Web UI, CLI & FastMCP."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
