@@ -1,0 +1,232 @@
+{
+  "title": "AlphaForge-Agent System Architecture",
+  "canvas": {"width": 1240, "height": 790},
+  "style": {
+    "font_family": "'PingFang SC', 'Microsoft YaHei', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
+    "font_size": 15,
+    "bg_color": "#FFFFFF"
+  },
+  "labels": [
+    {
+      "text": "AlphaForge-Agent 系统总体架构",
+      "x": 620,
+      "y": 38,
+      "font_size": 25,
+      "color": "#111827",
+      "anchor": "middle"
+    },
+    {
+      "text": "物理零前视 A 股金融沙箱 × 多轮智能体与可验证记忆 × 现代三栏金融工作台",
+      "x": 620,
+      "y": 65,
+      "font_size": 13,
+      "color": "#6B7280",
+      "anchor": "middle"
+    }
+  ],
+  "groups": [
+    {
+      "id": "grp_interface",
+      "label": "① 交互与交付层 · 现代 Web App · 双轨 CLI · 开放协议",
+      "node_ids": ["ui_web", "ui_cli", "ui_mcp"],
+      "fill": "#F0F6FF",
+      "stroke": "#BFDBFE",
+      "padding": 26
+    },
+    {
+      "id": "grp_agent",
+      "label": "② 智能体决策与自进化层 · 可验证记忆 · 多轮编排 · Agentic RL",
+      "node_ids": ["ag_mem", "ag_core", "ag_rl"],
+      "fill": "#F5F3FF",
+      "stroke": "#DDD6FE",
+      "padding": 26
+    },
+    {
+      "id": "grp_sandbox",
+      "label": "③ A 股物理零前视沙箱",
+      "node_ids": ["sb_score", "sb_rec", "sb_bt"],
+      "fill": "#ECFDF5",
+      "stroke": "#A7F3D0",
+      "padding": 26
+    },
+    {
+      "id": "grp_foundation",
+      "label": "④ 零幻觉证据护栏与双轨数据基座",
+      "node_ids": ["fd_ev", "fd_data"],
+      "fill": "#FFF7ED",
+      "stroke": "#FED7AA",
+      "padding": 24
+    }
+  ],
+  "nodes": [
+    {
+      "id": "ui_web",
+      "label": "现代三栏 Web App (FastAPI)",
+      "sublabel": "TradingView K线 · 6项纪律 · 拼音自选 · 双主题",
+      "x": 215,
+      "y": 152,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#2563EB",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "ui_cli",
+      "label": "双轨 CLI & 盘后日报推送",
+      "sublabel": "alphaforge demo/fetch/score/digest · Webhook",
+      "x": 620,
+      "y": 152,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#2563EB",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "ui_mcp",
+      "label": "FastMCP 标准工具协议",
+      "sublabel": "外部 Agent 接入 · PreToolHook 前置安全门控",
+      "x": 1025,
+      "y": 152,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#2563EB",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "ag_mem",
+      "label": "可验证经验记忆 (SkillMemory)",
+      "sublabel": "冲突裁决 · Bootstrap 95% CI 门控 · 防毒丸自愈",
+      "x": 215,
+      "y": 344,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#6366F1",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "ag_core",
+      "label": "Multi-Turn Tool-Calling Agent",
+      "sublabel": "本地 Qwen3.5 / OpenAI API · 多步编排与追问",
+      "x": 620,
+      "y": 344,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#4F46E5",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "ag_rl",
+      "label": "Agentic RL 自进化训练闭环",
+      "sublabel": "Action-Only SFT + 在线 GRPO · 打破模式坍缩",
+      "x": 1025,
+      "y": 344,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#6366F1",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "sb_score",
+      "label": "个股体检与 6 项纪律引擎",
+      "sublabel": "0-100 全市场截面分 · 亮点短板 · 时光机盲测",
+      "x": 215,
+      "y": 538,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#059669",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "sb_rec",
+      "label": "6 路 CGIR + MMR 智能选股",
+      "sublabel": "动态配额 · 同类更优替代 · 去雷同 · 反事实重算",
+      "x": 620,
+      "y": 538,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#059669",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "sb_bt",
+      "label": "安全 AST 因子回测 & 去重修复",
+      "sublabel": "零 eval 禁前视 · 0.70 相关性墙 · 秩空间 w-Sweep",
+      "x": 1025,
+      "y": 538,
+      "width": 290,
+      "height": 74,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#059669",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "fd_ev",
+      "label": "Evidence-ID {{E#}} 确定性填数与合规红线",
+      "sublabel": "所有股价 / 评分 / 排名直连沙箱回填 · FActScore-F1 91.2% · 红线违约 0.0%",
+      "x": 350,
+      "y": 706,
+      "width": 540,
+      "height": 68,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#EA580C",
+      "text_color": "#111827",
+      "font_size": 15
+    },
+    {
+      "id": "fd_data",
+      "label": "双轨行情数据与 SQLite 持久账本",
+      "sublabel": "因果后复权 A 股快照 + 5 秒仿真演示包 · AlphaStore 因子库 & 自选/日报存储",
+      "x": 910,
+      "y": 706,
+      "width": 500,
+      "height": 68,
+      "shape": "rounded",
+      "fill": "#FFFFFF",
+      "stroke": "#EA580C",
+      "text_color": "#111827",
+      "font_size": 15
+    }
+  ],
+  "edges": [
+    {"from": "ui_web", "to": "ag_core", "label": "REST / 追问", "color": "#2563EB", "thickness": 2},
+    {"from": "ui_cli", "to": "ag_core", "label": "任务路由", "color": "#2563EB", "thickness": 2},
+    {"from": "ui_mcp", "to": "ag_core", "label": "MCP 工具", "color": "#2563EB", "thickness": 2},
+    {"from": "ag_mem", "to": "ag_core", "label": "经验注入", "color": "#6366F1", "thickness": 2},
+    {"from": "ag_rl", "to": "ag_core", "label": "策略进化", "style": "dashed", "color": "#6366F1", "thickness": 2},
+    {"from": "ag_core", "to": "sb_score", "label": "个股体检", "color": "#059669", "thickness": 2},
+    {"from": "ag_core", "to": "sb_rec", "label": "多路选股", "color": "#059669", "thickness": 2},
+    {"from": "ag_core", "to": "sb_bt", "label": "回测/修复", "color": "#059669", "thickness": 2},
+    {"from": "sb_score", "to": "sb_rec", "label": "短板联动", "color": "#E53935", "thickness": 2},
+    {"from": "sb_bt", "to": "ag_rl", "label": "RLVR 反馈", "style": "dashed", "color": "#6366F1", "thickness": 2},
+    {"from": "sb_score", "to": "fd_ev", "label": "证据回填", "color": "#EA580C", "thickness": 2},
+    {"from": "sb_rec", "to": "fd_ev", "label": "零幻觉话术", "color": "#EA580C", "thickness": 2},
+    {"from": "sb_bt", "to": "fd_data", "label": "因子读写", "color": "#EA580C", "thickness": 2}
+  ]
+}
