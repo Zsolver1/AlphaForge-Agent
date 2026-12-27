@@ -57,11 +57,15 @@ class ResidualRepairReport:
             "sweep": [
                 {
                     "w": p.w,
+                    "expression": p.expression,
                     "rank_ic": round(p.rank_ic, 5),
                     "icir": round(p.icir, 4),
                     "ls_sharpe": round(p.ls_sharpe, 4),
+                    "turnover": round(p.turnover, 4),
                     "max_corr": round(p.max_corr_to_pool, 4),
+                    "max_corr_to_pool": round(p.max_corr_to_pool, 4),
                     "rescued": p.rescued,
+                    "qualified": p.rescued,
                 }
                 for p in self.sweep
             ],

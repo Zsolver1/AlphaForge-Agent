@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
@@ -63,8 +64,63 @@ class ModelBackend(Protocol):
         ...
 
 
+_PROTOCOL_CACHE: Dict[Tuple[str, str], str] = {}
+_PROTOCOL_LOCK = threading.Lock()
+
+
+def _is_endpoint_unsupported_error(exc: Exception) -> bool:
+    """Return True ONLY when the provider explicitly rejects `/chat/completions` as an unsupported endpoint.
+
+    Never triggers on model-not-found 404, 429 rate limits, 5xx errors, auth errors, or timeouts,
+    avoiding accidental duplicate billing.
+    """
+    status = getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+    if status not in (404, 405, 501):
+        return False
+    if "model" in msg and ("not found" in msg or "does not exist" in msg):
+        return False
+    route_hints = (
+        "unsupported",
+        "not allowed",
+        "unknown path",
+        "invalid url",
+        "no route",
+        "use /v1/responses",
+        "responses",
+        "chat/completions",
+        "endpoint",
+        "405",
+    )
+    return status == 405 or any(h in msg for h in route_hints)
+
+
+def _extract_responses_text(resp: Any) -> Tuple[str, Dict[str, Any]]:
+    """Safely extract text & status metadata from an OpenAI Responses API result."""
+    meta: Dict[str, Any] = {"protocol": "responses", "status": getattr(resp, "status", None)}
+    direct = getattr(resp, "output_text", None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip(), meta
+
+    chunks: List[str] = []
+    for item in getattr(resp, "output", None) or []:
+        for part in getattr(item, "content", None) or []:
+            p_type = getattr(part, "type", "")
+            if p_type in ("output_text", "text"):
+                t = getattr(part, "text", "")
+                if isinstance(t, str) and t:
+                    chunks.append(t)
+            elif p_type == "refusal":
+                meta["refusal"] = getattr(part, "refusal", "refused")
+    return "\n".join(chunks).strip(), meta
+
+
 class OpenAICompatBackend:
-    """OpenAI-compatible backend (works with local vLLM/Ollama or any cloud API)."""
+    """OpenAI-compatible backend supporting `/v1/chat/completions` and safe `/v1/responses` fallback.
+
+    Uses `max_retries=0` to prevent silent SDK multi-billing retries, isolates cached protocol
+    selection per `(base_url, model)`, and falls back only on explicit unsupported-endpoint responses.
+    """
 
     def __init__(
         self,
@@ -74,23 +130,78 @@ class OpenAICompatBackend:
         model: str = "Qwen/Qwen2.5-3B-Instruct",
         temperature: float = 0.2,
         max_tokens: int = 448,
+        api_mode: str = "auto",  # auto | chat | responses
+        timeout: float = 60.0,
+        client: Any = None,
     ) -> None:
-        from openai import OpenAI
+        if client is None:
+            from openai import OpenAI
 
-        self.client = OpenAI(base_url=base_url, api_key=api_key)
+            self.client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=timeout)
+        else:
+            self.client = client
+        self.base_url = base_url.rstrip("/")
         self.model_id = model
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
+        self.api_mode = api_mode if api_mode in ("auto", "chat", "responses") else "auto"
 
-    def generate(self, messages: List[Dict[str, str]], **kwargs: Any) -> Tuple[str, Dict[str, Any]]:
+    def _call_chat(self, messages: List[Dict[str, str]], **kwargs: Any) -> Tuple[str, Dict[str, Any]]:
         resp = self.client.chat.completions.create(
             model=self.model_id,
             messages=messages,  # type: ignore[arg-type]
             temperature=float(kwargs.get("temperature", self.temperature)),
             max_tokens=int(kwargs.get("max_tokens", self.max_tokens)),
         )
-        text = (resp.choices[0].message.content or "").strip()
-        return text, {"finish_reason": resp.choices[0].finish_reason}
+        msg_obj = resp.choices[0].message
+        text = (getattr(msg_obj, "content", None) or "").strip()
+        refusal = getattr(msg_obj, "refusal", None)
+        meta: Dict[str, Any] = {"protocol": "chat", "finish_reason": resp.choices[0].finish_reason}
+        if refusal:
+            meta["refusal"] = refusal
+        return text, meta
+
+    def _call_responses(self, messages: List[Dict[str, str]], **kwargs: Any) -> Tuple[str, Dict[str, Any]]:
+        sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+        non_sys = [
+            {"role": m.get("role", "user"), "content": m.get("content", "")}
+            for m in messages
+            if m.get("role") != "system"
+        ]
+        req_kwargs: Dict[str, Any] = {
+            "model": self.model_id,
+            "input": non_sys if non_sys else "",
+            "temperature": float(kwargs.get("temperature", self.temperature)),
+            "max_output_tokens": int(kwargs.get("max_tokens", self.max_tokens)),
+        }
+        if sys_parts:
+            req_kwargs["instructions"] = "\n\n".join(sys_parts)
+        resp = self.client.responses.create(**req_kwargs)
+        return _extract_responses_text(resp)
+
+    def generate(self, messages: List[Dict[str, str]], **kwargs: Any) -> Tuple[str, Dict[str, Any]]:
+        cache_key = (self.base_url, self.model_id)
+        mode = self.api_mode
+        if mode == "auto":
+            with _PROTOCOL_LOCK:
+                mode = _PROTOCOL_CACHE.get(cache_key, "chat")
+
+        if mode == "responses":
+            return self._call_responses(messages, **kwargs)
+
+        try:
+            out = self._call_chat(messages, **kwargs)
+            if self.api_mode == "auto":
+                with _PROTOCOL_LOCK:
+                    _PROTOCOL_CACHE[cache_key] = "chat"
+            return out
+        except Exception as exc:
+            if self.api_mode != "auto" or not _is_endpoint_unsupported_error(exc) or not hasattr(self.client, "responses"):
+                raise
+            out = self._call_responses(messages, **kwargs)
+            with _PROTOCOL_LOCK:
+                _PROTOCOL_CACHE[cache_key] = "responses"
+            return out
 
 
 class ScriptedBackend:

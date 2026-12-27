@@ -19,11 +19,17 @@
     lastDetail: null,
     lastRec: null,
     lastDigest: null,
+    poolState: null,
+    poolRevision: 1,
+    nBuiltinActive: 6,
+    nCustomActive: 0,
+    lastPreview: null,
     replays: [],
     activeTab: "workspace",
     loadedTabs: { workspace: true, backtest: false, experience: false, replay: false },
     theme: localStorage.getItem("af_theme") || "light",
     llm: loadLlmConfig(),
+    authToken: sessionStorage.getItem("af_auth_token") || "",
     klineChart: null,
     klineResizeObserver: null,
   };
@@ -31,19 +37,45 @@
   function loadLlmConfig() {
     try {
       const saved = JSON.parse(localStorage.getItem("af_llm_cfg") || "{}");
+      // Migrate any legacy apiKey out of localStorage into ephemeral sessionStorage
+      if (saved.apiKey) {
+        if (!sessionStorage.getItem("af_llm_key")) {
+          sessionStorage.setItem("af_llm_key", String(saved.apiKey));
+        }
+        delete saved.apiKey;
+        localStorage.setItem("af_llm_cfg", JSON.stringify(saved));
+      }
       return {
         enabled: Boolean(saved.enabled),
+        apiMode: saved.apiMode || "auto",
         baseUrl: saved.baseUrl || "http://127.0.0.1:8000/v1",
         model: saved.model || "Qwen/Qwen3.5-4B",
-        apiKey: saved.apiKey || "",
+        apiKey: sessionStorage.getItem("af_llm_key") || "",
       };
     } catch {
-      return { enabled: false, baseUrl: "http://127.0.0.1:8000/v1", model: "Qwen/Qwen3.5-4B", apiKey: "" };
+      return { enabled: false, apiMode: "auto", baseUrl: "http://127.0.0.1:8000/v1", model: "Qwen/Qwen3.5-4B", apiKey: "" };
     }
   }
 
   function saveLlmConfig() {
-    localStorage.setItem("af_llm_cfg", JSON.stringify(state.llm));
+    // Never persist raw API keys in localStorage; keep secrets in sessionStorage only
+    const nonSecret = {
+      enabled: state.llm.enabled,
+      apiMode: state.llm.apiMode,
+      baseUrl: state.llm.baseUrl,
+      model: state.llm.model,
+    };
+    localStorage.setItem("af_llm_cfg", JSON.stringify(nonSecret));
+    if (state.llm.apiKey) {
+      sessionStorage.setItem("af_llm_key", state.llm.apiKey);
+    } else {
+      sessionStorage.removeItem("af_llm_key");
+    }
+    if (state.authToken) {
+      sessionStorage.setItem("af_auth_token", state.authToken);
+    } else {
+      sessionStorage.removeItem("af_auth_token");
+    }
     const dot = $("#ai-status-dot");
     dot.classList.toggle("on", state.llm.enabled);
     dot.classList.toggle("off", !state.llm.enabled);
@@ -113,15 +145,51 @@
   }
 
   async function api(url, opts = {}) {
+    const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    if (state.authToken) {
+      headers.Authorization = `Bearer ${state.authToken}`;
+    }
     const res = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
+      headers,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.detail || `请求失败 (${res.status})`);
+      const err = new Error(data.detail || `请求失败 (${res.status})`);
+      err.status = res.status;
+      throw err;
     }
     return data;
+  }
+
+  function updatePoolBadges(rev, nBuiltin, nCustom) {
+    if (rev !== undefined && rev !== null) state.poolRevision = Number(rev);
+    if (nBuiltin !== undefined && nBuiltin !== null) state.nBuiltinActive = Number(nBuiltin);
+    if (nCustom !== undefined && nCustom !== null) state.nCustomActive = Number(nCustom);
+    const total = state.nBuiltinActive + state.nCustomActive;
+    const detailTxt =
+      state.nCustomActive > 0
+        ? `策略池 v${state.poolRevision} · ${state.nBuiltinActive}基础+${state.nCustomActive}自定义`
+        : `策略池 v${state.poolRevision} · ${total}基础因子`;
+    const shortTxt =
+      state.nCustomActive > 0
+        ? `v${state.poolRevision} · ${state.nBuiltinActive}+${state.nCustomActive}`
+        : `v${state.poolRevision} · ${total}因子`;
+    const elDiag = $("#diag-pool-badge");
+    if (elDiag) elDiag.textContent = detailTxt;
+    const elRec = $("#rec-pool-badge");
+    if (elRec) elRec.textContent = shortTxt;
+    const elBt = $("#bt-pool-rev-pill");
+    if (elBt) elBt.textContent = `策略池 v${state.poolRevision} · ${total} 活跃（${state.nBuiltinActive} 基础 + ${state.nCustomActive} 自定义）`;
+  }
+
+  function jumpToFactorPool() {
+    document.querySelector('.nav-btn[data-tab="backtest"]').click();
+    loadFactors();
+    setTimeout(() => {
+      const el = $("#factor-pool-panel");
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 80);
   }
 
   /* ---------------- Theme Management ---------------- */
@@ -354,6 +422,7 @@
         `/api/v1/stocks/${encodeURIComponent(code)}/detail?as_of=${encodeURIComponent(state.asOf)}&reveal_h=${state.revealH}&lookback=${state.lookback}`
       );
       state.lastDetail = detail;
+      updatePoolBadges(detail.pool_revision, detail.n_builtin_active, detail.n_custom_active);
       renderStockDetail(detail);
     } catch (err) {
       showToast(err.message);
@@ -616,6 +685,7 @@
         body: JSON.stringify(buildRecPayload()),
       });
       state.lastRec = data;
+      updatePoolBadges(data.pool_revision, data.n_builtin_active, data.n_custom_active);
       renderRecommendations(data);
     } catch (err) {
       showToast(err.message);
@@ -823,7 +893,24 @@
     `;
   }
 
-  /* ---------------- Tab 2: Backtest & Repair ---------------- */
+  /* ---------------- Tab 2: Backtest, Impact Preview & Active Factor Pool ---------------- */
+  const CAT_LABELS = {
+    price_volume: "量价结构",
+    reversal: "短线反转",
+    volatility: "低波防御",
+    liquidity: "筹码冷静",
+    value: "估值红利",
+    momentum: "趋势动量",
+    custom: "自定义",
+  };
+
+  function inferPresetCategory(presetId) {
+    if (presetId === "value_pv") return "value";
+    if (presetId === "turnover_cool") return "liquidity";
+    if (presetId === "overnight_gap" || presetId === "smooth_rev_lowvol") return "reversal";
+    return "custom";
+  }
+
   function initBacktestTab() {
     const presets = state.bootstrap.strategy_presets || [];
     const grid = $("#preset-grid");
@@ -837,6 +924,8 @@
       )
       .join("");
     if (presets[0]) {
+      $("#bt-name").value = presets[0].title;
+      $("#bt-category").value = inferPresetCategory(presets[0].id);
       $("#bt-expr").value = presets[0].expr;
       $("#bt-peer").value = presets[0].peer;
       $("#preset-tagline").textContent = `策略思路：${presets[0].tagline}`;
@@ -846,11 +935,271 @@
         $$("#preset-grid .preset-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         const p = presets[Number(btn.dataset.presetIdx)];
+        $("#bt-name").value = p.title;
+        $("#bt-category").value = inferPresetCategory(p.id);
         $("#bt-expr").value = p.expr;
         $("#bt-peer").value = p.peer;
         $("#preset-tagline").textContent = `策略思路：${p.tagline}`;
       });
     });
+  }
+
+  async function loadFactors() {
+    try {
+      const data = await api("/api/v1/factors");
+      state.poolState = data;
+      updatePoolBadges(data.pool_revision, data.n_builtin_active, data.n_custom_active);
+      renderFactorPool(data);
+    } catch (err) {
+      $("#factor-pool-table-wrap").innerHTML = `<div class="muted" style="padding:12px;">策略池加载失败：${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderFactorPool(data) {
+    const revs = data.revisions || [];
+    const sel = $("#select-rollback-rev");
+    sel.innerHTML = revs
+      .map(
+        (r) =>
+          `<option value="${r.revision}" ${Number(r.revision) === Number(data.pool_revision) ? "selected" : ""}>v${r.revision} · ${esc(r.reason)}</option>`
+      )
+      .join("");
+
+    $("#pool-summary-sub").textContent = `当前版本 v${data.pool_revision} · 共 ${data.n_active} 个活跃因子（${data.n_builtin_active} 基础 + ${data.n_custom_active} 自定义），实时驱动首页诊股、智选榜与盘后日报`;
+
+    const statusMap = {
+      active: { lbl: "活跃 Active", cls: "pill-down" },
+      shadow: { lbl: "影子 Shadow", cls: "pill-warn" },
+      retired: { lbl: "停用 Retired", cls: "pill-slate" },
+    };
+
+    const rows = data.factors || [];
+    $("#factor-pool-table-wrap").innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>因子名称 / 类别</th>
+            <th>表达式</th>
+            <th>权重</th>
+            <th>历史 RankIC / 最大相关</th>
+            <th>状态</th>
+            <th>管理操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map((f) => {
+              const st = statusMap[f.status] || { lbl: f.status, cls: "pill-slate" };
+              const isBi = Number(f.is_builtin) === 1;
+              const ric = f.historical_rank_ic !== null && f.historical_rank_ic !== undefined ? fmtPct(Number(f.historical_rank_ic) * 100) : "--";
+              const mc = f.max_corr !== null && f.max_corr !== undefined ? Number(f.max_corr).toFixed(3) : "--";
+              const acts = [];
+              if (f.status !== "active") {
+                acts.push(`<button class="micro-btn" data-pool-act="active" data-fid="${esc(f.factor_id)}">激活</button>`);
+              }
+              if (f.status !== "shadow") {
+                acts.push(`<button class="micro-btn" data-pool-act="shadow" data-fid="${esc(f.factor_id)}">影子</button>`);
+              }
+              if (f.status !== "retired") {
+                acts.push(`<button class="micro-btn" data-pool-act="retired" data-fid="${esc(f.factor_id)}">停用</button>`);
+              }
+              if (!isBi) {
+                acts.push(`<button class="micro-btn danger" data-pool-act="delete" data-fid="${esc(f.factor_id)}">删除</button>`);
+              }
+              return `
+                <tr>
+                  <td>
+                    <b>${esc(f.name)}</b>
+                    <span class="pill ${isBi ? "pill-slate" : "pill-blue"}" style="margin-left:4px;">${isBi ? "内置" : "自定义"}</span>
+                    <div class="muted" style="font-size:11px;">${esc(CAT_LABELS[f.category] || f.category)}</div>
+                  </td>
+                  <td><div class="pool-expr-cell" title="${esc(f.expression)}">${esc(f.expression)}</div></td>
+                  <td><b>${Number(f.weight).toFixed(2)}</b></td>
+                  <td>${ric} <span class="muted">/ |r|=${mc}</span></td>
+                  <td><span class="pill ${st.cls}">${st.lbl}</span></td>
+                  <td><div class="pool-actions">${acts.join("")}</div></td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+
+    $$("#factor-pool-table-wrap [data-pool-act]").forEach((btn) => {
+      btn.addEventListener("click", () => patchFactorStatus(btn.dataset.fid, btn.dataset.poolAct));
+    });
+  }
+
+  async function syncWorkspaceAfterPoolChange(toastMsg) {
+    await loadFactors();
+    await Promise.all([selectStock(state.selectedCode), loadRecommendations()]);
+    if (toastMsg) showToast(toastMsg);
+  }
+
+  async function runPreviewImpact() {
+    const errEl = $("#bt-error");
+    errEl.classList.add("hidden");
+    const btn = $("#btn-preview-impact");
+    btn.disabled = true;
+    btn.textContent = "正在推演入池影响…";
+    try {
+      const payload = {
+        expression: $("#bt-expr").value,
+        name: $("#bt-name").value.trim(),
+        category: $("#bt-category").value,
+        as_of_date: state.asOf,
+        style: state.style,
+        top_k: state.topK,
+        crowding_penalty_alpha: state.crowd,
+        mmr_lambda: state.mmr,
+        reveal_horizon: state.revealH,
+        selected_code: state.selectedCode || null,
+      };
+      const res = await api("/api/v1/factors/preview-impact", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      state.lastPreview = res;
+      renderImpactPreview(res);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "🔍 预览入池对当前智选榜的影响";
+    }
+  }
+
+  function renderImpactPreview(res) {
+    const panel = $("#impact-preview-panel");
+    panel.classList.remove("hidden");
+    const ev = res.evaluation;
+    const eligible = Boolean(ev.eligible_for_active);
+
+    $("#impact-preview-sub").textContent = `基准版本 v${res.pool_revision} · 截断日期 ${fmtDate(res.as_of_date)}（严格零前视） · 对比风格「${res.style_label}」`;
+    const gatePill = $("#impact-gate-pill");
+    gatePill.className = `pill ${eligible ? "pill-down" : "pill-up"}`;
+    gatePill.textContent = eligible ? `✓ 通过 0.70 相关性墙 (|r|=${Number(ev.max_abs_corr).toFixed(3)})` : `✕ 撞墙 (|r|=${Number(ev.max_abs_corr).toFixed(3)} ≥ 0.70)`;
+
+    const sel = res.selected_stock_delta;
+    const selHtml = sel
+      ? `<div class="kpi-val ${sel.score_delta >= 0 ? "up" : "down"}">${sel.score_before} → ${sel.score_after} (${sel.score_delta >= 0 ? "+" : ""}${sel.score_delta})</div><div class="kpi-sub">${esc(sel.name)} · 新因子贡献 ${sel.candidate_points >= 0 ? "+" : ""}${sel.candidate_points}分</div>`
+      : `<div class="kpi-val">--</div><div class="kpi-sub">未选中个股</div>`;
+
+    const bs = res.before_summary;
+    const as = res.after_summary;
+    $("#impact-kpi-grid").innerHTML = `
+      <div class="kpi-card"><div class="kpi-lbl">IS 选股准度 &amp; 自动权重</div><div class="kpi-val ${ev.summary.rank_ic >= 0 ? "up" : "down"}">${fmtPct(ev.summary.rank_ic * 100)}</div><div class="kpi-sub">ICIR ${Number(ev.summary.icir).toFixed(2)} · 权重 <b>${Number(ev.weight).toFixed(2)}</b></div></div>
+      <div class="kpi-card"><div class="kpi-lbl">活跃池最大 |相关性|</div><div class="kpi-val ${eligible ? "down" : "up"}">${Number(ev.max_abs_corr).toFixed(3)}</div><div class="kpi-sub">最相近：${esc(ev.conflict_peer_name || "无")}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">当前诊股得分变化</div>${selHtml}</div>
+      <div class="kpi-card"><div class="kpi-lbl">智选榜分散度变化</div><div class="kpi-val">${Number(bs.avg_pairwise_corr).toFixed(2)} → ${Number(as.avg_pairwise_corr).toFixed(2)}</div><div class="kpi-sub">行业数 ${bs.industry_diversity} → ${as.industry_diversity} · ${esc(as.corr_health)}</div></div>
+    `;
+
+    const enteredHtml = (res.entered || []).length
+      ? res.entered.map((x) => `<div class="impact-item"><span><span class="pill pill-up">新进 #${x.new_rank}</span> <b>${esc(x.name)}</b> <span class="muted">${esc(x.ts_code)} · ${esc(x.industry)}</span></span><b>${x.score}分</b></div>`).join("")
+      : `<div class="muted" style="font-size:12px;">本次 Top-K 名单无新进标的</div>`;
+    const droppedHtml = (res.dropped || []).length
+      ? res.dropped.map((x) => `<div class="impact-item"><span><span class="pill pill-slate">移出 #${x.old_rank}</span> <b>${esc(x.name)}</b> <span class="muted">${esc(x.ts_code)} · ${esc(x.industry)}</span></span><span class="muted">${x.score}分</span></div>`).join("")
+      : `<div class="muted" style="font-size:12px;">本次 Top-K 名单无移出标的</div>`;
+    const afterListHtml = (res.after_recommendations || [])
+      .map((x) => `<div class="impact-item"><span><b>#${x.rank} ${esc(x.name)}</b> <span class="muted">${esc(x.ts_code)} · ${esc(x.industry)}</span></span><b style="color:var(--accent);">${Number(x.debiased_score).toFixed(1)}分</b></div>`)
+      .join("");
+
+    $("#impact-diff-grid").innerHTML = `
+      <div class="impact-box">
+        <div class="impact-box-title">榜单变动（新进 ${(res.entered || []).length} / 移出 ${(res.dropped || []).length}）</div>
+        ${enteredHtml}
+        <div class="pop-divider" style="margin:8px 0;"></div>
+        ${droppedHtml}
+      </div>
+      <div class="impact-box">
+        <div class="impact-box-title">入池后预测 Top-${(res.after_recommendations || []).length}（与正式入池结果严格一致）</div>
+        ${afterListHtml}
+      </div>
+    `;
+
+    const btnActive = $("#btn-admit-active");
+    btnActive.disabled = !eligible;
+    btnActive.title = eligible ? "正式激活并实时更新首页诊股与智选榜" : ev.gate_message;
+    $("#impact-admit-hint").textContent = ev.gate_message;
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  async function admitFactor(targetStatus) {
+    const errEl = $("#bt-error");
+    errEl.classList.add("hidden");
+    const expectedRev = state.lastPreview ? state.lastPreview.pool_revision : state.poolRevision;
+    try {
+      const res = await api("/api/v1/factors/admit", {
+        method: "POST",
+        body: JSON.stringify({
+          expression: $("#bt-expr").value,
+          name: $("#bt-name").value.trim(),
+          category: $("#bt-category").value,
+          as_of_date: state.asOf,
+          target_status: targetStatus,
+          expected_revision: expectedRev,
+        }),
+      });
+      state.lastPreview = null;
+      await syncWorkspaceAfterPoolChange(
+        targetStatus === "active"
+          ? `✓ 已正式入池（策略池升级至 v${res.pool_revision}），首页诊股与智选榜已实时刷新`
+          : `✓ 已存入影子池观察（策略池 v${res.pool_revision}）`
+      );
+      $("#impact-preview-panel").classList.add("hidden");
+    } catch (err) {
+      if (err.status === 409) {
+        await loadFactors();
+      }
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+      showToast(err.message);
+    }
+  }
+
+  async function patchFactorStatus(factorId, newStatus) {
+    const errEl = $("#bt-error");
+    errEl.classList.add("hidden");
+    try {
+      const res = await api(`/api/v1/factors/${encodeURIComponent(factorId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: newStatus,
+          as_of_date: state.asOf,
+          expected_revision: state.poolRevision,
+        }),
+      });
+      await syncWorkspaceAfterPoolChange(`策略池已更新至 v${res.pool_revision}，首页评分与榜单已同步`);
+    } catch (err) {
+      if (err.status === 409) await loadFactors();
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+      showToast(err.message);
+    }
+  }
+
+  async function rollbackPool() {
+    const targetRev = Number($("#select-rollback-rev").value);
+    if (!targetRev) return;
+    const errEl = $("#bt-error");
+    errEl.classList.add("hidden");
+    try {
+      const res = await api("/api/v1/factors/rollback", {
+        method: "POST",
+        body: JSON.stringify({
+          target_revision: targetRev,
+          expected_revision: state.poolRevision,
+        }),
+      });
+      await syncWorkspaceAfterPoolChange(`↩ 已回滚至历史快照 v${targetRev}（生成新版本 v${res.pool_revision}）`);
+    } catch (err) {
+      if (err.status === 409) await loadFactors();
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+      showToast(err.message);
+    }
   }
 
   async function runBacktest() {
@@ -899,26 +1248,37 @@
       });
       const rows = data.sweep || [];
       $("#repair-result-panel").classList.remove("hidden");
+      const corrOf = (r) => Number(r.max_corr_to_pool ?? r.max_corr ?? 0);
+      const passOf = (r) => Boolean(r.qualified ?? r.rescued);
       renderGroupedBarSvg(
         $("#repair-chart"),
         "剥离比例扫描：信号稳定度 (|ICIR|) vs 与旧策略相似度",
         rows.map((r) => `剥离 ${Math.round(r.w * 100)}%`),
         [
           { name: "|ICIR|", values: rows.map((r) => Math.abs(r.icir)), color: "#2563EB" },
-          { name: "与旧策略相似度", values: rows.map((r) => r.max_corr_to_pool), color: "#E53935" },
+          { name: "与旧策略相似度", values: rows.map((r) => corrOf(r)), color: "#E53935" },
         ]
       );
       $("#repair-table").innerHTML = `
         <table class="data-table">
-          <thead><tr><th>剥离比例</th><th>RankIC</th><th>ICIR</th><th>扣费夏普</th><th>日换手</th><th>旧策略相似度</th><th>是否过墙 (&lt;0.70)</th></tr></thead>
+          <thead><tr><th>剥离比例</th><th>RankIC</th><th>ICIR</th><th>扣费夏普</th><th>日换手</th><th>旧策略相似度</th><th>是否过墙 (&lt;0.70)</th><th>快捷应用</th></tr></thead>
           <tbody>${rows
             .map(
-              (r) =>
-                `<tr><td>${Math.round(r.w * 100)}%</td><td>${fmtPct(r.rank_ic * 100)}</td><td>${Number(r.icir).toFixed(2)}</td><td>${Number(r.ls_sharpe).toFixed(2)}</td><td>${(r.turnover * 100).toFixed(1)}%</td><td><b>${Number(r.max_corr_to_pool).toFixed(3)}</b></td><td>${r.qualified ? '<span class="pill pill-down">✓ 通过</span>' : '<span class="pill pill-slate">未通过</span>'}</td></tr>`
+              (r, idx) =>
+                `<tr><td>${Math.round(r.w * 100)}%</td><td>${fmtPct(r.rank_ic * 100)}</td><td>${Number(r.icir).toFixed(2)}</td><td>${Number(r.ls_sharpe).toFixed(2)}</td><td>${r.turnover !== null && r.turnover !== undefined ? `${(Number(r.turnover) * 100).toFixed(1)}%` : "--"}</td><td><b>${corrOf(r).toFixed(3)}</b></td><td>${passOf(r) ? '<span class="pill pill-down">✓ 通过</span>' : '<span class="pill pill-slate">未通过</span>'}</td><td>${r.expression ? `<button class="micro-btn" data-apply-repair="${idx}">选用去重公式</button>` : "--"}</td></tr>`
             )
             .join("")}</tbody>
         </table>
       `;
+      $$("#repair-table [data-apply-repair]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const row = rows[Number(b.dataset.applyRepair)];
+          if (row && row.expression) {
+            $("#bt-expr").value = row.expression;
+            showToast(`已填入剥离 ${Math.round(row.w * 100)}% 后的去重公式，可点击「预览入池影响」验证`);
+          }
+        });
+      });
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove("hidden");
@@ -1093,10 +1453,14 @@
         state.activeTab = tab;
         $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
         $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tab}`));
+        if (tab === "backtest") loadFactors();
         if (tab === "experience") loadExperienceTab();
         if (tab === "replay") loadReplayTab();
       });
     });
+
+    $("#diag-pool-badge").addEventListener("click", jumpToFactorPool);
+    $("#rec-pool-badge").addEventListener("click", jumpToFactorPool);
 
     $("#brand-home").addEventListener("click", () => {
       document.querySelector('.nav-btn[data-tab="workspace"]').click();
@@ -1266,15 +1630,17 @@
       ansBox.classList.remove("hidden");
       ansBox.textContent = "AI 正在调用真实行情工具并核验数据…";
       try {
+        const useServerKey = !state.llm.apiKey && Boolean(state.bootstrap && state.bootstrap.default_llm && state.bootstrap.default_llm.has_env_key);
         const res = await api("/api/v1/ai/ask", {
           method: "POST",
           body: JSON.stringify({
             question: qTxt,
             task_type: "ask_stock",
             as_of_date: state.asOf,
-            base_url: state.llm.baseUrl,
+            base_url: useServerKey ? "" : state.llm.baseUrl,
             model: state.llm.model,
-            api_key: state.llm.apiKey || "EMPTY",
+            api_key: state.llm.apiKey,
+            api_mode: state.llm.apiMode || "auto",
           }),
         });
         ansBox.textContent = res.answer || "未返回内容";
@@ -1365,21 +1731,25 @@
     // Settings drawer
     $("#btn-open-settings").addEventListener("click", () => {
       $("#cfg-use-llm").checked = state.llm.enabled;
+      $("#cfg-api-mode").value = state.llm.apiMode || "auto";
       $("#cfg-base-url").value = state.llm.baseUrl;
       $("#cfg-model").value = state.llm.model;
       $("#cfg-api-key").value = state.llm.apiKey;
+      $("#cfg-auth-token").value = state.authToken;
       openDrawer("#drawer-settings");
     });
     $("#btn-save-settings").addEventListener("click", () => {
       state.llm = {
         enabled: $("#cfg-use-llm").checked,
+        apiMode: $("#cfg-api-mode").value || "auto",
         baseUrl: $("#cfg-base-url").value.trim() || "http://127.0.0.1:8000/v1",
         model: $("#cfg-model").value.trim() || "Qwen/Qwen3.5-4B",
         apiKey: $("#cfg-api-key").value.trim(),
       };
+      state.authToken = $("#cfg-auth-token").value.trim();
       saveLlmConfig();
       closeDrawers();
-      showToast(state.llm.enabled ? "AI 助手配置已保存" : "已保存（AI 追问未开启）");
+      showToast(state.llm.enabled ? "AI 助手配置已保存（密钥仅存当前会话）" : "已保存（AI 追问未开启）");
     });
 
     // Batch import modal
@@ -1412,8 +1782,12 @@
       }
     });
 
-    // Backtest buttons & Replay select
+    // Backtest, Impact Preview, Active Pool & Replay
     $("#btn-run-bt").addEventListener("click", runBacktest);
+    $("#btn-preview-impact").addEventListener("click", runPreviewImpact);
+    $("#btn-admit-active").addEventListener("click", () => admitFactor("active"));
+    $("#btn-admit-shadow").addEventListener("click", () => admitFactor("shadow"));
+    $("#btn-rollback-pool").addEventListener("click", rollbackPool);
     $("#btn-run-repair").addEventListener("click", runRepair);
     $("#select-replay-case").addEventListener("change", (e) => renderReplayCase(Number(e.target.value)));
   }
@@ -1428,6 +1802,7 @@
     state.bootstrap = boot;
     state.asOf = boot.default_as_of;
     state.revealH = boot.default_reveal_h;
+    updatePoolBadges(boot.pool_revision, boot.n_builtin_active, boot.n_custom_active);
 
     $("#data-source-badge").innerHTML = boot.is_demo
       ? `<span class="live-dot demo"></span>仿真演示 · ${boot.n_stocks}只`
@@ -1436,6 +1811,8 @@
     $("#settings-data-info").innerHTML = `
       <b>当前数据源：</b><code>${esc(boot.data_path)}</code><br>
       <b>覆盖范围：</b>${esc(boot.date_min)} ~ ${esc(boot.date_max)}（${boot.n_days} 交易日 · ${boot.n_stocks} 只标的）<br>
+      <b>活跃策略池：</b>v${boot.pool_revision}（${boot.n_builtin_active} 基础 + ${boot.n_custom_active} 自定义）<br>
+      <b>服务端接口鉴权：</b>${boot.auth_required ? "已开启 (需填写 Bearer Token)" : "本机免密模式"}<br>
       <b>经验库版本：</b>v${boot.skills_version}（${boot.skills_count} 条规则）
     `;
 

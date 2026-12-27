@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>智选量化 · A股诊股、智能选股与策略回测工作台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
   <script defer src="/static/vendor/lightweight-charts.js"></script>
-  <script defer src="/static/app.js?v=3"></script>
+  <script defer src="/static/app.js?v=5"></script>
 </head>
 <body>
   <!-- Sticky 52px App Topbar -->
@@ -27,7 +27,7 @@
 
       <nav class="main-nav" role="tablist">
         <button class="nav-btn active" data-tab="workspace" role="tab">诊股选股</button>
-        <button class="nav-btn" data-tab="backtest" role="tab">策略回测</button>
+        <button class="nav-btn" data-tab="backtest" role="tab">策略与因子池</button>
         <button class="nav-btn" data-tab="experience" role="tab">AI 经验与实测</button>
         <button class="nav-btn" data-tab="replay" role="tab">思考过程回放</button>
       </nav>
@@ -176,7 +176,10 @@
         <div class="panel">
           <div class="panel-head">
             <div>
-              <h2 class="panel-title">综合量化体检报告</h2>
+              <div class="title-with-badge">
+                <h2 class="panel-title">综合量化体检报告</h2>
+                <button class="pool-badge-btn" id="diag-pool-badge" title="点击进入策略与因子池管理">策略池 v1 · 6 因子</button>
+              </div>
               <p class="panel-sub" id="diag-rank-line">--</p>
             </div>
             <div class="score-big-wrap">
@@ -232,7 +235,10 @@
       <aside class="rail-right panel" id="right-rail">
         <div class="rail-header">
           <div>
-            <div class="rail-title">今日智选榜</div>
+            <div class="title-with-badge">
+              <div class="rail-title">今日智选榜</div>
+              <button class="pool-badge-btn" id="rec-pool-badge" title="点击管理当前生效的选股策略池">v1 · 6因子</button>
+            </div>
             <div class="rail-sub-hint">点选风格 · 点击卡片联动左图</div>
           </div>
           <div class="popover-anchor">
@@ -293,19 +299,39 @@
     </div>
   </main>
 
-  <!-- TAB 2: Strategy Backtest & Overlap Deduplication -->
+  <!-- TAB 2: Strategy Backtest, Impact Preview & Active Factor Pool -->
   <main class="view" id="view-backtest">
     <div class="page-wrap">
       <div class="panel">
         <div class="panel-head">
           <div>
-            <h2 class="panel-title">选股策略历史实盘回测</h2>
-            <p class="panel-sub">内置 A 股真实约束（次日开盘成交 · T+1 限制 · 分板块涨跌停拦截 · 买5/卖15bps 手续费 · 行业市值中性化）</p>
+            <h2 class="panel-title">选股策略回测与入池验证</h2>
+            <p class="panel-sub">内置 A 股真实约束（次日开盘成交 · T+1 限制 · 分板块涨跌停拦截 · 买5/卖15bps 手续费 · 行业市值中性化）· 验明正身后可一键接入首页实时选股池</p>
           </div>
+          <span class="pill pill-blue" id="bt-pool-rev-pill">策略池 v1 · 6 活跃</span>
         </div>
         <div class="step-label"><span class="step-num">1</span> 点选现成策略模板，或直接在下方自定义修改</div>
         <div class="preset-grid" id="preset-grid"></div>
         <p class="preset-tagline" id="preset-tagline"></p>
+
+        <div class="bt-meta-row">
+          <div class="bt-field">
+            <label class="field-lbl" for="bt-name">因子名称（入池展示名）</label>
+            <input type="text" id="bt-name" class="input-ctrl" placeholder="例如：平滑超跌低波" />
+          </div>
+          <div class="bt-field">
+            <label class="field-lbl" for="bt-category">因子类别</label>
+            <select id="bt-category" class="input-ctrl">
+              <option value="reversal">短线反转 (reversal)</option>
+              <option value="price_volume">量价结构 (price_volume)</option>
+              <option value="volatility">低波防御 (volatility)</option>
+              <option value="liquidity">筹码冷静 (liquidity)</option>
+              <option value="value">估值红利 (value)</option>
+              <option value="momentum">趋势动量 (momentum)</option>
+              <option value="custom">自定义 (custom)</option>
+            </select>
+          </div>
+        </div>
 
         <div class="bt-inputs">
           <div class="bt-field">
@@ -330,9 +356,30 @@
 
         <div class="bt-btn-row">
           <button class="btn btn-primary" id="btn-run-bt">▶ 运行 A 股实盘约束回测</button>
+          <button class="btn btn-accent-soft" id="btn-preview-impact">🔍 预览入池对当前智选榜的影响</button>
           <button class="btn btn-secondary" id="btn-run-repair">⚖️ 策略查重与自动去重优化 (0.70 相关性墙)</button>
         </div>
         <div class="error-banner hidden" id="bt-error"></div>
+      </div>
+
+      <!-- Impact Preview Card (Before vs After Top-K & Admit Controls) -->
+      <div class="panel hidden" id="impact-preview-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">入池前影响预览（Before vs After）</h2>
+            <p class="panel-sub" id="impact-preview-sub">--</p>
+          </div>
+          <span class="pill" id="impact-gate-pill">--</span>
+        </div>
+        <div class="kpi-grid-4" id="impact-kpi-grid"></div>
+        <div class="impact-split" id="impact-diff-grid"></div>
+        <div class="impact-action-bar">
+          <div class="bt-btn-row">
+            <button class="btn btn-primary" id="btn-admit-active">✅ 正式入池生效 (Active)</button>
+            <button class="btn btn-secondary" id="btn-admit-shadow">👁️ 存入影子池观察 (Shadow)</button>
+          </div>
+          <div class="muted" id="impact-admit-hint" style="font-size:12px;">正式入池将生成新版本并立即同步至首页诊股与智选榜，随时可一键回滚。</div>
+        </div>
       </div>
 
       <div class="panel hidden" id="bt-result-panel">
@@ -356,6 +403,23 @@
         </div>
         <div class="svg-chart-box" id="repair-chart"></div>
         <div class="table-wrap" id="repair-table"></div>
+      </div>
+
+      <!-- Versioned Active Factor Pool & 1-Click Rollback -->
+      <div class="panel" id="factor-pool-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">活跃策略池管理 &amp; 版本回滚</h2>
+            <p class="panel-sub" id="pool-summary-sub">当前首页个股体检打分、6路智选榜与盘后日报均实时使用下方「活跃」状态因子</p>
+          </div>
+          <div class="pool-toolbar">
+            <select id="select-rollback-rev" class="input-ctrl input-sm" style="width:auto;min-width:210px;"></select>
+            <button class="btn btn-secondary btn-sm" id="btn-rollback-pool">↩ 一键回滚</button>
+          </div>
+        </div>
+        <div class="table-wrap" id="factor-pool-table-wrap">
+          <div class="muted" style="padding:12px;">正在加载策略池…</div>
+        </div>
       </div>
     </div>
   </main>
@@ -455,7 +519,7 @@
     <div class="drawer-head">
       <div>
         <div class="drawer-title">系统与 AI 助手设置</div>
-        <div class="drawer-sub">密钥仅保存在本机浏览器中，不会写入代码仓库</div>
+        <div class="drawer-sub">密钥仅保存在当前标签页 sessionStorage，关闭即清除，绝不写入代码仓库</div>
       </div>
       <button class="icon-close" data-close-drawer>✕</button>
     </div>
@@ -463,16 +527,26 @@
       <div class="setting-row">
         <div>
           <div class="setting-lbl">启用 AI 智能对话追问</div>
-          <div class="setting-hint">支持 CC Switch / OpenAI 兼容中转或本地 Qwen3.5 / Ollama</div>
+          <div class="setting-hint">支持 CC Switch / OpenAI 兼容中转（Chat &amp; Responses）或本地 Qwen / Ollama</div>
         </div>
         <input type="checkbox" id="cfg-use-llm" class="toggle-chk" />
       </div>
-      <label class="field-lbl" for="cfg-base-url">接口地址 (Base URL，以 /v1 结尾)</label>
+      <label class="field-lbl" for="cfg-api-mode">接口协议模式 (API Mode)</label>
+      <select id="cfg-api-mode" class="input-ctrl">
+        <option value="auto">自动识别（优先 /chat/completions，不支持时安全回退 /responses）</option>
+        <option value="chat">标准 Chat Completions (/v1/chat/completions)</option>
+        <option value="responses">Responses 接口 (/v1/responses · Codex 中转适用)</option>
+      </select>
+      <label class="field-lbl" for="cfg-base-url" style="margin-top:10px;">接口地址 (Base URL，以 /v1 结尾)</label>
       <input type="text" id="cfg-base-url" class="input-ctrl" placeholder="http://127.0.0.1:8000/v1" />
       <label class="field-lbl" for="cfg-model" style="margin-top:10px;">模型名称 (Model ID)</label>
       <input type="text" id="cfg-model" class="input-ctrl" placeholder="gpt-4o-mini / Qwen/Qwen3.5-4B" />
-      <label class="field-lbl" for="cfg-api-key" style="margin-top:10px;">API Key（留空则尝试读取环境变量）</label>
-      <input type="password" id="cfg-api-key" class="input-ctrl" placeholder="sk-..." />
+      <label class="field-lbl" for="cfg-api-key" style="margin-top:10px;">API Key（留空则使用服务端环境变量；本地无鉴权可填 EMPTY）</label>
+      <input type="password" id="cfg-api-key" class="input-ctrl" placeholder="sk-...（仅当前会话有效）" />
+      <div id="auth-token-wrap" style="margin-top:10px;">
+        <label class="field-lbl" for="cfg-auth-token">服务端访问口令 (ALPHAFORGE_API_TOKEN，如已开启)</label>
+        <input type="password" id="cfg-auth-token" class="input-ctrl" placeholder="若服务端未配置口令可留空" />
+      </div>
       <button class="btn btn-primary btn-full" id="btn-save-settings" style="margin-top:14px;">保存配置</button>
       <div class="pop-divider"></div>
       <div class="setting-info" id="settings-data-info"></div>

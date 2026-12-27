@@ -7,14 +7,20 @@ Strictly enforces immutable `as_of_date` slicing (zero temporal leakage) and wra
 from __future__ import annotations
 
 import hashlib
+import http.client
+import ipaddress
 import json
 import math
+import os
 import re
+import socket
 import sqlite3
+import ssl
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from urllib import request as urllib_request
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -364,19 +370,35 @@ class StockSearchIndex:
 # ---------------------------------------------------------------------------
 
 
+def resolve_data_dir(explicit: Optional[str] = None) -> Path:
+    """Resolve an absolute, CWD-independent runtime data directory for SQLite stores."""
+    env_dir = explicit or os.getenv("ALPHAFORGE_DATA_DIR")
+    if env_dir:
+        p = Path(env_dir).expanduser().resolve()
+    else:
+        # <repo_root>/runs derived from package location (never shifts when CWD changes)
+        p = (Path(__file__).resolve().parents[3] / "runs").resolve()
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 class WatchlistStore:
-    """Lightweight SQLite store for user watchlist and daily digest history."""
+    """Lightweight SQLite store for user watchlist and daily digest history (WAL + per-call connections)."""
 
     def __init__(self, db_path: Path) -> None:
-        self.db_path = Path(db_path)
+        self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS watchlist (
@@ -411,7 +433,7 @@ class WatchlistStore:
         return defaults
 
     def list_codes(self) -> List[str]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute("SELECT ts_code FROM watchlist ORDER BY sort_order ASC, added_at ASC").fetchall()
         return [str(r[0]) for r in rows]
 
@@ -423,7 +445,7 @@ class WatchlistStore:
             if c not in seen:
                 seen.add(c)
                 dedup.append(c)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             conn.execute("DELETE FROM watchlist")
             for idx, c in enumerate(dedup):
                 conn.execute(
@@ -459,7 +481,7 @@ class WatchlistStore:
     def save_digest(self, as_of_date: str, style: str, markdown: str) -> str:
         digest_id = hashlib.sha256(f"{as_of_date}:{style}:{markdown}".encode("utf-8")).hexdigest()[:12]
         now = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO digest_history (digest_id, as_of_date, style, markdown, created_at)
@@ -471,7 +493,7 @@ class WatchlistStore:
         return digest_id
 
     def get_digest(self, digest_id: str) -> Optional[Dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT digest_id, as_of_date, style, markdown, created_at FROM digest_history WHERE digest_id = ?",
                 (digest_id,),
@@ -1094,19 +1116,106 @@ def generate_daily_digest(
     }
 
 
+DEFAULT_ALLOWED_WEBHOOK_HOSTS = frozenset(
+    {
+        "open.feishu.cn",
+        "open.larksuite.com",
+        "qyapi.weixin.qq.com",
+        "oapi.dingtalk.com",
+        "hooks.slack.com",
+        "discord.com",
+    }
+)
+
+
+def _is_public_global_ip(ip_str: str) -> bool:
+    ip_obj = ipaddress.ip_address(ip_str)
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return bool(
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
+
+
+def validate_and_resolve_webhook(webhook_url: str) -> Tuple[str, str, str, List[str]]:
+    """Strictly validate webhook URL and resolve all DNS A/AAAA records to global public IPs.
+
+    Prevents SSRF, private/loopback probing, non-443 port scanning, and DNS rebinding.
+    Returns `(hostname, path_with_query, channel, verified_ips)`.
+    """
+    raw = (webhook_url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("出于安全要求，Webhook 仅允许使用 https:// 协议。")
+    if parsed.username or parsed.password:
+        raise ValueError("Webhook URL 不允许包含嵌入凭据。")
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError("Webhook URL 缺少合法主机名。")
+    port = parsed.port or 443
+    if port != 443:
+        raise ValueError("Webhook 仅允许连接标准 443 HTTPS 端口。")
+
+    extra_env = os.getenv("ALPHAFORGE_ALLOW_CUSTOM_WEBHOOK_HOSTS", "")
+    extra_hosts = {h.strip().lower().rstrip(".") for h in extra_env.split(",") if h.strip()}
+    allowed_hosts = DEFAULT_ALLOWED_WEBHOOK_HOSTS | extra_hosts
+    if hostname not in allowed_hosts:
+        raise ValueError(
+            f"目标域名「{hostname}」不在默认安全 Webhook 白名单内（支持飞书/企微/钉钉/Slack/Discord；"
+            "如需自定义域名请设置服务端环境变量 ALPHAFORGE_ALLOW_CUSTOM_WEBHOOK_HOSTS）。"
+        )
+
+    try:
+        infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"无法解析目标域名 {hostname}：{exc}") from exc
+
+    verified_ips: List[str] = []
+    for info in infos:
+        ip_str = str(info[4][0])
+        if not _is_public_global_ip(ip_str):
+            raise ValueError(f"安全拦截：域名 {hostname} 解析到非公网保留地址，已拒绝推送。")
+        if ip_str not in verified_ips:
+            verified_ips.append(ip_str)
+    if not verified_ips:
+        raise ValueError(f"域名 {hostname} 未返回可用公网地址。")
+
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    if hostname.endswith(("feishu.cn", "larksuite.com")):
+        ch = "feishu"
+    elif hostname == "qyapi.weixin.qq.com":
+        ch = "wecom"
+    else:
+        ch = "generic"
+    return hostname, path, ch, verified_ips
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned directly to a pre-verified IP while enforcing TLS/SNI for the original hostname."""
+
+    def __init__(self, pinned_ip: str, sni_hostname: str, *, timeout: float = 10.0) -> None:
+        ctx = ssl.create_default_context()
+        super().__init__(host=sni_hostname, port=443, timeout=timeout, context=ctx)
+        self._pinned_ip = pinned_ip
+        self._sni_hostname = sni_hostname
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, 443), self.timeout)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
+
+
 def push_digest_webhook(webhook_url: str, title: str, markdown: str, channel: str = "auto") -> Dict[str, Any]:
-    """Push digest payload to Feishu / WeCom / Generic Webhook (explicit user action only)."""
-    url = (webhook_url or "").strip()
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("Webhook URL 必须以 http:// 或 https:// 开头。")
-    ch = channel.lower()
-    if ch == "auto":
-        if "feishu.cn" in url or "larksuite.com" in url:
-            ch = "feishu"
-        elif "qyapi.weixin.qq.com" in url:
-            ch = "wecom"
-        else:
-            ch = "generic"
+    """Push digest payload via SSRF-safe, IP-pinned HTTPS connection (no proxy, no 3xx redirect, 8KB response cap)."""
+    hostname, path, detected_ch, verified_ips = validate_and_resolve_webhook(webhook_url)
+    ch = detected_ch if channel.lower() == "auto" else channel.lower()
 
     if ch == "feishu":
         payload: Dict[str, Any] = {
@@ -1121,13 +1230,28 @@ def push_digest_webhook(webhook_url: str, title: str, markdown: str, channel: st
     else:
         payload = {"title": title, "content": markdown}
 
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib_request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
-    with urllib_request.urlopen(req, timeout=12) as resp:
-        body = resp.read().decode("utf-8", errors="replace")
-        return {"ok": 200 <= resp.status < 300, "status": resp.status, "channel": ch, "response": body[:400]}
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    conn = _PinnedHTTPSConnection(verified_ips[0], hostname, timeout=10.0)
+    try:
+        conn.request(
+            "POST",
+            path,
+            body=body_bytes,
+            headers={
+                "Host": hostname,
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "AlphaForge-Agent/2.0",
+            },
+        )
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            raise ValueError(f"安全拦截：Webhook 目标返回重定向 ({resp.status})，已禁止自动跳转。")
+        raw_resp = resp.read(8192).decode("utf-8", errors="replace")
+        return {
+            "ok": 200 <= resp.status < 300,
+            "status": resp.status,
+            "channel": ch,
+            "response": raw_resp[:400],
+        }
+    finally:
+        conn.close()
