@@ -14,6 +14,8 @@
 </p>
 
 <p>
+  <b>简体中文</b> · <a href="README_EN.md">English</a>
+  &nbsp;|&nbsp;
   <a href="#快速开始">快速开始</a> ·
   <a href="#因子研究闭环">因子研究闭环</a> ·
   <a href="#定位对比">定位对比</a> ·
@@ -146,8 +148,8 @@ pip install -e ".[mcp]" && python -m alphaforge.harness.mcp_server
 | [系统架构与目录结构](docs/ARCHITECTURE.md) | 总体四层架构图、FactorRegistry 单一事实源设计与完整代码目录 |
 | [样本外实测基准](docs/BENCHMARKS.md) | 5 张完整 OOS 评测表、归因审计图、复现命令与数据口径/局限披露 |
 | [安装与配置指南](docs/CONFIGURATION.md) | 按需依赖安装、本地真实 A 股拉取、LLM / `/v1/responses` 接入与安全环境变量 |
-| [演进路线图](ROADMAP.md) | 已完成里程碑（含 Phase 1 安全加固与 Phase 2 因子池闭环）及后续规划 |
-| [安全策略](SECURITY.md) | 漏洞私密上报方式、内置安全边界（SSRF / 鉴权 / 密钥）与公网部署说明 |
+| [演进路线图](ROADMAP.md) · [更新日志](CHANGELOG.md) | 已完成里程碑（Phase 1 安全加固、Phase 2 因子闭环）、版本变更记录与后续规划 |
+| [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) | 本地开发与测试规范、PR 防前视红线、漏洞私密上报方式与部署安全边界 |
 
 ---
 

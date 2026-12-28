@@ -20,9 +20,12 @@
   - 入池前 **Before vs After 影响预览**（与正式入池 Top-K 及个股得分 100% 同源一致）
   - 乐观锁并发控制（HTTP `409`）与基于 `pool_revisions` 不可变快照的一键版本回滚
 
+- [x] **开源门面与双语社区规范**
+  - 精简重构中文主页与完整英文主页（`README.md` / `README_EN.md`）、拆分层级文档（`docs/`）
+  - 补齐 `CONTRIBUTING.md`、`CHANGELOG.md`、`SECURITY.md`、YAML Issue Forms（Bug / Feature / 数据与回测口径）及 PR 模板
+
 ## 规划中（Phase 3+）
 
 - [ ] **增量行情与定时工作流**：Web 端触发本地增量更新行情、GitHub Actions 定时日报模板
 - [ ] **多股对比与模拟组合**：横向对比 2–5 只标的的因子雷达与纪律差异，支持本地模拟组合跟踪
 - [ ] **流式对话体验**：AI 追问与工具调用轨迹 SSE 流式输出
-- [ ] **多语言文档与社区模板**：补齐 `README_EN.md`、`CONTRIBUTING.md` 及标准化 Issue/PR 模板

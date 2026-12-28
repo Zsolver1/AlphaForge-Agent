@@ -1,0 +1,30 @@
+name: 数据与回测口径问题（Data / Backtest Discrepancy）
+description: 反馈前视偏差隐患、行情字段单位异常、涨跌停/复权或评分归因差异
+labels: ["data", "needs-verification"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      options:
+        - 疑似前视偏差（Lookahead / 时间截断异常）
+        - 复权价格 / 涨跌停 / 交易成本口径问题
+        - 行情字段单位或缺失值（成交额 / 市值 / 估值 / 换手率）
+        - Preview 预览与正式入池结果不一致
+        - 其他量化计算差异
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 详细情况与数据范围
+      description: 请注明数据源（synthetic demo / baostock / akshare）、股票代码、as_of_date 与涉及的因子表达式。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期计算口径与对照结果
+      description: 请给出手工核对值或预期公式口径。
+    validations:
+      required: true

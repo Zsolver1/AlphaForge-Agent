@@ -1,0 +1,23 @@
+name: 功能建议（Feature Request）
+description: 提出新功能、工作流增强或新的集成建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的使用痛点
+      description: 描述你在诊股、选股、因子研发或复盘中遇到的真实需求。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的方案或交互方式
+      description: 说明希望新增的界面交互、CLI 参数、API 接口或 MCP 工具。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 补充说明 / 参考示例
+      description: 可选：相关参考项目、指标口径或你是否愿意提交 PR。

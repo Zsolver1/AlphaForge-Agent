@@ -1,0 +1,36 @@
+name: Bug 反馈（Bug Report）
+description: 反馈 Web 界面、CLI、FastMCP 或回测引擎中的异常问题
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 清晰简洁地描述遇到的 Bug 与预期行为。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 列出可稳定复现的命令、API 请求或界面操作步骤。
+      placeholder: |
+        1. 执行 `alphaforge demo --launch-ui --port 8000`
+        2. 在「策略与因子池」点击 ...
+        3. 观察到报错 ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 错误日志 / 截图
+      description: 粘贴终端报错或浏览器控制台日志（请先脱敏移除 API Key 或 Webhook 地址）。
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      description: 操作系统、Python 版本、安装方式及使用的行情源（synthetic demo / baostock / akshare）。
+      placeholder: Windows 11 / Python 3.11 / synthetic demo
+    validations:
+      required: true
