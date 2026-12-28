@@ -14,7 +14,7 @@ Backtest a new factor, preview its exact before/after impact on stock scores and
 </p>
 
 <p>
-  <a href="README.md">简体中文</a> · <b>English</b>
+  <a href="README.md">Bilingual</a> · <b>English</b> · <a href="README_CN.md">简体中文</a>
   &nbsp;|&nbsp;
   <a href="#quickstart">Quickstart</a> ·
   <a href="#factor-research-closed-loop">Closed Loop</a> ·

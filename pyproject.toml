@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "alphaforge-agent"
 version = "0.1.0"
-description = "Grounded A-share stock scoring, controllable multi-channel recommendation & self-evolving quant strategy agent with clean Web UI, CLI & FastMCP."
+description = "A-share quant research agent: backtest factors, deduplicate, preview ranking impact, deploy to active pool & 1-click rollback. Web UI, CLI & FastMCP."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
