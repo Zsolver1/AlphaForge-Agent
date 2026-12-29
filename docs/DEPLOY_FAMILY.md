@@ -51,7 +51,24 @@ winget install --id Cloudflare.cloudflared
 
 ---
 
-## 3. 长期免费挂公网（Hugging Face Spaces，推荐一键脚本）
+## 3. 长期免费挂公网（推荐：阿里云魔搭社区 ModelScope 创空间 · 国内手机免梯子秒开）
+
+> 注：Hugging Face Spaces 现已对免费 Docker 空间要求 PRO 订阅；**魔搭社区创空间仍免费提供 2 核 16G CPU，且国内手机无需翻墙直连秒开**。
+
+1. 打开 [魔搭社区创空间](https://www.modelscope.cn/studios)（支付宝/淘宝/手机号登录）→ 点 **创建创空间**：
+   - 选 **编程式创建** → SDK 选 **Gradio**（或 Docker），硬件选免费 **CPU Basic（2核16G）**，空间名填 `alphaforge-family`，选 **公开**（我们的应用自带全站登录锁 `ALPHAFORGE_REQUIRE_LOGIN=1`，陌生人无账号进不去）。
+2. 打开 [魔搭访问令牌](https://www.modelscope.cn/my/myaccesstoken) 复制 **Git Access Token**。
+3. 在你本机仓库根目录运行一键部署脚本（自动打包纯净代码 + **5,502 只真实 A 股**推送到魔搭，并在本机生成 gitignored 的 `runs/modelscope_env_secrets.txt` 环境变量清单，**绝不上传任何密码或 API Key**）：
+
+```powershell
+python scripts/deploy_modelscope_studio.py
+```
+
+4. 打开本机生成的 `runs/modelscope_env_secrets.txt`，把里面的 8 项变量粘贴到魔搭创空间的 **设置 → 环境变量**，点击 **重启创空间**，等 1~2 分钟即可把创空间网址发给父母使用！
+
+---
+
+## 3B. 海外备选（Render Free / Hugging Face PRO）
 
 ### 方式 A：本机一键安全部署（自动打包 500 只真实 A 股 + 写入加密 Secrets，绝不泄漏密码/密钥）
 
