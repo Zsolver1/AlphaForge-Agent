@@ -218,12 +218,54 @@
     }
   }
 
+  function syncLoginGate() {
+    const locked = Boolean(state.auth && state.auth.require_login && !state.auth.authenticated);
+    $("#login-gate").classList.toggle("hidden", !locked);
+    return locked;
+  }
+
+  async function doGateLogin() {
+    const errEl = $("#gate-error");
+    errEl.classList.add("hidden");
+    const username = $("#gate-username").value.trim();
+    const password = $("#gate-password").value;
+    if (!username || !password) {
+      errEl.textContent = "请输入专属账号和密码。";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    const btn = $("#btn-gate-login");
+    btn.disabled = true;
+    btn.textContent = "验证登录中…";
+    try {
+      await api("/api/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password, remember_days: 30 }),
+      });
+      $("#gate-password").value = "";
+      await loadAuth();
+      syncLoginGate();
+      await initData();
+      toast(`欢迎回来，${state.auth.user.display_name}`);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "进入家享诊股";
+    }
+  }
+
   async function doLogout() {
     await api("/api/v1/auth/logout", { method: "POST" });
     await loadAuth();
+    closeSheets();
+    if (syncLoginGate()) {
+      toast("已安全退出账号");
+      return;
+    }
     await loadWatchlist();
     syncStarButton();
-    closeSheets();
     toast("已安全退出账号");
   }
 
@@ -719,6 +761,8 @@
 
     $("#btn-do-login").addEventListener("click", doLogin);
     $("#login-password").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+    $("#btn-gate-login").addEventListener("click", doGateLogin);
+    $("#gate-password").addEventListener("keydown", (e) => { if (e.key === "Enter") doGateLogin(); });
     $("#btn-do-logout").addEventListener("click", doLogout);
 
     $("#btn-adm-save").addEventListener("click", saveAdminUser);
@@ -779,7 +823,9 @@
     applyFontMode();
     bindEvents();
     await loadAuth();
-    await initData();
+    if (!syncLoginGate()) {
+      await initData();
+    }
   }
 
   document.addEventListener("DOMContentLoaded", () => {

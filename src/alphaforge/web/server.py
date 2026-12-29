@@ -20,7 +20,7 @@ import anyio
 import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -368,6 +368,7 @@ def create_app(
     data_dir: Optional[str] = None,
     api_token: Optional[str] = None,
     app_mode: Optional[str] = None,
+    require_login: Optional[bool] = None,
     session_secret: Optional[str] = None,
     global_daily_ai_limit: Optional[int] = None,
     ai_cooldown_seconds: Optional[float] = None,
@@ -378,6 +379,11 @@ def create_app(
     resolved_mode = (app_mode if app_mode is not None else os.getenv("ALPHAFORGE_APP_MODE", "pro")).strip().lower()
     if resolved_mode not in ("pro", "family"):
         resolved_mode = "pro"
+    enforce_login = (
+        bool(require_login)
+        if require_login is not None
+        else os.getenv("ALPHAFORGE_REQUIRE_LOGIN", "").strip().lower() in ("1", "true", "yes", "on")
+    )
     secret = resolve_session_secret(state.data_dir, explicit=session_secret)
     global_ai_cap = (
         int(global_daily_ai_limit)
@@ -447,6 +453,17 @@ def create_app(
         allow_headers=["Authorization", "Content-Type"],
     )
 
+    if enforce_login:
+        public_api_paths = {"/api/v1/auth/me", "/api/v1/auth/login", "/api/v1/auth/logout"}
+
+        @app.middleware("http")
+        async def enforce_full_site_login(request: Request, call_next: Callable[..., Any]) -> Any:
+            path = request.url.path
+            if path.startswith("/api/v1/") and path not in public_api_paths and request.method != "OPTIONS":
+                if not _has_valid_bearer(request.headers.get("authorization")) and get_current_user(request) is None:
+                    return JSONResponse(status_code=401, content={"detail": "请先登录家庭专属账号后再访问。"})
+            return await call_next(request)
+
     @app.get("/api/v1/auth/me")
     def get_auth_me(request: Request) -> Dict[str, Any]:
         user = get_current_user(request)
@@ -460,6 +477,7 @@ def create_app(
                 "ai_model": ds_cfg["model"] if ds_cfg else "",
                 "global_daily_limit": global_ai_cap,
                 "app_mode": resolved_mode,
+                "require_login": enforce_login,
                 "has_users": state.auth_store.has_any_users(),
             }
         )

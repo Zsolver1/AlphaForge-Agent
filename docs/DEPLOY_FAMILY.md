@@ -46,19 +46,34 @@ winget install --id Cloudflare.cloudflared
 终端会出现一条 `https://xxxx.trycloudflare.com` 链接，直接发给父母即可；按 `Ctrl+C` 会自动清理隧道与本地服务。
 
 > **添加到手机桌面（像原生 App 一样全屏打开）**：
-> - **苹果 iPhone（Safari 打开链接）**：点底部「分享」按钮 → 选择 **添加到主屏幕** → 桌面直接出现蓝色「诊」字图标，全屏打开无地址栏。
+> - **苹果 iPhone（Safari 打开链接）**：点底部「分享」按钮 → 选择 **添加到主屏幕** → 桌面直接出现红色「涨」字图标，全屏打开无地址栏。
 > - **安卓手机（Chrome / Edge / 系统浏览器打开）**：点右上角菜单 `⋮` → 选择 **添加到主屏幕 / 安装应用**。
 
 ---
 
-## 3. 长期免费挂公网（Hugging Face Spaces，2 分钟）
+## 3. 长期免费挂公网（Hugging Face Spaces，推荐一键脚本）
+
+### 方式 A：本机一键安全部署（自动打包 500 只真实 A 股 + 写入加密 Secrets，绝不泄漏密码/密钥）
+
+1. 打开 [Hugging Face Access Tokens](https://huggingface.co/settings/tokens) 创建一个 **Write** 权限临时 Token（`hf_...`）。
+2. 在本机仓库根目录运行一键部署脚本（会读取你本机 `.env` 的 DeepSeek Key 与本地 `runs/cockpit_user.db` 的 PBKDF2 密码哈希，**只写入 HF 加密 Secrets，绝不写入任何公开代码或 GitHub**）：
+
+```powershell
+python scripts/deploy_hf_space.py --space-name alphaforge-family
+```
+
+3. 构建完成后（约 2~3 分钟），直接把终端输出的直连网址 `https://<你的用户名>-alphaforge-family.hf.space` 发给父母即可（父母无需注册 HF 账号，且已自动开启 `ALPHAFORGE_REQUIRE_LOGIN=1` 全站登录锁）。部署完成后可顺手去 HF 网页撤销刚才的临时 Write Token。
+
+### 方式 B：手动网页创建 Space
 
 1. 注册/登录 [Hugging Face](https://huggingface.co/) → 点击 **New Space** → SDK 选择 **Docker（Blank）**，硬件选免费 **CPU basic（2 vCPU / 16 GB RAM）**。
 2. 将本仓库代码推送或关联至该 Space（仓库根目录已自带适配 UID 1000 与端口 `7860` 的 `Dockerfile`）。
 3. 在 Space 的 **Settings → Variables and secrets** 中添加以下 **Secrets**：
    - `ALPHAFORGE_APP_MODE` = `family`（访问根路径直接呈现父母极简手机版，专业写接口自动锁定）
+   - `ALPHAFORGE_REQUIRE_LOGIN` = `1`（**推荐开启**：Public Space 对外只显示家庭登录页，父母无需注册 Hugging Face 账号，陌生人无账号连免费看盘也进不去）
    - `ALPHAFORGE_SESSION_SECRET` = 任意 32 位以上随机字符串（用于签名 30 天免重复登录 Cookie）
    - `DEEPSEEK_API_KEY` = `sk-你的DeepSeek密钥`
+   - `DEEPSEEK_MODEL` = `deepseek-flash`
    - `ALPHAFORGE_GLOBAL_DAILY_AI_LIMIT` = `80`
    - `ALPHAFORGE_BOOTSTRAP_USERS` = 容器启动自动初始化的账号 JSON，例如：
      ```json

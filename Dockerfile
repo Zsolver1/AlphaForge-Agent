@@ -13,7 +13,7 @@ WORKDIR /app
 
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-COPY data/demo ./data/demo
+COPY data ./data
 COPY playbook ./playbook
 COPY scripts ./scripts
 

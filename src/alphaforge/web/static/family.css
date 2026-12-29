@@ -87,7 +87,8 @@ html, body {
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: var(--accent);
+  background: linear-gradient(145deg, #F43F3B 0%, #D91E26 58%, #A3101B 100%);
+  box-shadow: 0 2px 8px rgba(217, 30, 38, 0.28);
   color: #FFFFFF;
   font-weight: 700;
   font-size: 17px;
@@ -611,3 +612,40 @@ html, body {
   max-width: 90vw;
   text-align: center;
 }
+
+.login-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.gate-card {
+  width: 100%;
+  max-width: 390px;
+  background: #FFFFFF;
+  border-radius: 20px;
+  padding: 28px 22px;
+  box-shadow: 0 12px 34px rgba(15, 23, 42, 0.1);
+  text-align: center;
+}
+.gate-logo {
+  width: 60px;
+  height: 60px;
+  margin: 0 auto 12px auto;
+  border-radius: 16px;
+  background: linear-gradient(145deg, #F43F3B 0%, #D91E26 58%, #A3101B 100%);
+  box-shadow: 0 6px 18px rgba(217, 30, 38, 0.3);
+  color: #FFFDF8;
+  font-family: 'Noto Serif SC', 'Songti SC', 'STSong', serif;
+  font-size: 30px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.gate-title { margin: 0; font-size: 22px; font-weight: 700; }
+.gate-sub { margin: 6px 0 0 0; font-size: 13.5px; color: var(--muted); line-height: 1.55; }

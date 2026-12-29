@@ -175,6 +175,7 @@ class AuthStore:
         *,
         display_name: str = "",
         password: Optional[str] = None,
+        password_hash: Optional[str] = None,
         role: str = "member",
         daily_ai_limit: int = 20,
         enabled: bool = True,
@@ -186,15 +187,21 @@ class AuthStore:
         clean_name = (display_name or "").strip() or uname
         limit = max(0, min(500, int(daily_ai_limit)))
         now = datetime.now(timezone.utc).isoformat()
+        clean_hash = (password_hash or "").strip()
+        if clean_hash and not clean_hash.startswith("pbkdf2_sha256$"):
+            raise ValueError("无效的密码哈希格式。")
 
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
                 if existing is None:
-                    if not password:
+                    if clean_hash:
+                        pw_hash = clean_hash
+                    elif password:
+                        pw_hash = hash_password(password)
+                    else:
                         raise ValueError("新建账号必须设置密码（至少 4 位）。")
-                    pw_hash = hash_password(password)
                     conn.execute(
                         """
                         INSERT INTO users
@@ -204,7 +211,12 @@ class AuthStore:
                         (uname, clean_name, pw_hash, clean_role, limit, 1 if enabled else 0, now, now),
                     )
                 else:
-                    pw_hash = hash_password(password) if password else str(existing["password_hash"])
+                    if clean_hash:
+                        pw_hash = clean_hash
+                    elif password:
+                        pw_hash = hash_password(password)
+                    else:
+                        pw_hash = str(existing["password_hash"])
                     conn.execute(
                         """
                         UPDATE users
@@ -219,10 +231,29 @@ class AuthStore:
                 raise
         return self.get_user_public(uname)  # type: ignore[return-value]
 
+    def export_bootstrap_users(self) -> List[Dict[str, Any]]:
+        """Export users with PBKDF2 hashes (never plaintext passwords) for ALPHAFORGE_BOOTSTRAP_USERS."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT username, display_name, password_hash, role, daily_ai_limit, enabled "
+                "FROM users ORDER BY role ASC, created_at ASC"
+            ).fetchall()
+        return [
+            {
+                "username": str(r["username"]),
+                "name": str(r["display_name"]),
+                "password_hash": str(r["password_hash"]),
+                "role": str(r["role"]),
+                "daily_limit": int(r["daily_ai_limit"]),
+                "enabled": bool(int(r["enabled"])),
+            }
+            for r in rows
+        ]
+
     def bootstrap_from_env(self, raw_json: Optional[str] = None) -> int:
         """Idempotently seed accounts from `ALPHAFORGE_BOOTSTRAP_USERS` JSON list on startup.
 
-        Format: `[{"username":"admin","password":"...","name":"管理员","role":"admin","daily_limit":100}, ...]`
+        Accepts either `password` (plaintext) or pre-hashed `password_hash` (`pbkdf2_sha256$...`).
         Existing users are preserved unless `force_update: true` is explicitly set.
         """
         text = (raw_json if raw_json is not None else os.getenv("ALPHAFORGE_BOOTSTRAP_USERS", "")).strip()
@@ -242,7 +273,8 @@ class AuthStore:
             self.create_or_update_user(
                 uname,
                 display_name=str(item.get("name") or item.get("display_name") or uname),
-                password=str(item.get("password") or ""),
+                password=str(item.get("password") or "") or None,
+                password_hash=str(item.get("password_hash") or "") or None,
                 role=str(item.get("role") or "member"),
                 daily_ai_limit=int(item.get("daily_limit", item.get("daily_ai_limit", 20))),
                 enabled=bool(item.get("enabled", True)),

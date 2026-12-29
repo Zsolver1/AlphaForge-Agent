@@ -247,3 +247,55 @@ def test_cooldown_prevents_double_tap_quota_drain(tmp_path: Path) -> None:
     store.consume_ai_quota("mama", cooldown_seconds=10.0)
     with pytest.raises(Exception, match="稍等"):
         store.consume_ai_quota("mama", cooldown_seconds=10.0)
+
+
+def test_require_login_locks_entire_api_until_authenticated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    npz_path = _make_panel_file(tmp_path, seed=29)
+    monkeypatch.setenv(
+        "ALPHAFORGE_BOOTSTRAP_USERS",
+        json.dumps([{"username": "member_demo", "name": "家人", "password": "strongpw123", "role": "member", "daily_limit": 20}]),
+    )
+    app = create_app(
+        data_path=str(npz_path),
+        data_dir=str(tmp_path / "locked_data"),
+        api_token="",
+        app_mode="family",
+        require_login=True,
+        session_secret="locked-gate-test-secret-key-32-chars",
+    )
+    client = TestClient(app)
+
+    me_before = client.get("/api/v1/auth/me")
+    assert me_before.status_code == 200
+    assert me_before.json()["require_login"] is True
+    assert me_before.json()["authenticated"] is False
+
+    # Every non-auth API endpoint MUST return 401 before login!
+    for path in ("/api/v1/bootstrap", "/api/v1/stocks/search?q=", "/api/v1/family/picks", "/api/v1/watchlist"):
+        assert client.get(path).status_code == 401, f"Expected 401 on {path} before login"
+
+    # After logging in as member_demo, all family endpoints succeed
+    assert client.post("/api/v1/auth/login", json={"username": "member_demo", "password": "strongpw123"}).status_code == 200
+    assert client.get("/api/v1/bootstrap").status_code == 200
+    assert client.get("/api/v1/family/picks").status_code == 200
+    assert client.get("/api/v1/watchlist").status_code == 200
+
+    # After logout, locked again!
+    assert client.post("/api/v1/auth/logout").status_code == 200
+    assert client.get("/api/v1/bootstrap").status_code == 401
+
+
+def test_export_and_bootstrap_password_hash_preserves_login(tmp_path: Path) -> None:
+    src_store = AuthStore(tmp_path / "src.db")
+    src_store.create_or_update_user("alice", display_name="Alice", password="secret-password", role="member", daily_ai_limit=15)
+    exported = src_store.export_bootstrap_users()
+    assert len(exported) == 1
+    assert exported[0]["password_hash"].startswith("pbkdf2_sha256$")
+    assert "secret-password" not in json.dumps(exported)
+
+    dst_store = AuthStore(tmp_path / "dst.db")
+    assert dst_store.bootstrap_from_env(json.dumps(exported)) == 1
+    assert dst_store.authenticate("alice", "secret-password") is not None
+    assert dst_store.authenticate("alice", "wrong-password") is None
