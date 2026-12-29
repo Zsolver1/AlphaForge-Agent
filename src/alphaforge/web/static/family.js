@@ -658,6 +658,20 @@
     try {
       const res = await api("/api/v1/admin/users");
       $("#admin-quota-summary").textContent = `全站今日 AI 总调用：${res.global_used_today} / ${res.global_daily_limit} 次`;
+      const sync = res.sync_status || {};
+      const badge = $("#adm-sync-badge");
+      if (badge) {
+        badge.textContent = sync.auto_sync_enabled ? "每日 15:15 自动更新" : "手动更新模式";
+        badge.className = `badge ${sync.auto_sync_enabled ? "badge-blue" : "badge-slate"}`;
+      }
+      const infoEl = $("#adm-sync-info");
+      if (infoEl) {
+        const lastSyncLine = sync.last_sync_at
+          ? `最近联网同步：${esc(sync.last_sync_at)}（${esc(sync.last_source || "腾讯行情")}，更新 ${sync.last_matched || 0} 只）`
+          : "尚未在本次运行中触发联网同步（交易日 15:15 后或唤醒时将自动更新）";
+        const errLine = sync.last_error ? `<br/><span class="up">上次异常：${esc(sync.last_error)}</span>` : "";
+        infoEl.innerHTML = `<b>当前盘面：</b>${esc(res.panel_date_max || "--")} · <b>${res.n_stocks || 0}</b> 只 A 股<br/>${lastSyncLine}${errLine}`;
+      }
       const users = res.users || [];
       box.innerHTML = users
         .map(
@@ -746,6 +760,7 @@
 
   /* ---------------- Init & Events ---------------- */
   function bindEvents() {
+    $("#btn-install-help").addEventListener("click", () => openSheet("#sheet-install"));
     $("#btn-font-toggle").addEventListener("click", () => {
       state.fontLarge = !state.fontLarge;
       applyFontMode();
@@ -766,10 +781,29 @@
     $("#btn-do-logout").addEventListener("click", doLogout);
 
     $("#btn-adm-save").addEventListener("click", saveAdminUser);
+    $("#btn-adm-sync-live").addEventListener("click", async () => {
+      const btn = $("#btn-adm-sync-live");
+      const oldTxt = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "⏳ 正在联网同步全市场最新收盘…";
+      try {
+        const res = await api("/api/v1/market/sync", { method: "POST" });
+        const act = res.action === "up_to_date" ? "已是最新" : `已更新 ${res.matched} 只`;
+        toast(`同步成功：${res.date_max}（${act}，耗时 ${res.elapsed_sec}s）`);
+        await loadAdminUsers();
+        await initData();
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldTxt;
+      }
+    });
     $("#btn-adm-reload-data").addEventListener("click", async () => {
       try {
         const res = await api("/api/v1/market/reload", { method: "POST" });
-        toast(`已刷新最新盘面：${res.n_stocks} 只股票至 ${res.date_max}`);
+        toast(`已重载磁盘盘面：${res.n_stocks} 只股票至 ${res.date_max}`);
+        await loadAdminUsers();
         await initData();
       } catch (err) {
         toast(err.message);

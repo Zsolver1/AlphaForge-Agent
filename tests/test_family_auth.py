@@ -15,7 +15,7 @@ from alphaforge.sandbox import (
     make_synthetic_panel,
     save_panel_compact,
 )
-from alphaforge.sandbox.panel import save_panel_npz
+from alphaforge.sandbox.panel import load_panel_npz, save_panel_npz
 from alphaforge.web.analytics import build_family_steady_picks, build_family_stock_check
 from alphaforge.web.auth import AuthStore, hash_password, verify_password
 from alphaforge.web.server import create_app
@@ -299,3 +299,122 @@ def test_export_and_bootstrap_password_hash_preserves_login(tmp_path: Path) -> N
     assert dst_store.bootstrap_from_env(json.dumps(exported)) == 1
     assert dst_store.authenticate("alice", "secret-password") is not None
     assert dst_store.authenticate("alice", "wrong-password") is None
+
+
+def test_live_sync_append_inplace_persist_and_admin_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from alphaforge.web.live_sync import (
+        CN_TZ,
+        expected_latest_trading_weekday,
+        should_auto_sync_now,
+    )
+
+    # 1. Verify Beijing-time 15:15 trading-weekday auto-sync scheduling logic
+    mon_before = datetime(2026, 12, 28, 14, 30, tzinfo=CN_TZ)
+    assert expected_latest_trading_weekday(mon_before) == "20261225"  # Friday
+    mon_after = datetime(2026, 12, 28, 15, 20, tzinfo=CN_TZ)
+    assert expected_latest_trading_weekday(mon_after) == "20261228"
+    sun = datetime(2026, 12, 27, 10, 0, tzinfo=CN_TZ)
+    assert expected_latest_trading_weekday(sun) == "20261225"
+    assert should_auto_sync_now(mon_after, "20261225", 0.0) is True
+    assert should_auto_sync_now(mon_after, "20261228", 0.0) is False
+    assert should_auto_sync_now(mon_after, "20261225", mon_after.timestamp() - 60.0) is False
+
+    # 2. Verify live sync append, same-day in-place refresh, admin guard & restart persistence
+    npz_path = _make_panel_file(tmp_path, seed=37)
+    data_dir = tmp_path / "sync_run_dir"
+    monkeypatch.setenv(
+        "ALPHAFORGE_BOOTSTRAP_USERS",
+        json.dumps([
+            {"username": "admin", "name": "管理员", "password": "adminpass", "role": "admin", "daily_limit": 50},
+            {"username": "member1", "name": "家人", "password": "memberpass", "role": "member", "daily_limit": 20},
+        ]),
+    )
+
+    # Read actual symbol codes from the synthetic panel so mocked Tencent quotes match them
+    base_panel = load_panel_npz(npz_path)
+    sample_syms = [str(s) for s in base_panel.symbols]
+    next_date = "20270104"
+    phase = {"close": 88.88, "dt": f"{next_date}150000"}
+
+    def _fake_tencent_fetch(_url: str, _timeout: float) -> str:
+        lines = []
+        for sym in sample_syms:
+            num, exch = sym.split(".")
+            qcode = f"{exch.lower()}{num}"
+            f = [""] * 55
+            f[1] = f"测试{num}"
+            f[2] = num
+            f[3] = f"{phase['close']:.2f}"
+            f[4] = "87.00"
+            f[5] = "87.50"
+            f[6] = "12345"
+            f[30] = phase["dt"]
+            f[32] = "2.16"
+            f[33] = "89.50"
+            f[34] = "86.80"
+            f[37] = "108500"
+            f[38] = "1.25"
+            f[39] = "18.50"
+            f[44] = "500.00"
+            f[45] = "520.00"
+            f[46] = "2.10"
+            f[53] = "17.80"
+            lines.append(f'v_{qcode}="' + "~".join(f) + '";')
+        return "\n".join(lines)
+
+    app = create_app(
+        data_path=str(npz_path),
+        data_dir=str(data_dir),
+        api_token="",
+        app_mode="family",
+        auto_sync=False,
+        quote_fetcher=_fake_tencent_fetch,
+        session_secret="live-sync-test-secret-key-32-chars",
+    )
+    client = TestClient(app)
+
+    # Non-admin member cannot call /api/v1/market/sync
+    assert client.post("/api/v1/auth/login", json={"username": "member1", "password": "memberpass"}).status_code == 200
+    assert client.post("/api/v1/market/sync").status_code == 403
+
+    # Admin syncs new trading day -> appended!
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/login", json={"username": "admin", "password": "adminpass"}).status_code == 200
+    r1 = client.post("/api/v1/market/sync")
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["action"] == "appended"
+    assert b1["date_max"] == "2027-01-04"
+    assert b1["matched"] == len(sample_syms)
+
+    # Second sync on the SAME trading day refreshes price in-place without adding a duplicate row!
+    n_days_after_append = b1["n_days"]
+    phase["close"] = 91.23
+    r2 = client.post("/api/v1/market/sync")
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["action"] == "updated"
+    assert b2["n_days"] == n_days_after_append
+    stk = client.get(f"/api/v1/family/stocks/{sample_syms[0]}?as_of={next_date}").json()
+    assert abs(stk["quote"]["close"] - 91.23) < 0.02
+
+    # Admin users endpoint reports live sync status
+    adm = client.get("/api/v1/admin/users").json()
+    assert adm["panel_date_max"] == "2027-01-04"
+    assert adm["sync_status"]["last_matched"] == len(sample_syms)
+
+    # Restart persistence: a new AppRuntimeState pointing to the same data_dir picks up the synced panel!
+    app2 = create_app(
+        data_path=None,
+        data_dir=str(data_dir),
+        api_token="",
+        app_mode="family",
+        auto_sync=False,
+        session_secret="live-sync-test-secret-key-32-chars",
+    )
+    c2 = TestClient(app2)
+    assert c2.get("/api/v1/bootstrap").json()["date_max"] == "2027-01-04"

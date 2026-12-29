@@ -66,6 +66,7 @@ def _resolve_studio_data_dir() -> str:
 app = create_app(
     data_dir=_resolve_studio_data_dir(),
     app_mode=os.getenv("ALPHAFORGE_APP_MODE", "family"),
+    auto_sync=os.getenv("ALPHAFORGE_AUTO_SYNC", "1").strip().lower() not in ("0", "false", "no", "off"),
 )
 
 

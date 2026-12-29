@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 import anyio
 import numpy as np
@@ -73,12 +77,23 @@ from alphaforge.web.auth import (
     sign_session,
     verify_session,
 )
+from alphaforge.web.live_sync import (
+    CN_TZ,
+    build_updated_panel_from_quotes,
+    fetch_tencent_batch_quotes,
+    persist_synced_panel,
+    read_compact_latest_date,
+    resolve_active_synced_panel,
+    should_auto_sync_now,
+)
 from alphaforge.web.registry import (
     FactorRegistry,
     FactorValidationError,
     PoolSnapshot,
     RevisionConflictError,
 )
+
+logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -249,9 +264,22 @@ class AppRuntimeState:
         self.data_dir = resolve_data_dir(data_dir)
         self._explicit_data_path = data_path
         self._panel_lock = threading.RLock()
+        self._sync_lock = threading.Lock()
+        self.panels_dir = self.data_dir / "panels"
         self.data_path = self._resolve_data_path(data_path)
         self.panel: MarketPanel = self._load_panel(self.data_path)
         self.search_index = StockSearchIndex(self.panel)
+        self.sync_status: Dict[str, Any] = {
+            "in_progress": False,
+            "auto_sync_enabled": False,
+            "last_sync_at": "",
+            "last_trade_date": fmt_date(str(self.panel.dates[-1])),
+            "last_matched": 0,
+            "last_source": str(self.panel.metadata.get("sync_source", "内置盘面")),
+            "last_action": "",
+            "last_error": "",
+            "last_attempt_ts": 0.0,
+        }
         self.store = AlphaStore(self.data_dir / "cockpit_ledger.db")
         user_db = self.data_dir / "cockpit_user.db"
         self.watchlist_store = WatchlistStore(user_db)
@@ -266,6 +294,11 @@ class AppRuntimeState:
     def _resolve_data_path(self, explicit: Optional[str]) -> str:
         if explicit and Path(explicit).exists():
             return str(Path(explicit).resolve())
+
+        synced_dir, synced_date = resolve_active_synced_panel(self.panels_dir)
+
+        repo_candidate: Optional[Path] = None
+        repo_date = ""
         for rel in (
             "data/processed/ashare_all_compact",
             "data/processed/ashare_top500.npz",
@@ -274,10 +307,73 @@ class AppRuntimeState:
         ):
             p = self.repo_root / rel
             if p.is_dir() and (p / "meta.json").exists():
-                return str(p.resolve())
+                repo_candidate = p.resolve()
+                repo_date = read_compact_latest_date(p)
+                break
             if p.is_file():
-                return str(p.resolve())
+                repo_candidate = p.resolve()
+                break
+
+        if synced_dir is not None and (repo_candidate is None or synced_date >= repo_date):
+            return str(synced_dir)
+        if repo_candidate is not None:
+            return str(repo_candidate)
         return "synthetic"
+
+    def sync_live_market(
+        self,
+        *,
+        fetcher: Optional[Callable[[str, float], str]] = None,
+        max_days: int = 320,
+    ) -> Dict[str, Any]:
+        """Fetch latest A-share closing/live quotes, persist to versioned compact dir, and hot-swap."""
+        if not self._sync_lock.acquire(blocking=False):
+            raise RuntimeError("正在联网同步行情中，请几秒后再试。")
+        t0 = time.perf_counter()
+        self.sync_status["in_progress"] = True
+        self.sync_status["last_attempt_ts"] = time.time()
+        try:
+            with self._panel_lock:
+                cur_panel = self.panel
+            quotes = fetch_tencent_batch_quotes(cur_panel.symbols, fetcher=fetcher)
+            if not quotes:
+                raise RuntimeError("未能从公开行情源拉取到有效股票数据，请稍后重试。")
+            updated, info = build_updated_panel_from_quotes(cur_panel, quotes, source_name="腾讯行情")
+            if info["action"] != "up_to_date":
+                saved_dir = persist_synced_panel(updated, self.panels_dir, max_days=max_days)
+                reloaded = load_panel_compact(saved_dir)
+                new_index = StockSearchIndex(reloaded)
+                with self._panel_lock:
+                    self.data_path = str(saved_dir)
+                    self.panel = reloaded
+                    self.search_index = new_index
+            elapsed = round(time.perf_counter() - t0, 2)
+            now_str = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            res = {
+                "ok": True,
+                **info,
+                "date_min": fmt_date(str(self.panel.dates[0])),
+                "date_max": fmt_date(str(self.panel.dates[-1])),
+                "elapsed_sec": elapsed,
+                "synced_at": now_str,
+            }
+            self.sync_status.update(
+                {
+                    "last_sync_at": now_str,
+                    "last_trade_date": res["date_max"],
+                    "last_matched": int(info.get("matched", 0)),
+                    "last_source": str(info.get("source", "腾讯行情")),
+                    "last_action": str(info.get("action", "")),
+                    "last_error": "",
+                }
+            )
+            return res
+        except Exception as exc:
+            self.sync_status["last_error"] = str(exc)
+            raise
+        finally:
+            self.sync_status["in_progress"] = False
+            self._sync_lock.release()
 
     @staticmethod
     def _load_panel(path_str: str) -> MarketPanel:
@@ -372,6 +468,8 @@ def create_app(
     session_secret: Optional[str] = None,
     global_daily_ai_limit: Optional[int] = None,
     ai_cooldown_seconds: Optional[float] = None,
+    auto_sync: Optional[bool] = None,
+    quote_fetcher: Optional[Callable[[str, float], str]] = None,
     family_llm_factory: Optional[Callable[[Dict[str, str]], Any]] = None,
 ) -> FastAPI:
     state = AppRuntimeState(data_path=data_path, data_dir=data_dir)
@@ -384,6 +482,17 @@ def create_app(
         if require_login is not None
         else os.getenv("ALPHAFORGE_REQUIRE_LOGIN", "").strip().lower() in ("1", "true", "yes", "on")
     )
+    in_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+    env_auto = os.getenv("ALPHAFORGE_AUTO_SYNC", "").strip().lower()
+    if auto_sync is not None:
+        enable_auto_sync = bool(auto_sync)
+    elif env_auto in ("1", "true", "yes", "on"):
+        enable_auto_sync = True
+    elif env_auto in ("0", "false", "no", "off"):
+        enable_auto_sync = False
+    else:
+        enable_auto_sync = (resolved_mode == "family") and not in_pytest
+    state.sync_status["auto_sync_enabled"] = enable_auto_sync
     secret = resolve_session_secret(state.data_dir, explicit=session_secret)
     global_ai_cap = (
         int(global_daily_ai_limit)
@@ -442,7 +551,44 @@ def create_app(
             if not user or user["role"] != "admin":
                 raise HTTPException(status_code=403, detail="家庭版模式下该专业管理接口仅限管理员使用。")
 
-    app = FastAPI(title="AlphaForge-Agent Web API", version="2.2.0")
+    stop_auto_sync = threading.Event()
+
+    def _auto_sync_worker() -> None:
+        if stop_auto_sync.wait(20.0):
+            return
+        while not stop_auto_sync.is_set():
+            try:
+                now_cn = datetime.now(CN_TZ)
+                last_date = str(state.panel.dates[-1])
+                last_attempt = float(state.sync_status.get("last_attempt_ts") or 0.0)
+                if should_auto_sync_now(now_cn, last_date, last_attempt):
+                    res = state.sync_live_market(fetcher=quote_fetcher)
+                    logger.info(
+                        "Auto-synced A-share close: %s (%s/%s stocks, %.2fs)",
+                        res.get("date_max"),
+                        res.get("matched"),
+                        res.get("n_stocks"),
+                        res.get("elapsed_sec", 0.0),
+                    )
+            except Exception as exc:
+                logger.warning("Auto-sync attempt skipped/failed: %s", exc)
+            if stop_auto_sync.wait(600.0):
+                break
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        t: Optional[threading.Thread] = None
+        if enable_auto_sync:
+            t = threading.Thread(target=_auto_sync_worker, name="af-daily-sync", daemon=True)
+            t.start()
+        try:
+            yield
+        finally:
+            stop_auto_sync.set()
+            if t is not None and t.is_alive():
+                t.join(timeout=1.5)
+
+    app = FastAPI(title="AlphaForge-Agent Web API", version="2.3.0", lifespan=lifespan)
     extra_origins = [o.strip() for o in os.getenv("ALPHAFORGE_CORS_ORIGINS", "").split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
@@ -515,6 +661,9 @@ def create_app(
                 "users": users,
                 "global_used_today": global_used,
                 "global_daily_limit": global_ai_cap,
+                "panel_date_max": fmt_date(str(state.panel.dates[-1])),
+                "n_stocks": int(state.panel.n_stocks),
+                "sync_status": dict(state.sync_status),
             }
         )
 
@@ -558,6 +707,19 @@ def create_app(
             return sanitize_json({"ok": True, **info})
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"盘面数据重载失败：{exc}") from exc
+
+    @app.post("/api/v1/market/sync", dependencies=[Depends(require_admin)])
+    async def post_market_sync() -> Dict[str, Any]:
+        try:
+            with anyio.fail_after(45.0):
+                res = await anyio.to_thread.run_sync(lambda: state.sync_live_market(fetcher=quote_fetcher))
+            return sanitize_json(res)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="联网同步超时，请稍后再试。") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409 if "正在" in str(exc) else 502, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"联网同步行情失败：{exc}") from exc
 
     @app.get("/api/v1/bootstrap")
     def get_bootstrap() -> Dict[str, Any]:
