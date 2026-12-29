@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -134,13 +136,17 @@ class MarketPanel:
         return self.slice_by_indices(start_idx, end_idx)
 
     def slice_by_indices(self, start_idx: int, end_idx: int) -> "MarketPanel":
+        if isinstance(self.fields, CompactFieldMap):
+            sliced_fields: Any = self.fields.slice_rows(start_idx, end_idx)
+        else:
+            sliced_fields = {k: v[start_idx:end_idx].copy() for k, v in self.fields.items()}
         return MarketPanel(
             dates=self.dates[start_idx:end_idx].copy(),
             symbols=self.symbols.copy(),
             names=self.names.copy(),
             industries=self.industries.copy(),
             list_dates=self.list_dates.copy(),
-            fields={k: v[start_idx:end_idx].copy() for k, v in self.fields.items()},
+            fields=sliced_fields,
             tradable_buy=self.tradable_buy[start_idx:end_idx].copy(),
             tradable_sell=self.tradable_sell[start_idx:end_idx].copy(),
             is_suspended=self.is_suspended[start_idx:end_idx].copy(),
@@ -637,6 +643,174 @@ def load_panel_npz(path: str | Path) -> MarketPanel:
             is_new_listing=data["__is_new_listing__"].astype(bool),
             metadata={"source": str(in_path), "format": "npz"},
         )
+
+
+COMPACT_CORE_FIELDS: tuple[str, ...] = (
+    "raw_open",
+    "raw_high",
+    "raw_low",
+    "raw_close",
+    "raw_pre_close",
+    "adj_factor",
+    "volume",
+    "amount",
+    "pct_chg",
+    "turnover",
+    "pe_ttm",
+    "pb",
+    "dv_ttm",
+    "circ_mv",
+    "total_mv",
+)
+
+COMPACT_DERIVED_FIELDS: tuple[str, ...] = (
+    "open",
+    "high",
+    "low",
+    "close",
+    "vwap",
+    "returns",
+    "log_mv",
+    "turnover_free",
+    "volume_ratio",
+    "ps_ttm",
+)
+
+
+class CompactFieldMap(Mapping[str, np.ndarray]):
+    """Memory-mapped float32 core field map with lazy on-demand derived arrays.
+
+    Keeps full A-share (5,500+ stocks) resident memory around ~30-60 MB instead of ~540 MB.
+    """
+
+    def __init__(self, core: Dict[str, np.ndarray], *, row_slice: Optional[slice] = None) -> None:
+        self._core = core
+        self._row_slice = row_slice
+        self._all_keys = tuple(dict.fromkeys([*core.keys(), *COMPACT_DERIVED_FIELDS]))
+
+    def _raw(self, key: str) -> np.ndarray:
+        arr = self._core[key]
+        return arr[self._row_slice] if self._row_slice is not None else arr
+
+    def _shape(self) -> tuple[int, int]:
+        sample = self._raw("raw_close")
+        return int(sample.shape[0]), int(sample.shape[1])
+
+    def __getitem__(self, key: str) -> np.ndarray:
+        if key in self._core:
+            return self._raw(key)
+        if key in ("open", "high", "low", "close"):
+            raw = self._raw(f"raw_{key}").astype(np.float32, copy=False)
+            af = self._raw("adj_factor").astype(np.float32, copy=False)
+            return raw * af
+        if key == "vwap":
+            vol = self._raw("volume").astype(np.float32, copy=False)
+            amt = self._raw("amount").astype(np.float32, copy=False)
+            raw_c = self._raw("raw_close").astype(np.float32, copy=False)
+            af = self._raw("adj_factor").astype(np.float32, copy=False)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                raw_vwap = np.where((vol > 0.0) & (amt > 0.0), amt * 10.0 / vol, raw_c)
+            return raw_vwap * af
+        if key == "returns":
+            c = self["close"].astype(np.float64, copy=False)
+            prev = np.vstack([np.full((1, c.shape[1]), np.nan, dtype=np.float64), c[:-1]])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return np.where(prev > 0.0, c / prev - 1.0, np.nan).astype(np.float32)
+        if key == "log_mv":
+            cmv = self._raw("circ_mv").astype(np.float32, copy=False)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return np.where(cmv > 0.0, np.log(cmv), np.nan).astype(np.float32)
+        if key == "turnover_free":
+            return self._raw("turnover")
+        if key in ("volume_ratio", "ps_ttm"):
+            return np.full(self._shape(), np.nan, dtype=np.float32)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._all_keys)
+
+    def __len__(self) -> int:
+        return len(self._all_keys)
+
+    def slice_rows(self, start_idx: int, end_idx: int) -> "CompactFieldMap":
+        if self._row_slice is None:
+            return CompactFieldMap(self._core, row_slice=slice(start_idx, end_idx))
+        base_start = self._row_slice.start or 0
+        return CompactFieldMap(self._core, row_slice=slice(base_start + start_idx, base_start + end_idx))
+
+
+def save_panel_compact(panel: MarketPanel, out_dir: str | Path, *, max_days: int = 0) -> Path:
+    """Save a MarketPanel as a compact float32 + bit-packed mmap directory (ultra-low RAM for 5,500+ A-shares)."""
+    if max_days > 0 and panel.n_days > max_days:
+        panel = panel.slice_by_indices(panel.n_days - max_days, panel.n_days)
+
+    target = Path(out_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    saved_core: List[str] = []
+    for key in COMPACT_CORE_FIELDS:
+        if key in panel.fields:
+            arr = np.asarray(panel.fields[key], dtype=np.float32)
+        else:
+            arr = np.full((panel.n_days, panel.n_stocks), np.nan, dtype=np.float32)
+        np.save(str(target / f"f_{key}.npy"), arr)
+        saved_core.append(key)
+
+    # Bit-pack 6 [T, N] boolean masks into a single uint8 matrix (6x smaller!)
+    packed = np.zeros((panel.n_days, panel.n_stocks), dtype=np.uint8)
+    packed |= panel.tradable_buy.astype(np.uint8) << 0
+    packed |= panel.tradable_sell.astype(np.uint8) << 1
+    packed |= panel.is_suspended.astype(np.uint8) << 2
+    packed |= panel.is_limit_up.astype(np.uint8) << 3
+    packed |= panel.is_limit_down.astype(np.uint8) << 4
+    packed |= panel.is_new_listing.astype(np.uint8) << 5
+    np.save(str(target / "masks_packed.npy"), packed)
+    np.save(str(target / "is_st.npy"), panel.is_st.astype(np.bool_))
+
+    meta = {
+        "format": "compact_mmap_v1",
+        "dates": [str(d) for d in panel.dates],
+        "symbols": [str(s) for s in panel.symbols],
+        "names": [str(n) for n in panel.names],
+        "industries": [str(i) for i in panel.industries],
+        "list_dates": [str(d) for d in panel.list_dates],
+        "core_fields": saved_core,
+        "metadata": dict(panel.metadata),
+    }
+    (target / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return target
+
+
+def load_panel_compact(in_dir: str | Path) -> MarketPanel:
+    """Load a compact float32 + mmap MarketPanel directory with minimal resident RAM."""
+    src = Path(in_dir)
+    meta_path = src / "meta.json"
+    if not meta_path.exists():
+        raise FileNotFoundError(f"Compact MarketPanel metadata not found: {meta_path}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    core: Dict[str, np.ndarray] = {}
+    for key in meta["core_fields"]:
+        core[key] = np.load(str(src / f"f_{key}.npy"), mmap_mode="r")
+
+    packed = np.load(str(src / "masks_packed.npy"), mmap_mode="r")
+    is_st = np.load(str(src / "is_st.npy"), allow_pickle=False).astype(bool)
+
+    return MarketPanel(
+        dates=np.array(meta["dates"], dtype=object),
+        symbols=np.array(meta["symbols"], dtype=object),
+        names=np.array(meta["names"], dtype=object),
+        industries=np.array(meta["industries"], dtype=object),
+        list_dates=np.array(meta["list_dates"], dtype=object),
+        fields=CompactFieldMap(core),  # type: ignore[arg-type]
+        tradable_buy=((packed & (1 << 0)) != 0),
+        tradable_sell=((packed & (1 << 1)) != 0),
+        is_suspended=((packed & (1 << 2)) != 0),
+        is_st=is_st,
+        is_limit_up=((packed & (1 << 3)) != 0),
+        is_limit_down=((packed & (1 << 4)) != 0),
+        is_new_listing=((packed & (1 << 5)) != 0),
+        metadata={**dict(meta.get("metadata") or {}), "source": str(src), "format": "compact_mmap_v1"},
+    )
 
 
 def available_fields(panel: MarketPanel) -> Iterable[str]:

@@ -17,19 +17,32 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Launch AlphaForge-Agent modern FastAPI Web App.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
-    parser.add_argument("--data", default=None, help="Optional .npz/.db market data path")
+    parser.add_argument("--data", default=None, help="Optional .npz/.db/compact-dir market data path")
     parser.add_argument("--data-dir", default=None, help="Optional absolute directory for SQLite stores")
+    parser.add_argument(
+        "--mode",
+        choices=["pro", "family"],
+        default=None,
+        help="UI mode: 'pro' (full quant workbench on /, family on /family) or 'family' (parents mobile app on /)",
+    )
     args = parser.parse_args()
 
-    if args.host not in LOCAL_BIND_HOSTS and not os.getenv("ALPHAFORGE_API_TOKEN", "").strip():
+    effective_mode = (args.mode or os.getenv("ALPHAFORGE_APP_MODE", "pro")).strip().lower()
+    has_api_token = bool(os.getenv("ALPHAFORGE_API_TOKEN", "").strip())
+    has_family_auth = effective_mode == "family" and bool(
+        os.getenv("ALPHAFORGE_BOOTSTRAP_USERS", "").strip() or os.getenv("ALPHAFORGE_SESSION_SECRET", "").strip()
+    )
+
+    if args.host not in LOCAL_BIND_HOSTS and not (has_api_token or has_family_auth):
         print(
-            "SECURITY ERROR: Binding to non-localhost host requires ALPHAFORGE_API_TOKEN to be set.\n"
-            "Set ALPHAFORGE_API_TOKEN=<strong-random-token> before listening on a network interface.",
+            "SECURITY ERROR: Binding to non-localhost host requires ALPHAFORGE_API_TOKEN "
+            "(or --mode family with ALPHAFORGE_BOOTSTRAP_USERS / ALPHAFORGE_SESSION_SECRET).\n"
+            "Set credentials before listening on a network interface.",
             file=sys.stderr,
         )
         raise SystemExit(2)
 
-    app = create_app(data_path=args.data, data_dir=args.data_dir)
+    app = create_app(data_path=args.data, data_dir=args.data_dir, app_mode=effective_mode)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

@@ -410,6 +410,17 @@ class WatchlistStore:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS user_watchlist (
+                    owner TEXT NOT NULL,
+                    ts_code TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL,
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (owner, ts_code)
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS digest_history (
                     digest_id TEXT PRIMARY KEY,
                     as_of_date TEXT NOT NULL,
@@ -421,23 +432,29 @@ class WatchlistStore:
             )
             conn.commit()
 
-    def ensure_defaults(self, panel: MarketPanel) -> List[str]:
+    def ensure_defaults(self, panel: MarketPanel, *, owner: str = "default") -> List[str]:
         sym_set = {str(s) for s in panel.symbols}
-        existing = [c for c in self.list_codes() if c in sym_set]
+        existing = [c for c in self.list_codes(owner=owner) if c in sym_set]
         if existing:
             return existing
         defaults = [s for s in PREFERRED_DEFAULT_WATCHLIST if s in sym_set][:6]
         if not defaults:
             defaults = [str(s) for s in panel.symbols[:6]]
-        self.replace_codes(defaults)
+        self.replace_codes(defaults, owner=owner)
         return defaults
 
-    def list_codes(self) -> List[str]:
+    def list_codes(self, *, owner: str = "default") -> List[str]:
         with closing(self._connect()) as conn:
-            rows = conn.execute("SELECT ts_code FROM watchlist ORDER BY sort_order ASC, added_at ASC").fetchall()
+            if owner == "default":
+                rows = conn.execute("SELECT ts_code FROM watchlist ORDER BY sort_order ASC, added_at ASC").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT ts_code FROM user_watchlist WHERE owner = ? ORDER BY sort_order ASC, added_at ASC",
+                    (owner,),
+                ).fetchall()
         return [str(r[0]) for r in rows]
 
-    def replace_codes(self, codes: Sequence[str]) -> List[str]:
+    def replace_codes(self, codes: Sequence[str], *, owner: str = "default") -> List[str]:
         now = datetime.now(timezone.utc).isoformat()
         dedup: List[str] = []
         seen: set = set()
@@ -446,37 +463,45 @@ class WatchlistStore:
                 seen.add(c)
                 dedup.append(c)
         with closing(self._connect()) as conn:
-            conn.execute("DELETE FROM watchlist")
-            for idx, c in enumerate(dedup):
-                conn.execute(
-                    "INSERT INTO watchlist (ts_code, sort_order, added_at) VALUES (?, ?, ?)",
-                    (c, idx, now),
-                )
+            if owner == "default":
+                conn.execute("DELETE FROM watchlist")
+                for idx, c in enumerate(dedup):
+                    conn.execute(
+                        "INSERT INTO watchlist (ts_code, sort_order, added_at) VALUES (?, ?, ?)",
+                        (c, idx, now),
+                    )
+            else:
+                conn.execute("DELETE FROM user_watchlist WHERE owner = ?", (owner,))
+                for idx, c in enumerate(dedup):
+                    conn.execute(
+                        "INSERT INTO user_watchlist (owner, ts_code, sort_order, added_at) VALUES (?, ?, ?, ?)",
+                        (owner, c, idx, now),
+                    )
             conn.commit()
         return dedup
 
-    def add_codes(self, codes: Sequence[str]) -> List[str]:
-        cur = self.list_codes()
+    def add_codes(self, codes: Sequence[str], *, owner: str = "default") -> List[str]:
+        cur = self.list_codes(owner=owner)
         seen = set(cur)
         merged = list(cur)
         for c in codes:
             if c not in seen:
                 seen.add(c)
                 merged.append(c)
-        return self.replace_codes(merged[:40])
+        return self.replace_codes(merged[:40], owner=owner)
 
-    def remove_code(self, ts_code: str) -> List[str]:
-        cur = [c for c in self.list_codes() if c != ts_code]
-        return self.replace_codes(cur)
+    def remove_code(self, ts_code: str, *, owner: str = "default") -> List[str]:
+        cur = [c for c in self.list_codes(owner=owner) if c != ts_code]
+        return self.replace_codes(cur, owner=owner)
 
-    def toggle_code(self, ts_code: str) -> Tuple[bool, List[str]]:
-        cur = self.list_codes()
+    def toggle_code(self, ts_code: str, *, owner: str = "default") -> Tuple[bool, List[str]]:
+        cur = self.list_codes(owner=owner)
         if ts_code in cur:
             if len(cur) > 1:
                 cur.remove(ts_code)
-                return False, self.replace_codes(cur)
+                return False, self.replace_codes(cur, owner=owner)
             return True, cur
-        return True, self.replace_codes([ts_code] + cur[:39])
+        return True, self.replace_codes([ts_code] + cur[:39], owner=owner)
 
     def save_digest(self, as_of_date: str, style: str, markdown: str) -> str:
         digest_id = hashlib.sha256(f"{as_of_date}:{style}:{markdown}".encode("utf-8")).hexdigest()[:12]
@@ -1255,3 +1280,429 @@ def push_digest_webhook(webhook_url: str, title: str, markdown: str, channel: st
         }
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Version 2: Conservative Common-Sense Family Health Check & Steady Picks
+# ---------------------------------------------------------------------------
+
+
+def build_family_stock_check(
+    panel: MarketPanel,
+    ts_code: str,
+    *,
+    as_of_date: str,
+    lookback: int = 60,
+) -> Dict[str, Any]:
+    """Build a conservative, common-sense 6-rule health check for ordinary family investors.
+
+    Strictly causal (`<= as_of_date`). Avoids counterintuitive short-term quant quirks
+    (e.g., never rewards catching a plunging knife or penalizes calm steady blue chips).
+    Hard safety caps prevent ST/suspended/loss-making/chasing stocks from scoring high.
+    """
+    s_idx = panel.symbol_index(ts_code)
+    d_idx = panel.date_index(as_of_date)
+    code = str(panel.symbols[s_idx])
+    name = str(panel.names[s_idx])
+    industry = str(panel.industries[s_idx])
+
+    close_arr = np.asarray(panel.fields["raw_close"][: d_idx + 1, s_idx], dtype=np.float64)
+    ret_arr = np.asarray(panel.fields["returns"][: d_idx + 1, s_idx], dtype=np.float64)
+    turn_arr = np.asarray(panel.fields["turnover"][: d_idx + 1, s_idx], dtype=np.float64)
+
+    cl = safe_float(close_arr[-1])
+    pre_cl = safe_float(panel.fields["raw_pre_close"][d_idx, s_idx])
+    pct_chg = safe_float(panel.fields["pct_chg"][d_idx, s_idx])
+    change = (cl - pre_cl) if (cl is not None and pre_cl is not None) else None
+    pe_val = safe_float(panel.fields["pe_ttm"][d_idx, s_idx])
+    pb_val = safe_float(panel.fields["pb"][d_idx, s_idx])
+    dv_val = safe_float(panel.fields["dv_ttm"][d_idx, s_idx])
+    tot_mv_wan = safe_float(panel.fields["total_mv"][d_idx, s_idx])
+    tot_mv_yi = (tot_mv_wan / 1e4) if (tot_mv_wan is not None and tot_mv_wan > 0) else None
+    t_today = safe_float(turn_arr[-1])
+
+    ma5 = safe_float(np.nanmean(close_arr[-5:])) if close_arr.size >= 5 else None
+    ma20 = safe_float(np.nanmean(close_arr[-20:])) if close_arr.size >= 20 else None
+    ma60 = safe_float(np.nanmean(close_arr[-60:])) if close_arr.size >= 60 else None
+
+    # Industry median positive PE (strictly on as_of_date)
+    ind_mask = panel.industries == industry
+    ind_pes = np.asarray(panel.fields["pe_ttm"][d_idx, ind_mask], dtype=np.float64)
+    pos_ind_pes = ind_pes[np.isfinite(ind_pes) & (ind_pes > 0)]
+    ind_med_pe = safe_float(np.median(pos_ind_pes)) if pos_ind_pes.size > 0 else None
+
+    rules: List[Dict[str, Any]] = []
+    risk_flags: List[Dict[str, str]] = []
+    pros: List[Dict[str, str]] = []
+    cons: List[Dict[str, str]] = []
+
+    hard_cap = 100.0
+
+    # Rule 1 (20 pts): Trading & Delisting Safety (ST / Suspended / Limit / New listing)
+    is_st = bool(panel.is_st[s_idx])
+    is_susp = bool(panel.is_suspended[d_idx, s_idx])
+    is_lu = bool(panel.is_limit_up[d_idx, s_idx])
+    is_ld = bool(panel.is_limit_down[d_idx, s_idx])
+    is_new = bool(panel.is_new_listing[d_idx, s_idx])
+
+    if is_st or is_susp:
+        st_k, st_l = "fail", "红线警惕"
+        obs = "ST 警示股" if is_st else "当日停牌"
+        note = "存在退市/风险警示或停牌限制，稳健家庭建议直接回避。"
+        hard_cap = min(hard_cap, 45.0)
+        risk_flags.append({"code": "SAFETY", "label": obs, "tip": note})
+        cons.append({"title": "交易安全红线", "note": note})
+    elif is_lu or is_ld or is_new:
+        st_k, st_l = "warn", "留意限制"
+        obs = "涨停难买" if is_lu else ("跌停难卖" if is_ld else "上市不足60天次新股")
+        note = "当日涨跌停或次新股阶段波动较大，不宜急于追进。"
+        hard_cap = min(hard_cap, 65.0)
+        risk_flags.append({"code": "LIMIT", "label": obs, "tip": note})
+        cons.append({"title": obs, "note": note})
+    else:
+        st_k, st_l = "pass", "交易安全"
+        obs = "无 ST / 停牌 / 涨跌停"
+        note = "属于正常可交易状态，未触发风险警示或板位限制。"
+        pros.append({"title": "无异常交易风险", "note": "非 ST、未停牌、无极端涨跌停限制。"})
+    rules.append({"id": "safety", "name": "交易与退市安全", "weight": 20, "status": st_k, "status_label": st_l, "observed": obs, "note": note})
+
+    # Rule 2 (20 pts): Anti-Chasing Position (MA5 bias + 20D surge)
+    bias5 = ((cl / ma5) - 1.0) * 100.0 if (cl is not None and ma5 is not None and ma5 > 0) else None
+    ret20 = None
+    if close_arr.size >= 21 and np.isfinite(close_arr[-21]) and close_arr[-21] > 0 and cl is not None:
+        ret20 = (cl / float(close_arr[-21]) - 1.0) * 100.0
+    if bias5 is None:
+        st_k, st_l, obs, note = "unknown", "样本不足", "--", "历史交易日偏少，暂无法评估追高风险。"
+    elif bias5 > 5.0 or (ret20 is not None and ret20 > 20.0):
+        st_k, st_l = "fail", "警惕追高"
+        obs = f"偏离5日线 {bias5:+.1f}%" + (f" · 近20日 {ret20:+.1f}%" if ret20 is not None else "")
+        note = "短期涨得较快，偏离均线较多，此时追买容易买在短期高点被套。"
+        hard_cap = min(hard_cap, 59.0)
+        cons.append({"title": "短期涨幅偏大，防追高", "note": note})
+    elif bias5 < -6.0 or (ret20 is not None and ret20 < -15.0):
+        st_k, st_l = "warn", "回调较深"
+        obs = f"偏离5日线 {bias5:+.1f}%" + (f" · 近20日 {ret20:+.1f}%" if ret20 is not None else "")
+        note = "近期跌幅偏大，不要急着抄底接飞刀，建议等企稳后再观察。"
+        cons.append({"title": "近期回调偏深，切勿急着抄底", "note": note})
+    else:
+        st_k, st_l = "pass", "位置温和"
+        obs = f"偏离5日线 {bias5:+.1f}%" + (f" · 近20日 {ret20:+.1f}%" if ret20 is not None else "")
+        note = "股价紧贴均线温和运行，既没有疯狂追高，也没有急跌失控。"
+        pros.append({"title": "价格位置温和", "note": "未出现短期暴涨追高，位置相对克制。"})
+    rules.append({"id": "no_chase", "name": "位置防追高", "weight": 20, "status": st_k, "status_label": st_l, "observed": obs, "note": note})
+
+    # Rule 3 (20 pts): 20D Volatility Stability
+    valid_ret = ret_arr[-20:][np.isfinite(ret_arr[-20:])]
+    ann_vol = float(np.std(valid_ret, ddof=1) * math.sqrt(252.0) * 100.0) if valid_ret.size >= 10 else None
+    if ann_vol is None:
+        st_k, st_l, obs, note = "unknown", "样本不足", "--", "近期有效交易日不足 10 天。"
+    elif ann_vol <= 30.0:
+        st_k, st_l = "pass", "走势平稳"
+        obs = f"近20日年化波动 {ann_vol:.1f}%"
+        note = "日常上下波动较克制，拿在手里不容易坐过山车。"
+        pros.append({"title": "走势平稳抗震", "note": f"近 20 日年化波动仅 {ann_vol:.1f}%，波动较为温和。"})
+    elif ann_vol <= 45.0:
+        st_k, st_l = "warn", "波动中等"
+        obs = f"近20日年化波动 {ann_vol:.1f}%"
+        note = "有一定起伏波动，如果关注建议小仓位分批，不要一次重仓。"
+    else:
+        st_k, st_l = "fail", "大起大落"
+        obs = f"近20日年化波动 {ann_vol:.1f}%"
+        note = "近期股价剧烈震荡，短期回撤风险较大，不适合求稳的家庭资金。"
+        hard_cap = min(hard_cap, 62.0)
+        cons.append({"title": "近期波动剧烈", "note": f"近 20 日年化波动达 {ann_vol:.1f}%，短期起伏偏大。"})
+    rules.append({"id": "stability", "name": "走势平稳度", "weight": 20, "status": st_k, "status_label": st_l, "observed": obs, "note": note})
+
+    # Rule 4 (20 pts): Profitability & Valuation Cushion
+    if pe_val is None:
+        st_k, st_l, obs, note = "unknown", "暂缺数据", "--", "暂缺市盈率数据，本项按中性处理。"
+    elif pe_val <= 0:
+        st_k, st_l = "fail", "当前亏损"
+        obs = f"市盈率 PE {pe_val:.1f}（亏损）"
+        note = "公司近一年净利润为负，缺少盈利安全垫，稳健投资建议回避亏损股。"
+        hard_cap = min(hard_cap, 55.0)
+        risk_flags.append({"code": "LOSS", "label": "近一年亏损", "tip": note})
+        cons.append({"title": "当前处于亏损状态", "note": note})
+    elif pe_val > 60.0:
+        st_k, st_l = "fail", "估值偏贵"
+        obs = f"市盈率 PE {pe_val:.1f} 倍" + (f"（行业中位 {ind_med_pe:.1f}）" if ind_med_pe else "")
+        note = "市盈率超过 60 倍，价格透支了较多未来预期，一旦业绩不及预期跌幅可能较大。"
+        hard_cap = min(hard_cap, 62.0)
+        cons.append({"title": "估值偏贵", "note": f"当前市盈率 {pe_val:.1f} 倍，处于偏贵区间。"})
+    elif (ind_med_pe is not None and pe_val <= ind_med_pe) or pe_val <= 25.0:
+        st_k, st_l = "pass", "估值实在"
+        obs = f"PE {pe_val:.1f} 倍" + (f"（行业中位 {ind_med_pe:.1f}）" if ind_med_pe else "")
+        note = f"盈利正常且市盈率在「{industry}」行业中处于合理偏低位置，安全垫较好。"
+        pros.append({"title": "有盈利、估值实在", "note": f"当前市盈率 {pe_val:.1f} 倍，具备基本面估值支撑。"})
+    else:
+        st_k, st_l = "warn", "估值略高"
+        obs = f"PE {pe_val:.1f} 倍" + (f"（行业中位 {ind_med_pe:.1f}）" if ind_med_pe else "")
+        note = "虽然盈利正常，但市盈率高于同行业中位数，性价比一般，不必急着追买。"
+        cons.append({"title": "估值略高于同行", "note": obs})
+    rules.append({"id": "valuation", "name": "盈利与估值安全垫", "weight": 20, "status": st_k, "status_label": st_l, "observed": obs, "note": note})
+
+    # Rule 5 (10 pts): Dividend & Blue-Chip Size Cushion
+    if dv_val is None and tot_mv_yi is None:
+        st_k, st_l, obs, note = "unknown", "暂缺数据", "--", "暂缺分红与市值快照。"
+    elif (dv_val is not None and dv_val >= 2.5) or (tot_mv_yi is not None and tot_mv_yi >= 500.0):
+        st_k, st_l = "pass", "大盘/分红打底"
+        parts = []
+        if dv_val is not None and dv_val > 0:
+            parts.append(f"股息率 {dv_val:.2f}%")
+        if tot_mv_yi is not None:
+            parts.append(f"总市值 {tot_mv_yi:.0f}亿")
+        obs = " · ".join(parts) or "大盘蓝筹"
+        note = "具备较高分红或大市值行业龙头底盘，整体抗风险能力较强。"
+        pros.append({"title": "分红或大盘底盘扎实", "note": obs + "，抗风险属性较好。"})
+    elif tot_mv_yi is not None and tot_mv_yi < 50.0:
+        st_k, st_l = "warn", "偏小盘股"
+        obs = f"总市值 {tot_mv_yi:.1f}亿" + (f" · 股息 {dv_val:.2f}%" if dv_val is not None else "")
+        note = "属于偏小盘股，抗风险能力弱于行业龙头，波动往往更大。"
+        cons.append({"title": "市值偏小", "note": note})
+    else:
+        st_k, st_l = "warn", "分红一般"
+        obs = (f"股息率 {dv_val:.2f}%" if dv_val is not None else "分红偏低") + (
+            f" · 总市值 {tot_mv_yi:.0f}亿" if tot_mv_yi is not None else ""
+        )
+        note = "市值适中，但现金分红回报不算高，防御保护略弱于高股息蓝筹。"
+    rules.append({"id": "dividend_cap", "name": "分红与大盘护城河", "weight": 10, "status": st_k, "status_label": st_l, "observed": obs, "note": note})
+
+    # Rule 6 (10 pts): Trend & Speculative Turnover Guard
+    prev5 = turn_arr[-6:-1] if turn_arr.size >= 6 else turn_arr[:-1]
+    prev5_valid = prev5[np.isfinite(prev5)]
+    t_prev = safe_float(np.mean(prev5_valid)) if prev5_valid.size >= 3 else None
+    t_ratio = (t_today / t_prev) if (t_today is not None and t_prev is not None and t_prev > 0) else None
+
+    if t_today is not None and (t_today > 12.0 or (t_ratio is not None and t_ratio > 2.5)):
+        st_k, st_l = "fail", "短线过热"
+        obs = f"换手率 {t_today:.2f}%" + (f"（近5日均值 {t_ratio:.1f} 倍）" if t_ratio else "")
+        note = "短期换手暴增、博弈过热，容易出现冲高回落，切勿盲目接盘。"
+        hard_cap = min(hard_cap, 60.0)
+        cons.append({"title": "短线换手过热", "note": note})
+    elif cl is not None and ma20 is not None and cl >= ma20:
+        st_k, st_l = "pass", "趋势与筹码健康"
+        obs = f"站上20日线 ({ma20:.2f})" + (f" · 换手 {t_today:.2f}%" if t_today is not None else "")
+        note = "价格稳在 20 日均线上方且换手温和，筹码结构较为健康。"
+        pros.append({"title": "均线与成交温和健康", "note": obs})
+    elif cl is not None and ma20 is not None:
+        st_k, st_l = "warn", "趋势偏弱"
+        obs = f"低于20日线 ({ma20:.2f})" + (f" · 换手 {t_today:.2f}%" if t_today is not None else "")
+        note = "当前股价位于 20 日均线下方，处于偏弱整理阶段，建议多看少动。"
+    else:
+        st_k, st_l, obs, note = "unknown", "样本不足", "--", "历史均线与换手样本不足。"
+    rules.append({"id": "chips_trend", "name": "趋势与筹码冷静度", "weight": 10, "status": st_k, "status_label": st_l, "observed": obs, "note": note})
+
+    # Transparent weighted health score (0-100) with safety cap
+    earned = 0.0
+    total_w = 0.0
+    for r in rules:
+        w = float(r["weight"])
+        if r["status"] == "unknown":
+            continue
+        total_w += w
+        if r["status"] == "pass":
+            earned += w
+        elif r["status"] == "warn":
+            earned += 0.55 * w
+    raw_score = (earned / total_w * 100.0) if total_w > 0 else 50.0
+    final_score = round(min(raw_score, hard_cap), 1)
+
+    pass_cnt = sum(1 for r in rules if r["status"] == "pass")
+    fail_cnt = sum(1 for r in rules if r["status"] == "fail")
+    if final_score >= 75.0 and fail_cnt == 0:
+        grade_label, grade_code = "综合较稳健", "good"
+        verdict = f"综合较稳健（{pass_cnt}/6 项绿灯通过，未见追高或交易红灯），可结合自身仓位耐心观察。"
+    elif final_score >= 55.0 and fail_cnt <= 1:
+        grade_label, grade_code = "谨慎观察", "warn"
+        verdict = (
+            f"谨慎观察（有 {fail_cnt} 项红灯需特别留意，请先看下方避坑提醒，不急着买）。"
+            if fail_cnt > 0
+            else f"谨慎观察（{pass_cnt}/6 项绿灯通过，优缺点并存，建议对照下方说明权衡）。"
+        )
+    else:
+        grade_label, grade_code = "风险偏高", "bad"
+        verdict = f"风险偏高（发现 {fail_cnt} 项红灯警示，存在亏损/高估/波动过大或追高风险，稳健资金建议回避）。"
+
+    # K-line bars strictly <= d_idx
+    start_idx = max(0, d_idx - lookback + 1) if lookback > 0 else 0
+    bars: List[Dict[str, Any]] = []
+    for t in range(start_idx, d_idx + 1):
+        o = safe_float(panel.fields["raw_open"][t, s_idx])
+        h = safe_float(panel.fields["raw_high"][t, s_idx])
+        lo = safe_float(panel.fields["raw_low"][t, s_idx])
+        c = safe_float(panel.fields["raw_close"][t, s_idx])
+        if o is None or h is None or lo is None or c is None:
+            continue
+        m5_t = safe_float(np.nanmean(close_arr[max(0, t - 4) : t + 1])) if t >= 4 else None
+        m20_t = safe_float(np.nanmean(close_arr[max(0, t - 19) : t + 1])) if t >= 19 else None
+        bars.append(
+            {
+                "time": fmt_date(str(panel.dates[t])),
+                "open": round(o, 2),
+                "high": round(h, 2),
+                "low": round(lo, 2),
+                "close": round(c, 2),
+                "ma5": round(m5_t, 2) if m5_t is not None else None,
+                "ma20": round(m20_t, 2) if m20_t is not None else None,
+            }
+        )
+
+    return sanitize_json(
+        {
+            "quote": {
+                "ts_code": code,
+                "name": name,
+                "industry": industry,
+                "as_of_date": str(panel.dates[d_idx]),
+                "as_of_formatted": fmt_date(str(panel.dates[d_idx])),
+                "close": cl,
+                "change": round(change, 2) if change is not None else None,
+                "pct_chg": round(pct_chg, 2) if pct_chg is not None else None,
+                "turnover": round(t_today, 2) if t_today is not None else None,
+                "pe_ttm": round(pe_val, 2) if pe_val is not None else None,
+                "pb": round(pb_val, 2) if pb_val is not None else None,
+                "dv_ttm": round(dv_val, 2) if dv_val is not None else None,
+                "total_mv_wan": round(tot_mv_wan, 1) if tot_mv_wan is not None else None,
+                "ma20": round(ma20, 2) if ma20 is not None else None,
+                "ma60": round(ma60, 2) if ma60 is not None else None,
+            },
+            "health": {
+                "score": final_score,
+                "grade_label": grade_label,
+                "grade_code": grade_code,
+                "verdict": verdict,
+                "pass_count": pass_cnt,
+                "fail_count": fail_cnt,
+                "risk_flags": risk_flags,
+                "pros": pros[:3],
+                "cons": cons[:3],
+            },
+            "rules": rules,
+            "bars": bars,
+        }
+    )
+
+
+def build_family_steady_picks(
+    panel: MarketPanel,
+    *,
+    as_of_date: str,
+    mode: str = "defensive_value",
+    top_k: int = 5,
+) -> Dict[str, Any]:
+    """Conservative, common-sense steady reference list for family investors (strictly <= as_of_date).
+
+    Hard filters exclude ST, suspended, limit-up/down, new listings, loss-making stocks,
+    overvalued stocks (PE > 35), tiny caps (< 100亿 when MV exists), high volatility (> 38%),
+    chasing spikes (bias5 > 4.5% or ret20 > 18%), and speculative turnover (> 8%),
+    and enforces max 1 stock per industry in the final list.
+    """
+    d_idx = panel.date_index(as_of_date)
+    n = panel.n_stocks
+    raw_c = np.asarray(panel.fields["raw_close"][: d_idx + 1, :], dtype=np.float64)
+    rets = np.asarray(panel.fields["returns"][max(0, d_idx - 19) : d_idx + 1, :], dtype=np.float64)
+    pe = np.asarray(panel.fields["pe_ttm"][d_idx, :], dtype=np.float64)
+    dv = np.asarray(panel.fields["dv_ttm"][d_idx, :], dtype=np.float64)
+    mv_wan = np.asarray(panel.fields["total_mv"][d_idx, :], dtype=np.float64)
+    turn = np.asarray(panel.fields["turnover"][d_idx, :], dtype=np.float64)
+    pct = np.asarray(panel.fields["pct_chg"][d_idx, :], dtype=np.float64)
+
+    cl = raw_c[-1]
+    ma5 = np.nanmean(raw_c[-5:], axis=0) if raw_c.shape[0] >= 5 else cl
+    ma20 = np.nanmean(raw_c[-20:], axis=0) if raw_c.shape[0] >= 20 else cl
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bias5 = (cl / ma5 - 1.0) * 100.0
+        ret20 = ((cl / raw_c[-21]) - 1.0) * 100.0 if raw_c.shape[0] >= 21 else np.zeros(n)
+        ann_vol = np.nanstd(rets, axis=0, ddof=1) * math.sqrt(252.0) * 100.0 if rets.shape[0] >= 10 else np.full(n, 25.0)
+
+    has_mv_data = bool(np.sum(np.isfinite(mv_wan) & (mv_wan > 0)) > max(5, int(n * 0.2)))
+    mv_yi = mv_wan / 1e4
+
+    candidates: List[Tuple[float, int, List[str]]] = []
+    for s_idx in range(n):
+        if not bool(panel.tradable_buy[d_idx, s_idx]) or not bool(panel.tradable_sell[d_idx, s_idx]):
+            continue
+        c_val = safe_float(cl[s_idx])
+        pe_v = safe_float(pe[s_idx])
+        vol_v = safe_float(ann_vol[s_idx])
+        b5_v = safe_float(bias5[s_idx])
+        r20_v = safe_float(ret20[s_idx])
+        t_v = safe_float(turn[s_idx])
+        dv_v = safe_float(dv[s_idx]) or 0.0
+        mv_v = safe_float(mv_yi[s_idx])
+        m20_v = safe_float(ma20[s_idx])
+
+        # Hard common-sense safety gates for parents: no losses, no pricey bubbles, no small speculative spikes
+        if c_val is None or c_val <= 3.0:
+            continue
+        if pe_v is None or pe_v <= 0.0 or pe_v > 35.0:
+            continue
+        if vol_v is None or vol_v > 38.0:
+            continue
+        if b5_v is None or b5_v > 4.5 or b5_v < -5.0:
+            continue
+        if r20_v is not None and (r20_v > 18.0 or r20_v < -12.0):
+            continue
+        if t_v is not None and t_v > 8.0:
+            continue
+        if has_mv_data and (mv_v is None or mv_v < 100.0):
+            continue
+
+        # Simple, transparent, interpretable ranking score (higher = steadier / better value)
+        val_score = max(0.0, (35.0 - pe_v) / 35.0) * 35.0
+        div_score = min(dv_v, 7.0) / 7.0 * 30.0
+        vol_score = max(0.0, (38.0 - vol_v) / 38.0) * 30.0
+        size_score = min(math.log10(max(mv_v or 100.0, 100.0)) - 2.0, 2.0) * 8.0 if has_mv_data else 5.0
+        trend_bonus = 6.0 if (m20_v is not None and c_val >= m20_v) else 0.0
+
+        if mode == "low_vol":
+            rank_score = vol_score * 1.6 + val_score * 0.7 + div_score * 0.5 + size_score + trend_bonus
+        else:
+            rank_score = div_score * 1.4 + val_score * 1.2 + vol_score * 0.8 + size_score + trend_bonus
+
+        reasons: List[str] = []
+        if dv_v >= 2.5:
+            reasons.append(f"股息率 {dv_v:.2f}%")
+        reasons.append(f"市盈率 {pe_v:.1f} 倍")
+        reasons.append(f"年化波动 {vol_v:.1f}%")
+        if mv_v is not None and mv_v >= 300.0:
+            reasons.append(f"大盘蓝筹 {mv_v:.0f}亿")
+        candidates.append((rank_score, s_idx, reasons[:3]))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+
+    # Industry diversification: at most 1 stock per industry in Top-K so parents never pile into one sector!
+    chosen: List[Dict[str, Any]] = []
+    seen_ind: set = set()
+    for _score, s_idx, reasons in candidates:
+        ind = str(panel.industries[s_idx])
+        if ind in seen_ind and len(candidates) > top_k * 2:
+            continue
+        seen_ind.add(ind)
+        chk = build_family_stock_check(panel, str(panel.symbols[s_idx]), as_of_date=as_of_date, lookback=20)
+        chosen.append(
+            {
+                "rank": len(chosen) + 1,
+                "ts_code": str(panel.symbols[s_idx]),
+                "name": str(panel.names[s_idx]),
+                "industry": ind,
+                "close_price": safe_float(cl[s_idx]),
+                "pct_chg": round(float(pct[s_idx]), 2) if np.isfinite(pct[s_idx]) else None,
+                "health_score": chk["health"]["score"],
+                "grade_label": chk["health"]["grade_label"],
+                "reasons": reasons,
+            }
+        )
+        if len(chosen) >= top_k:
+            break
+
+    return sanitize_json(
+        {
+            "mode": mode,
+            "mode_label": "低波防守（走势平稳）" if mode == "low_vol" else "稳健红利（低估分红）",
+            "as_of_date": str(panel.dates[d_idx]),
+            "as_of_formatted": fmt_date(str(panel.dates[d_idx])),
+            "rules_summary": "已自动过滤 ST/停牌/亏损/高估(PE>35)/高波动(>38%)/追高及小盘股，并按行业分散",
+            "items": chosen,
+        }
+    )

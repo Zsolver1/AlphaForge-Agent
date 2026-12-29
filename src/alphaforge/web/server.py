@@ -12,12 +12,13 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import anyio
 import numpy as np
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +39,7 @@ from alphaforge.sandbox import (
     backtest_expression,
     counterfactual_reweight,
     explain_why_not_recommended,
+    load_panel_compact,
     load_panel_from_sqlite,
     load_panel_npz,
     make_synthetic_panel,
@@ -50,6 +52,8 @@ from alphaforge.web.analytics import (
     STYLE_META,
     StockSearchIndex,
     WatchlistStore,
+    build_family_steady_picks,
+    build_family_stock_check,
     build_stock_detail,
     compute_market_overview,
     corr_health_label,
@@ -60,6 +64,14 @@ from alphaforge.web.analytics import (
     resolve_data_dir,
     safe_float,
     sanitize_json,
+)
+from alphaforge.web.auth import (
+    SESSION_COOKIE_NAME,
+    AuthStore,
+    QuotaExceededError,
+    resolve_session_secret,
+    sign_session,
+    verify_session,
 )
 from alphaforge.web.registry import (
     FactorRegistry,
@@ -163,12 +175,80 @@ class AIAskRequest(BaseModel):
     api_mode: str = "auto"
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+    remember_days: int = Field(default=30, ge=1, le=90)
+
+
+class AdminUserCreateRequest(BaseModel):
+    username: str
+    display_name: str = ""
+    password: Optional[str] = None
+    role: str = "member"
+    daily_ai_limit: int = Field(default=20, ge=0, le=500)
+    enabled: bool = True
+
+
+class AdminUserPatchRequest(BaseModel):
+    display_name: Optional[str] = None
+    password: Optional[str] = None
+    role: Optional[str] = None
+    daily_ai_limit: Optional[int] = Field(default=None, ge=0, le=500)
+    enabled: Optional[bool] = None
+
+
+class FamilyAIAskRequest(BaseModel):
+    ts_code: str
+    question: str = ""
+    as_of_date: Optional[str] = None
+
+
+FAMILY_AI_SYSTEM_PROMPT = """你是一位耐心、温和、客观的家庭理财与股票体检顾问，服务对象是不懂量化术语的普通家庭长辈。
+请严格遵守以下规则：
+1. 只能引用下方「已核验行情与体检事实」中出现的真实数字，绝对禁止编造任何价格、涨跌幅、市盈率、分红率或预测目标价。
+2. 严禁使用晦涩量化术语（不要提 RankIC、ICIR、夏普、MMR、CGIR、因子权重、截断、DSL 等），全部用通俗易懂的大白话说明。
+3. 严禁承诺收益或给出确定性买卖指令（绝不说“稳赚”“必涨”“赶紧满仓”），强调理性与风险控制。
+4. 按以下 3 段简洁回复（总字数控制在 220 字以内，方便手机阅读）：
+   • 现状小结：一句话说清当前位置、综合体检分及突出亮点。
+   • 风险提醒：点出最需要注意的 1-2 个隐患（如追高乖离、波动偏大、估值偏贵、ST/涨跌停等）。
+   • 稳健建议：结合提问给出温和、审慎的观察思路，并附一句“仅供参考，股市有风险，切勿盲目追高或满仓”。"""
+
+
+def _resolve_server_deepseek_config() -> Optional[Dict[str, str]]:
+    """Resolve server-funded LLM credentials with DeepSeek-first defaults (never sent to browsers)."""
+    ds_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    if ds_key:
+        return {
+            "provider": "DeepSeek",
+            "api_key": ds_key,
+            "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").strip(),
+            "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip(),
+            "api_mode": os.getenv("DEEPSEEK_API_MODE", "chat").strip(),
+        }
+    oa_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if oa_key:
+        base = os.getenv("OPENAI_BASE_URL", "https://api.deepseek.com/v1").strip()
+        model = os.getenv("ALPHAFORGE_MODEL", "deepseek-chat").strip()
+        provider = "DeepSeek" if "deepseek" in base.lower() or "deepseek" in model.lower() else "云端大模型"
+        return {
+            "provider": provider,
+            "api_key": oa_key,
+            "base_url": base,
+            "model": model,
+            "api_mode": os.getenv("ALPHAFORGE_API_MODE", "auto").strip(),
+        }
+    return None
+
+
 class AppRuntimeState:
-    """Holds loaded MarketPanel, search index, SQLite stores, FactorRegistry & SkillMemory."""
+    """Holds loaded MarketPanel, search index, SQLite stores, FactorRegistry, AuthStore & SkillMemory."""
 
     def __init__(self, data_path: Optional[str] = None, data_dir: Optional[str] = None) -> None:
         self.repo_root = Path(__file__).resolve().parents[3]
         self.data_dir = resolve_data_dir(data_dir)
+        self._explicit_data_path = data_path
+        self._panel_lock = threading.RLock()
         self.data_path = self._resolve_data_path(data_path)
         self.panel: MarketPanel = self._load_panel(self.data_path)
         self.search_index = StockSearchIndex(self.panel)
@@ -177,6 +257,8 @@ class AppRuntimeState:
         self.watchlist_store = WatchlistStore(user_db)
         self.watchlist_store.ensure_defaults(self.panel)
         self.registry = FactorRegistry(user_db)
+        self.auth_store = AuthStore(user_db)
+        self.auth_store.bootstrap_from_env()
         self.skills = self._load_skills()
         self.cpu_sem = anyio.Semaphore(3)
         self.ai_sem = anyio.Semaphore(2)
@@ -185,23 +267,45 @@ class AppRuntimeState:
         if explicit and Path(explicit).exists():
             return str(Path(explicit).resolve())
         for rel in (
+            "data/processed/ashare_all_compact",
             "data/processed/ashare_top500.npz",
             "data/demo/synthetic_ashare_demo.npz",
             "data/raw/a_share_daily.db",
         ):
             p = self.repo_root / rel
-            if p.exists():
+            if p.is_dir() and (p / "meta.json").exists():
+                return str(p.resolve())
+            if p.is_file():
                 return str(p.resolve())
         return "synthetic"
 
     @staticmethod
     def _load_panel(path_str: str) -> MarketPanel:
         p = Path(path_str)
+        if p.is_dir() and (p / "meta.json").exists():
+            return load_panel_compact(p)
         if p.exists() and p.suffix == ".npz":
             return load_panel_npz(p)
         if p.exists() and p.suffix == ".db":
             return load_panel_from_sqlite(p, top_n_liquid=500)
         return make_synthetic_panel(n_days=220, n_stocks=80)
+
+    def reload_panel(self, explicit_path: Optional[str] = None) -> Dict[str, Any]:
+        """Hot-reload market data snapshot from disk without restarting FastAPI."""
+        target = self._resolve_data_path(explicit_path or self._explicit_data_path)
+        new_panel = self._load_panel(target)
+        new_index = StockSearchIndex(new_panel)
+        with self._panel_lock:
+            self.data_path = target
+            self.panel = new_panel
+            self.search_index = new_index
+        return {
+            "data_path": target,
+            "n_stocks": int(new_panel.n_stocks),
+            "n_days": int(new_panel.n_days),
+            "date_min": fmt_date(str(new_panel.dates[0])),
+            "date_max": fmt_date(str(new_panel.dates[-1])),
+        }
 
     def _load_skills(self) -> SkillMemory:
         for rel in (
@@ -263,28 +367,179 @@ def create_app(
     *,
     data_dir: Optional[str] = None,
     api_token: Optional[str] = None,
+    app_mode: Optional[str] = None,
+    session_secret: Optional[str] = None,
+    global_daily_ai_limit: Optional[int] = None,
+    ai_cooldown_seconds: Optional[float] = None,
+    family_llm_factory: Optional[Callable[[Dict[str, str]], Any]] = None,
 ) -> FastAPI:
     state = AppRuntimeState(data_path=data_path, data_dir=data_dir)
     expected_token = (api_token if api_token is not None else os.getenv("ALPHAFORGE_API_TOKEN", "")).strip()
+    resolved_mode = (app_mode if app_mode is not None else os.getenv("ALPHAFORGE_APP_MODE", "pro")).strip().lower()
+    if resolved_mode not in ("pro", "family"):
+        resolved_mode = "pro"
+    secret = resolve_session_secret(state.data_dir, explicit=session_secret)
+    global_ai_cap = (
+        int(global_daily_ai_limit)
+        if global_daily_ai_limit is not None
+        else int(os.getenv("ALPHAFORGE_GLOBAL_DAILY_AI_LIMIT", "100"))
+    )
+    cooldown_sec = (
+        float(ai_cooldown_seconds)
+        if ai_cooldown_seconds is not None
+        else float(os.getenv("ALPHAFORGE_AI_COOLDOWN_SEC", "8.0"))
+    )
 
-    def require_auth(authorization: Optional[str] = Header(default=None)) -> None:
-        if not expected_token:
-            return
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="缺少 Bearer Token 鉴权凭据。")
-        provided = authorization[7:].strip()
-        if not hmac.compare_digest(provided, expected_token):
+    def get_current_user(request: Request) -> Optional[Dict[str, Any]]:
+        cookie_val = request.cookies.get(SESSION_COOKIE_NAME, "")
+        sess = verify_session(cookie_val, secret)
+        if not sess:
+            return None
+        user = state.auth_store.get_user_public(sess["username"])
+        if not user or not user["enabled"]:
+            return None
+        return user
+
+    def require_logged_in(request: Request) -> Dict[str, Any]:
+        user = get_current_user(request)
+        if not user:
+            raise HTTPException(status_code=401, detail="请先登录专属账号后再使用此功能。")
+        return user
+
+    def _has_valid_bearer(authorization: Optional[str]) -> bool:
+        if not expected_token or not authorization or not authorization.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(authorization[7:].strip(), expected_token)
+
+    def require_admin(request: Request, authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+        if _has_valid_bearer(authorization):
+            return {"username": "token_admin", "display_name": "Token Admin", "role": "admin"}
+        user = get_current_user(request)
+        if not user:
+            raise HTTPException(status_code=401, detail="请先使用管理员账号登录。")
+        if user["role"] != "admin":
+            raise HTTPException(status_code=403, detail="仅管理员可执行此操作。")
+        return user
+
+    def require_auth(request: Request, authorization: Optional[str] = Header(default=None)) -> None:
+        if expected_token:
+            if _has_valid_bearer(authorization):
+                return
+            user = get_current_user(request)
+            if user and user["role"] == "admin":
+                return
+            if not authorization or not authorization.startswith("Bearer "):
+                raise HTTPException(status_code=401, detail="缺少 Bearer Token 鉴权凭据。")
             raise HTTPException(status_code=403, detail="鉴权 Token 无效。")
+        if resolved_mode == "family":
+            user = get_current_user(request)
+            if not user or user["role"] != "admin":
+                raise HTTPException(status_code=403, detail="家庭版模式下该专业管理接口仅限管理员使用。")
 
-    app = FastAPI(title="AlphaForge-Agent Web API", version="2.1.0")
+    app = FastAPI(title="AlphaForge-Agent Web API", version="2.2.0")
     extra_origins = [o.strip() for o in os.getenv("ALPHAFORGE_CORS_ORIGINS", "").split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
         allow_origins=extra_origins,
         allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
+
+    @app.get("/api/v1/auth/me")
+    def get_auth_me(request: Request) -> Dict[str, Any]:
+        user = get_current_user(request)
+        ds_cfg = _resolve_server_deepseek_config()
+        return sanitize_json(
+            {
+                "authenticated": user is not None,
+                "user": user,
+                "ai_configured": ds_cfg is not None,
+                "ai_provider": ds_cfg["provider"] if ds_cfg else "",
+                "ai_model": ds_cfg["model"] if ds_cfg else "",
+                "global_daily_limit": global_ai_cap,
+                "app_mode": resolved_mode,
+                "has_users": state.auth_store.has_any_users(),
+            }
+        )
+
+    @app.post("/api/v1/auth/login")
+    def post_auth_login(req: LoginRequest, request: Request, response: Response) -> Dict[str, Any]:
+        user = state.auth_store.authenticate(req.username, req.password)
+        if not user:
+            raise HTTPException(status_code=401, detail="账号或密码错误，或账号已被停用。")
+        max_age = int(req.remember_days) * 86400
+        token = sign_session(user["username"], user["role"], secret, max_age_sec=max_age)
+        is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=max_age,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+        full_user = state.auth_store.get_user_public(user["username"])
+        return sanitize_json({"authenticated": True, "user": full_user})
+
+    @app.post("/api/v1/auth/logout")
+    def post_auth_logout(response: Response) -> Dict[str, Any]:
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return {"ok": True}
+
+    @app.get("/api/v1/admin/users", dependencies=[Depends(require_admin)])
+    def get_admin_users() -> Dict[str, Any]:
+        users, global_used = state.auth_store.list_users_with_usage()
+        return sanitize_json(
+            {
+                "users": users,
+                "global_used_today": global_used,
+                "global_daily_limit": global_ai_cap,
+            }
+        )
+
+    @app.post("/api/v1/admin/users", dependencies=[Depends(require_admin)])
+    def post_admin_user(req: AdminUserCreateRequest) -> Dict[str, Any]:
+        try:
+            u = state.auth_store.create_or_update_user(
+                req.username,
+                display_name=req.display_name,
+                password=req.password,
+                role=req.role,
+                daily_ai_limit=req.daily_ai_limit,
+                enabled=req.enabled,
+            )
+            return sanitize_json({"user": u})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/v1/admin/users/{username}", dependencies=[Depends(require_admin)])
+    def patch_admin_user(username: str, req: AdminUserPatchRequest) -> Dict[str, Any]:
+        existing = state.auth_store.get_user_public(username)
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"未找到账号：{username}")
+        try:
+            u = state.auth_store.create_or_update_user(
+                username,
+                display_name=req.display_name if req.display_name is not None else existing["display_name"],
+                password=req.password,
+                role=req.role if req.role is not None else existing["role"],
+                daily_ai_limit=req.daily_ai_limit if req.daily_ai_limit is not None else existing["daily_ai_limit"],
+                enabled=req.enabled if req.enabled is not None else existing["enabled"],
+            )
+            return sanitize_json({"user": u})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/market/reload", dependencies=[Depends(require_admin)])
+    def post_market_reload() -> Dict[str, Any]:
+        try:
+            info = state.reload_panel()
+            return sanitize_json({"ok": True, **info})
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"盘面数据重载失败：{exc}") from exc
 
     @app.get("/api/v1/bootstrap")
     def get_bootstrap() -> Dict[str, Any]:
@@ -362,11 +617,14 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=404, detail=f"未找到股票或计算失败：{exc}") from exc
 
-    def _enrich_watchlist(as_of_date: str) -> List[Dict[str, Any]]:
+    def _enrich_watchlist(as_of_date: str, *, owner: str = "default") -> List[Dict[str, Any]]:
         d_idx = state.panel.date_index(as_of_date)
         sym_set = {str(s) for s in state.panel.symbols}
+        codes = state.watchlist_store.list_codes(owner=owner)
+        if owner != "default" and not codes:
+            codes = state.watchlist_store.ensure_defaults(state.panel, owner=owner)
         items: List[Dict[str, Any]] = []
-        for code in state.watchlist_store.list_codes():
+        for code in codes:
             if code not in sym_set:
                 continue
             idx = state.panel.symbol_index(code)
@@ -382,9 +640,161 @@ def create_app(
         return items
 
     @app.get("/api/v1/watchlist")
-    def get_watchlist(as_of: Optional[str] = None) -> Dict[str, Any]:
+    def get_watchlist(request: Request, as_of: Optional[str] = None) -> Dict[str, Any]:
         target_date = as_of or str(state.panel.dates[max(0, state.panel.n_days - 16)])
-        return sanitize_json({"items": _enrich_watchlist(target_date)})
+        user = get_current_user(request)
+        owner = user["username"] if user else "default"
+        return sanitize_json({"owner": owner, "items": _enrich_watchlist(target_date, owner=owner)})
+
+    @app.post("/api/v1/family/watchlist/toggle")
+    def post_family_watchlist_toggle(
+        req: WatchlistToggleRequest,
+        request: Request,
+        as_of: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        user = require_logged_in(request)
+        resolved = state.search_index.resolve_token(req.ts_code)
+        if not resolved:
+            raise HTTPException(status_code=404, detail=f"未在当前行情池中找到标的：{req.ts_code}")
+        owner = user["username"]
+        if not state.watchlist_store.list_codes(owner=owner):
+            state.watchlist_store.ensure_defaults(state.panel, owner=owner)
+        in_wl, _ = state.watchlist_store.toggle_code(resolved, owner=owner)
+        target_date = as_of or str(state.panel.dates[-1])
+        return sanitize_json(
+            {"ts_code": resolved, "in_watchlist": in_wl, "items": _enrich_watchlist(target_date, owner=owner)}
+        )
+
+    @app.get("/api/v1/family/stocks/{code}")
+    def get_family_stock_check(
+        code: str,
+        request: Request,
+        as_of: Optional[str] = None,
+        lookback: int = Query(default=60, ge=10, le=260),
+    ) -> Dict[str, Any]:
+        target_date = as_of or str(state.panel.dates[-1])
+        try:
+            res = build_family_stock_check(state.panel, code, as_of_date=target_date, lookback=lookback)
+            user = get_current_user(request)
+            owner = user["username"] if user else "default"
+            wl = set(state.watchlist_store.list_codes(owner=owner))
+            res["in_watchlist"] = res["quote"]["ts_code"] in wl
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"未找到该股票：{exc}") from exc
+
+    @app.get("/api/v1/family/picks")
+    def get_family_picks(
+        as_of: Optional[str] = None,
+        mode: str = Query(default="defensive_value"),
+        top_k: int = Query(default=5, ge=3, le=10),
+    ) -> Dict[str, Any]:
+        target_date = as_of or str(state.panel.dates[-1])
+        clean_mode = mode if mode in ("defensive_value", "low_vol") else "defensive_value"
+        return build_family_steady_picks(state.panel, as_of_date=target_date, mode=clean_mode, top_k=top_k)
+
+    @app.post("/api/v1/family/ai/ask")
+    async def post_family_ai_ask(
+        req: FamilyAIAskRequest,
+        request: Request,
+    ) -> Dict[str, Any]:
+        user = require_logged_in(request)
+        cfg = _resolve_server_deepseek_config()
+        if not cfg:
+            raise HTTPException(
+                status_code=503,
+                detail="管理员暂未在服务端配置 DeepSeek API 密钥，基础体检与红绿灯功能可继续免费使用。",
+            )
+        target_date = req.as_of_date or str(state.panel.dates[-1])
+        try:
+            detail = build_family_stock_check(
+                state.panel,
+                req.ts_code,
+                as_of_date=target_date,
+                lookback=30,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"未找到该股票：{exc}") from exc
+
+        q = detail["quote"]
+        h = detail["health"]
+        clean_q = (req.question or "").strip() or f"请用大白话讲讲{q['name']}现在处于什么位置、主要有什么风险？"
+
+        try:
+            usage_id, used_today, daily_limit = state.auth_store.consume_ai_quota(
+                user["username"],
+                global_daily_limit=global_ai_cap,
+                cooldown_seconds=cooldown_sec,
+                ts_code=str(q["ts_code"]),
+                question_preview=clean_q,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except QuotaExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+        rule_lines = [
+            f"- {r['name']}：{r['status_label']}（{r['observed']}，{r['note']}）"
+            for r in (detail.get("rules") or [])
+        ]
+        pros_txt = "；".join(f"{p['title']}（{p['note']}）" for p in (h.get("pros") or [])) or "整体均衡"
+        cons_txt = "；".join(f"{c['title']}（{c['note']}）" for c in (h.get("cons") or [])) or "暂无明显硬伤"
+        risk_txt = "、".join(rf["label"] for rf in (h.get("risk_flags") or [])) or "无特别交易限制"
+        facts = (
+            f"股票：{q['name']}（{q['ts_code']}，{q['industry']}行业）\n"
+            f"数据日期：{q['as_of_formatted']}\n"
+            f"最新收盘价：{q['close']} 元，当日涨跌：{q['pct_chg']}%\n"
+            f"市盈率 PE：{q['pe_ttm']}，股息率：{q['dv_ttm']}%，换手率：{q['turnover']}%\n"
+            f"稳健体检分：{h['score']}/100（{h['grade_label']}；{h['verdict']}）\n"
+            f"风险标识：{risk_txt}\n"
+            f"主要优点：{pros_txt}\n"
+            f"主要风险与短板：{cons_txt}\n"
+            f"6 项稳健体检规则：\n" + "\n".join(rule_lines)
+        )
+        messages = [
+            {"role": "system", "content": FAMILY_AI_SYSTEM_PROMPT},
+            {"role": "user", "content": f"【已核验行情与体检事实】\n{facts}\n\n【家人提问】\n{clean_q}"},
+        ]
+
+        def _exec() -> str:
+            if family_llm_factory is not None:
+                backend = family_llm_factory(cfg)
+            else:
+                backend = OpenAICompatBackend(
+                    base_url=cfg["base_url"],
+                    api_key=cfg["api_key"],
+                    model=cfg["model"],
+                    api_mode=cfg["api_mode"],
+                    temperature=0.2,
+                    max_tokens=512,
+                    timeout=45.0,
+                )
+            text, _ = backend.generate(messages, temperature=0.2, max_tokens=512)
+            return text
+
+        try:
+            async with state.ai_sem:
+                with anyio.fail_after(50.0):
+                    answer = await anyio.to_thread.run_sync(_exec)
+        except TimeoutError as exc:
+            state.auth_store.refund_ai_quota(usage_id)
+            raise HTTPException(status_code=504, detail="AI 顾问响应超时，未扣除本次额度，请稍后再试。") from exc
+        except Exception as exc:
+            state.auth_store.refund_ai_quota(usage_id)
+            safe_msg = str(exc).replace(cfg["api_key"], "***") if cfg["api_key"] else str(exc)
+            raise HTTPException(status_code=502, detail=f"AI 顾问暂时繁忙（未扣次）：{safe_msg}") from exc
+
+        return sanitize_json(
+            {
+                "answer": answer or "暂未收到有效回答，请稍后再试。",
+                "provider": cfg["provider"],
+                "ts_code": q["ts_code"],
+                "as_of_formatted": q["as_of_formatted"],
+                "used_today": used_today,
+                "daily_limit": daily_limit,
+                "remaining_today": max(0, daily_limit - used_today),
+            }
+        )
 
     @app.post("/api/v1/watchlist/toggle", dependencies=[Depends(require_auth)])
     def post_watchlist_toggle(req: WatchlistToggleRequest, as_of: Optional[str] = None) -> Dict[str, Any]:
@@ -800,6 +1210,13 @@ def create_app(
 
     @app.get("/")
     def serve_index() -> FileResponse:
+        if resolved_mode == "family" and (STATIC_DIR / "family.html").exists():
+            return FileResponse(STATIC_DIR / "family.html")
         return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/family")
+    @app.get("/family/")
+    def serve_family() -> FileResponse:
+        return FileResponse(STATIC_DIR / "family.html")
 
     return app

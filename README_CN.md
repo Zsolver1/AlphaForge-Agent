@@ -137,7 +137,7 @@ pip install -e ".[mcp]" && python -m alphaforge.harness.mcp_server
 | 6 路 CGIR + MMR 组合去雷同（32 截面） | 两两相关性 **`-58.7%`** (`0.356 → 0.147`) | 全市场 `NDCG@5 +18.6%`，目标短板平均抬升 `+30.8%` |
 | 20% 错误记忆注入抗毒自愈 | 毒丸复用 **`0.0%`** · 未见风格 **`90.0%`** | `3/3` 准入前拦截（vs `Reflexion` 29 步未恢复） |
 
-- **自动化回归测试**：CI 默认运行 `ruff` 与 `pytest`（当前 **28 项测试通过**），覆盖未来扰动不变性、Preview → Admit → Rollback 一致性、乐观锁 `409`、SSRF/CORS/Bearer 鉴权、密钥防外泄与 `/v1/responses` 回退计数。
+- **自动化回归测试**：CI 默认运行 `ruff` 与 `pytest`（当前 **32 项测试通过**），覆盖未来扰动不变性、Preview → Admit → Rollback 一致性、乐观锁 `409`、SSRF/CORS/Bearer 鉴权、DeepSeek 家庭账号限额、紧凑 `mmap` 存储与 `/v1/responses` 回退计数。
 
 ---
 
@@ -147,7 +147,7 @@ pip install -e ".[mcp]" && python -m alphaforge.harness.mcp_server
 | :--- | :--- |
 | [系统架构与目录结构](docs/ARCHITECTURE.md) | 总体四层架构图、FactorRegistry 单一事实源设计与完整代码目录 |
 | [样本外实测基准](docs/BENCHMARKS.md) | 5 张完整 OOS 评测表、归因审计图、复现命令与数据口径/局限披露 |
-| [安装与配置指南](docs/CONFIGURATION.md) | 按需依赖安装、本地真实 A 股拉取、LLM / `/v1/responses` 接入与安全环境变量 |
+| [安装与配置指南](docs/CONFIGURATION.md) · [父母极简手机版部署](docs/DEPLOY_FAMILY.md) | 按需依赖安装、全 A 股同步、DeepSeek 账号限额、`/family` 手机端与 Docker 免费部署 |
 | [演进路线图](ROADMAP.md) · [更新日志](CHANGELOG.md) | 已完成里程碑（Phase 1 安全加固、Phase 2 因子闭环）、版本变更记录与后续规划 |
 | [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) | 本地开发与测试规范、PR 防前视红线、漏洞私密上报方式与部署安全边界 |
 

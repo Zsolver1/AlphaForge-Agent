@@ -1,0 +1,25 @@
+{
+  "name": "家享诊股 · 极简股票体检助手",
+  "short_name": "家享诊股",
+  "description": "面向家庭长辈的极简 A 股体检、红绿灯避坑与大白话 AI 顾问",
+  "start_url": "/family",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F5F7FA",
+  "theme_color": "#FFFFFF",
+  "icons": [
+    {
+      "src": "/static/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

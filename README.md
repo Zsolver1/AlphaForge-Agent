@@ -143,7 +143,7 @@ Out-of-sample (OOS) evaluation on 2 years of active A-share equities (500 liquid
 | 6-Ch CGIR + MMR Diversity (32 cuts) | Pairwise Corr **`-58.7%`** (`0.356 → 0.147`) | Full-market `NDCG@5 +18.6%`, target dim `+30.8%` |
 | 20% Memory Poisoning Recovery | Poison Reuse **`0.0%`** · Unseen Style **`90.0%`** | `3/3` blocked pre-admission (vs. `Reflexion` unrecovered) |
 
-- **Automated Regression Suite · 自动化回归测试**：CI runs `ruff` and `pytest` (**28 passing tests**) covering future-perturbation invariance, Preview → Admit → Rollback parity, `HTTP 409` optimistic locking, SSRF/CORS/Bearer auth, key-exfiltration lock, and `/v1/responses` fallback counts.
+- **Automated Regression Suite · 自动化回归测试**：CI runs `ruff` and `pytest` (**32 passing tests**) covering future-perturbation invariance, Preview → Admit → Rollback parity, `HTTP 409` optimistic locking, SSRF/CORS/Bearer auth, DeepSeek family quotas, compact `mmap` storage, and `/v1/responses` fallback counts.
 
 ---
 
@@ -154,7 +154,7 @@ Out-of-sample (OOS) evaluation on 2 years of active A-share equities (500 liquid
 | [English README](README_EN.md) · [简体中文版](README_CN.md) | Dedicated single-language homepages / 纯英文与纯中文完整主页 |
 | [Architecture / 系统架构](docs/ARCHITECTURE.md) | 4-tier architecture diagram, `FactorRegistry` dataflow & directory tree |
 | [Benchmarks / 实测基准](docs/BENCHMARKS.md) | Full 5 OOS benchmark tables, audit dashboards, provenance & CLI reproduction |
-| [Configuration / 安装与配置](docs/CONFIGURATION.md) | Optional extras, local A-share fetch, LLM `/v1/responses` & security env vars |
+| [Configuration / 安装与配置](docs/CONFIGURATION.md) · [Family Deploy / 父母手机版](docs/DEPLOY_FAMILY.md) | Optional extras, local A-share fetch, DeepSeek quota accounts, `/family` mobile UI & Docker deploy |
 | [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) | Completed Phase 1/2 milestones, version history & upcoming work |
 | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | Dev workflow, anti-lookahead PR invariants & private vulnerability reporting |
 

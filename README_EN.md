@@ -137,7 +137,7 @@ Summary of out-of-sample (OOS) evaluation on 2 years of active A-share equities 
 | 6-Ch CGIR + MMR Diversity (32 cuts) | Pairwise Corr **`-58.7%`** (`0.356 → 0.147`) | Full-market `NDCG@5 +18.6%`, target dim `+30.8%` |
 | 20% Memory Poisoning Recovery | Poison Reuse **`0.0%`** · Unseen Style **`90.0%`** | `3/3` blocked pre-admission (vs. `Reflexion` unrecovered) |
 
-- **Automated Regression Suite**: CI runs `ruff` and `pytest` (**28 passing tests**) covering future-perturbation invariance, Preview → Admit → Rollback parity, `HTTP 409` optimistic locking, SSRF/CORS/Bearer auth, key-exfiltration lock, and `/v1/responses` fallback request counts.
+- **Automated Regression Suite**: CI runs `ruff` and `pytest` (**32 passing tests**) covering future-perturbation invariance, Preview → Admit → Rollback parity, `HTTP 409` optimistic locking, SSRF/CORS/Bearer auth, key-exfiltration lock, DeepSeek family quotas, compact `mmap` panels, and `/v1/responses` fallback request counts.
 
 ---
 
@@ -147,7 +147,7 @@ Summary of out-of-sample (OOS) evaluation on 2 years of active A-share equities 
 | :--- | :--- |
 | [Architecture](docs/ARCHITECTURE.md) | 4-tier architecture diagram, `FactorRegistry` dataflow, and repository layout |
 | [Benchmarks](docs/BENCHMARKS.md) | Full 5 OOS benchmark tables, audit dashboards, provenance, and reproduction CLI |
-| [Configuration](docs/CONFIGURATION.md) | Optional extras, local A-share fetching, LLM `/v1/responses` setup, and security env vars |
+| [Configuration](docs/CONFIGURATION.md) · [Family Mobile Edition](docs/DEPLOY_FAMILY.md) | Optional extras, local A-share fetch, DeepSeek quota accounts, `/family` mobile UI & Docker deploy |
 | [Roadmap](ROADMAP.md) | Completed milestones (Phase 1 security & Phase 2 closed loop) and upcoming work |
 | [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) | Local dev workflow, contributor invariants, and release history |
 | [Security Policy](SECURITY.md) | Private vulnerability reporting, security boundaries, and deployment notes |

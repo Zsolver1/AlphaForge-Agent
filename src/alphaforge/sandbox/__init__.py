@@ -23,13 +23,16 @@ from alphaforge.sandbox.evidence import (
     hydrate_evidence_template,
 )
 from alphaforge.sandbox.panel import (
+    CompactFieldMap,
     MarketPanel,
     board_limit_pct,
+    load_panel_compact,
     load_panel_from_sqlite,
     load_panel_npz,
     make_synthetic_panel,
     normalize_trade_date,
     normalize_ts_code,
+    save_panel_compact,
     save_panel_npz,
 )
 from alphaforge.sandbox.recommender import (
@@ -58,6 +61,7 @@ __all__ = [
     "BacktestConfig",
     "BacktestResult",
     "ChannelAudit",
+    "CompactFieldMap",
     "DSLValidationResult",
     "EvidenceBundle",
     "EvidenceItem",
@@ -80,6 +84,7 @@ __all__ = [
     "evaluate_expression",
     "explain_why_not_recommended",
     "hydrate_evidence_template",
+    "load_panel_compact",
     "load_panel_from_sqlite",
     "load_panel_npz",
     "make_synthetic_panel",
@@ -87,6 +92,7 @@ __all__ = [
     "normalize_trade_date",
     "normalize_ts_code",
     "recommend_stocks",
+    "save_panel_compact",
     "save_panel_npz",
     "score_stock",
     "validate_expression",

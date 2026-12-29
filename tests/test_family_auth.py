@@ -1,0 +1,249 @@
+"""Tests for Version 2 Parents Mobile Edition (/family), DeepSeek Quota/Auth & Compact mmap Panel."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from alphaforge.sandbox import (
+    load_panel_compact,
+    make_synthetic_panel,
+    save_panel_compact,
+)
+from alphaforge.sandbox.panel import save_panel_npz
+from alphaforge.web.analytics import build_family_steady_picks, build_family_stock_check
+from alphaforge.web.auth import AuthStore, hash_password, verify_password
+from alphaforge.web.server import create_app
+
+
+def _make_panel_file(tmp_path: Path, *, seed: int = 42, n_days: int = 100, n_stocks: int = 24) -> Path:
+    panel = make_synthetic_panel(n_days=n_days, n_stocks=n_stocks, seed=seed)
+    npz_path = tmp_path / "family_panel.npz"
+    save_panel_npz(panel, npz_path)
+    return npz_path
+
+
+# ---------------------------------------------------------------------------
+# 1. Compact float32 + mmap Storage Parity & Anti-Lookahead
+# ---------------------------------------------------------------------------
+
+
+def test_compact_mmap_panel_roundtrip_and_zero_lookahead(tmp_path: Path) -> None:
+    panel = make_synthetic_panel(n_days=90, n_stocks=30, seed=55)
+    compact_dir = save_panel_compact(panel, tmp_path / "compact_panel", max_days=80)
+    assert (compact_dir / "meta.json").exists()
+    assert (compact_dir / "masks_packed.npy").exists()
+
+    loaded = load_panel_compact(compact_dir)
+    assert loaded.n_days == 80
+    assert loaded.n_stocks == 30
+    assert np.allclose(loaded.fields["close"], panel.fields["close"][-80:], rtol=1e-4, equal_nan=True)
+    assert np.array_equal(loaded.tradable_buy, panel.tradable_buy[-80:])
+    assert np.array_equal(loaded.is_st, panel.is_st)
+
+    # Family stock check runs identically and strictly <= as_of_date
+    sym = str(loaded.symbols[0])
+    as_of = str(loaded.dates[60])
+    res_compact = build_family_stock_check(loaded, sym, as_of_date=as_of, lookback=30)
+    assert len(res_compact["rules"]) == 6
+    assert 0.0 <= res_compact["health"]["score"] <= 100.0
+
+    # Perturb future bars after as_of on a fresh panel copy: family check MUST stay bit-identical!
+    p_a = make_synthetic_panel(n_days=90, n_stocks=24, seed=77)
+    p_b = make_synthetic_panel(n_days=90, n_stocks=24, seed=77)
+    p_b.fields["raw_close"][61:, :] *= 8.0
+    p_b.fields["returns"][61:, :] = 0.25
+    assert build_family_stock_check(p_a, str(p_a.symbols[0]), as_of_date=str(p_a.dates[60])) == build_family_stock_check(
+        p_b, str(p_b.symbols[0]), as_of_date=str(p_b.dates[60])
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Conservative Common-Sense Family Rules & Steady Picks Guardrails
+# ---------------------------------------------------------------------------
+
+
+def test_family_conservative_rules_cap_st_loss_chasing_and_diversify_picks() -> None:
+    panel = make_synthetic_panel(n_days=90, n_stocks=24, seed=13)
+    d_idx = 70
+    as_of = str(panel.dates[d_idx])
+
+    # Last stock is planted *ST in make_synthetic_panel -> MUST fail safety & score <= 45!
+    st_code = str(panel.symbols[-1])
+    st_chk = build_family_stock_check(panel, st_code, as_of_date=as_of)
+    assert st_chk["health"]["score"] <= 45.0
+    assert any(r["id"] == "safety" and r["status"] == "fail" for r in st_chk["rules"])
+
+    # Force stock 3 to be loss-making (PE = -12) -> MUST fail valuation & score <= 55!
+    panel.fields["pe_ttm"][d_idx, 3] = -12.0
+    loss_chk = build_family_stock_check(panel, str(panel.symbols[3]), as_of_date=as_of)
+    assert loss_chk["health"]["score"] <= 55.0
+    assert any(r["id"] == "valuation" and r["status"] == "fail" for r in loss_chk["rules"])
+
+    # Force stock 4 to surge +15% above MA5 -> MUST fail no_chase & score <= 59!
+    panel.fields["raw_close"][d_idx, 4] = panel.fields["raw_close"][d_idx - 1, 4] * 1.18
+    chase_chk = build_family_stock_check(panel, str(panel.symbols[4]), as_of_date=as_of)
+    assert chase_chk["health"]["score"] <= 59.0
+    assert any(r["id"] == "no_chase" and r["status"] == "fail" for r in chase_chk["rules"])
+
+    # Steady picks MUST exclude ST, loss-making stock 3, and chasing stock 4, and diversify industries
+    picks = build_family_steady_picks(panel, as_of_date=as_of, mode="defensive_value", top_k=5)
+    picked_codes = {it["ts_code"] for it in picks["items"]}
+    assert st_code not in picked_codes
+    assert str(panel.symbols[3]) not in picked_codes
+    assert str(panel.symbols[4]) not in picked_codes
+
+
+# ---------------------------------------------------------------------------
+# 3. Family Auth, DeepSeek Quota/Cooldown/Refund, Watchlist Isolation & Roles
+# ---------------------------------------------------------------------------
+
+
+def test_family_auth_deepseek_quota_cooldown_refund_and_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = hash_password("pass1234")
+    assert verify_password("pass1234", h) is True
+    assert verify_password("wrong", h) is False
+
+    npz_path = _make_panel_file(tmp_path, seed=21)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-secret-xyz")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-chat")
+    monkeypatch.setenv(
+        "ALPHAFORGE_BOOTSTRAP_USERS",
+        json.dumps(
+            [
+                {"username": "admin", "name": "管理员", "password": "adminpass", "role": "admin", "daily_limit": 50},
+                {"username": "mama", "name": "妈妈", "password": "mamapass", "role": "member", "daily_limit": 2},
+                {"username": "baba", "name": "爸爸", "password": "babapass", "role": "member", "daily_limit": 2},
+            ]
+        ),
+    )
+
+    fail_next = {"flag": False}
+    captured_cfgs: List[Dict[str, str]] = []
+
+    class _MockDeepSeekBackend:
+        def __init__(self, cfg: Dict[str, str]) -> None:
+            captured_cfgs.append(cfg)
+
+        def generate(self, messages: List[Dict[str, str]], **kwargs: Any) -> Tuple[str, Dict[str, Any]]:
+            if fail_next["flag"]:
+                fail_next["flag"] = False
+                raise RuntimeError("Upstream error with sk-deepseek-secret-xyz")
+            return "• 现状小结：走势平稳，估值合理。\n• 风险提醒：留意大盘波动。\n• 稳健建议：仅供参考，切勿追高。", {"protocol": "chat"}
+
+    app = create_app(
+        data_path=str(npz_path),
+        data_dir=str(tmp_path / "family_data"),
+        api_token="",
+        app_mode="family",
+        session_secret="unit-test-secret-key-at-least-32-chars",
+        global_daily_ai_limit=3,
+        ai_cooldown_seconds=0.0,
+        family_llm_factory=_MockDeepSeekBackend,
+    )
+    client = TestClient(app)
+
+    # 1. Mode family serves family.html (with iOS & Android PWA tags) on both `/` and `/family`
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert "家享诊股" in r_home.text
+    assert "apple-touch-icon" in r_home.text
+    assert "family-manifest.json" in r_home.text
+    assert client.get("/family").status_code == 200
+    manifest_res = client.get("/static/family-manifest.json")
+    assert manifest_res.status_code == 200
+    assert manifest_res.json()["display"] == "standalone"
+    assert client.get("/static/icons/icon-180.png").status_code == 200
+    assert client.get("/static/icons/icon-192.png").status_code == 200
+
+    # 2. Anonymous user can inspect basic stock health & picks (Mode B!), but CANNOT use AI or Pro mutations
+    boot = client.get("/api/v1/bootstrap").json()
+    as_of = boot["dates"][0]
+    wl_pub = client.get(f"/api/v1/watchlist?as_of={as_of}").json()["items"]
+    code0 = wl_pub[0]["ts_code"]
+    code1 = wl_pub[1]["ts_code"]
+    assert client.get(f"/api/v1/family/stocks/{code0}?as_of={as_of}").status_code == 200
+    assert client.get(f"/api/v1/family/picks?as_of={as_of}").status_code == 200
+
+    assert client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "能买吗"}).status_code == 401
+    assert client.post("/api/v1/family/watchlist/toggle", json={"ts_code": code0}).status_code == 401
+    assert client.post("/api/v1/backtests", json={"expression": "rank(-returns)"}).status_code == 403
+    assert client.get("/api/v1/admin/users").status_code == 401
+
+    # 3. Mama logs in -> receives HttpOnly session cookie, can use server-funded DeepSeek up to 2/day
+    login_m = client.post("/api/v1/auth/login", json={"username": "mama", "password": "mamapass"})
+    assert login_m.status_code == 200
+    assert login_m.json()["user"]["username"] == "mama"
+    assert "af_session=" in login_m.headers.get("set-cookie", "")
+
+    # Member cannot access admin endpoints
+    assert client.get("/api/v1/admin/users").status_code == 403
+    assert client.post("/api/v1/market/reload").status_code == 403
+
+    # Upstream failure refunds quota & redacts DeepSeek key!
+    fail_next["flag"] = True
+    r_err = client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "风险大吗", "as_of_date": as_of})
+    assert r_err.status_code == 502
+    assert "sk-deepseek-secret-xyz" not in r_err.json()["detail"]
+    me_after_err = client.get("/api/v1/auth/me").json()
+    assert me_after_err["user"]["ai_used_today"] == 0
+
+    # Two successful calls consume mama's 2/2 daily quota
+    r1 = client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "贵不贵", "as_of_date": as_of})
+    assert r1.status_code == 200
+    assert r1.json()["used_today"] == 1 and r1.json()["remaining_today"] == 1
+    assert captured_cfgs[-1]["provider"] == "DeepSeek"
+
+    r2 = client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "稳不稳", "as_of_date": as_of})
+    assert r2.status_code == 200
+    assert r2.json()["used_today"] == 2 and r2.json()["remaining_today"] == 0
+
+    # 3rd call hits mama's personal daily limit -> HTTP 429!
+    r3 = client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "再问一次", "as_of_date": as_of})
+    assert r3.status_code == 429
+
+    # Mama customizes her personal watchlist (remove code1)
+    t_m = client.post(f"/api/v1/family/watchlist/toggle?as_of={as_of}", json={"ts_code": code1})
+    assert t_m.status_code == 200
+    assert code1 not in [x["ts_code"] for x in t_m.json()["items"]]
+
+    # 4. Baba logs in -> isolated watchlist STILL has code1, and global daily cap (3) stops baba after 1 call!
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/login", json={"username": "baba", "password": "babapass"}).status_code == 200
+    wl_b = client.get(f"/api/v1/watchlist?as_of={as_of}").json()["items"]
+    assert code1 in [x["ts_code"] for x in wl_b]
+
+    rb1 = client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "看看", "as_of_date": as_of})
+    assert rb1.status_code == 200  # Global usage = 3/3 now!
+    rb2 = client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "再看看", "as_of_date": as_of})
+    assert rb2.status_code == 429
+    assert "总额度" in rb2.json()["detail"]
+
+    # 5. Admin logs in -> can view users, create account, disable baba, and hot-reload market panel
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/login", json={"username": "admin", "password": "adminpass"}).status_code == 200
+    adm_list = client.get("/api/v1/admin/users")
+    assert adm_list.status_code == 200
+    assert adm_list.json()["global_used_today"] == 3
+    assert client.patch("/api/v1/admin/users/baba", json={"enabled": False}).status_code == 200
+    assert client.post("/api/v1/market/reload").status_code == 200
+
+    # Disabled baba can no longer log in
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/login", json={"username": "baba", "password": "babapass"}).status_code == 401
+
+
+def test_cooldown_prevents_double_tap_quota_drain(tmp_path: Path) -> None:
+    store = AuthStore(tmp_path / "cool.db")
+    store.create_or_update_user("mama", display_name="妈妈", password="pass", daily_ai_limit=10)
+    store.consume_ai_quota("mama", cooldown_seconds=10.0)
+    with pytest.raises(Exception, match="稍等"):
+        store.consume_ai_quota("mama", cooldown_seconds=10.0)

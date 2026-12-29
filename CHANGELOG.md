@@ -6,7 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- Bilingual English homepage ([README_EN.md](README_EN.md)) with top-level language switcher.
+- **Version 2 Mobile-First Parents Edition (`/family` & `ALPHAFORGE_APP_MODE=family`)**:
+  - Elder-friendly mobile-first UI (`family.html`/`family.css`/`family.js`) with large-font toggle, circular health score ring, 6 transparent conservative rules (hard safety caps for ST/suspended/loss-making/chasing/speculative turnover), industry-diversified blue-chip steady picks (`/api/v1/family/picks`), WeChat summary copy, and 3-tab mobile bottom navigation.
+  - Server-funded DeepSeek AI advisor (`/api/v1/family/ai/ask`) with PBKDF2-SHA256 SQLite accounts (`src/alphaforge/web/auth.py`), `HttpOnly` signed 30-day session cookies, per-user daily quota + global daily cap + anti-double-tap cooldown + automatic quota refund on upstream failure, isolated per-user watchlists, admin account drawer, and `alphaforge user` CLI.
+- **Compact `float32 + mmap` Full A-Share Engine & Deployment Kit**:
+  - `save_panel_compact` / `load_panel_compact` (5,502 A-shares × 250 days in 80.3 MB disk, loads in 147 ms via memory-mapped zero-copy reads) + `POST /api/v1/market/reload` hot reload.
+  - Free daily A-share incremental sync script (`scripts/sync_ashare_daily.py`), Hugging Face Spaces / Render ready `Dockerfile`, and [Family Deployment Guide](docs/DEPLOY_FAMILY.md).
+- Bilingual English homepage ([README_EN.md](README_EN.md)) & pure Chinese homepage ([README_CN.md](README_CN.md)) with top-level language switcher.
 - Community & contribution hygiene: [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), structured GitHub YAML Issue Forms (bug / feature / data & backtest discrepancy), and PR checklist template.
 
 ## [0.2.0] - 2026-12-27

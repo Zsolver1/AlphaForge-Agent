@@ -338,9 +338,40 @@ def cmd_ui(args: argparse.Namespace) -> int:
         cmd = [sys.executable, "-m", "streamlit", "run", str(app_file), "--server.port", str(args.port)]
         return subprocess.call(cmd)
     cmd = [sys.executable, "-m", "alphaforge.web", "--host", getattr(args, "host", "127.0.0.1"), "--port", str(args.port)]
+    if getattr(args, "mode", None):
+        cmd.extend(["--mode", str(args.mode)])
     if env_data:
         cmd.extend(["--data", str(env_data)])
     return subprocess.call(cmd)
+
+
+def cmd_user(args: argparse.Namespace) -> int:
+    from alphaforge.web.analytics import resolve_data_dir
+    from alphaforge.web.auth import AuthStore
+
+    data_dir = resolve_data_dir(getattr(args, "data_dir", None))
+    store = AuthStore(data_dir / "cockpit_user.db")
+    action = args.user_action
+    if action == "list":
+        users, g_used = store.list_users_with_usage()
+        print(json.dumps({"global_ai_used_today": g_used, "users": users}, ensure_ascii=False, indent=2))
+        return 0
+    if action == "add":
+        u = store.create_or_update_user(
+            args.username,
+            display_name=args.name or args.username,
+            password=args.password,
+            role=args.role,
+            daily_ai_limit=args.daily_limit,
+            enabled=True,
+        )
+        print(json.dumps({"ok": True, "user": u}, ensure_ascii=False, indent=2))
+        return 0
+    if action in ("enable", "disable"):
+        u = store.set_enabled(args.username, action == "enable")
+        print(json.dumps({"ok": True, "user": u}, ensure_ascii=False, indent=2))
+        return 0
+    return 1
 
 
 def cmd_digest(args: argparse.Namespace) -> int:
@@ -406,8 +437,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--data", default=None)
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=8000)
+    p_ui.add_argument("--mode", choices=["pro", "family"], default="pro")
     p_ui.add_argument("--legacy-streamlit", action="store_true")
     p_ui.set_defaults(func=cmd_ui)
+
+    p_usr = sub.add_parser("user", help="Manage family/member login accounts and daily AI call limits")
+    p_usr.add_argument("--data-dir", default=None)
+    usr_sub = p_usr.add_subparsers(dest="user_action", required=True)
+    usr_sub.add_parser("list", help="List all accounts and today's AI usage")
+    p_uadd = usr_sub.add_parser("add", help="Create or update a user account")
+    p_uadd.add_argument("username")
+    p_uadd.add_argument("--name", default="", help="Display name (e.g. 爸爸 / 妈妈)")
+    p_uadd.add_argument("--password", required=True, help="Account password (>= 4 chars)")
+    p_uadd.add_argument("--role", choices=["member", "admin"], default="member")
+    p_uadd.add_argument("--daily-limit", type=int, default=20, help="Daily DeepSeek AI call quota")
+    p_uen = usr_sub.add_parser("enable", help="Enable an account")
+    p_uen.add_argument("username")
+    p_udis = usr_sub.add_parser("disable", help="Disable an account")
+    p_udis.add_argument("username")
+    p_usr.set_defaults(func=cmd_user)
 
     p_dig = sub.add_parser("digest", help="Generate daily A-share digest Markdown (optionally push to webhook)")
     p_dig.add_argument("--data", default=None)

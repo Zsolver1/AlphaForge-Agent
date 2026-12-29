@@ -1,0 +1,788 @@
+/* AlphaForge Family Mobile Edition — Zero-Config Parents Stock Check & DeepSeek Quota Client */
+
+(() => {
+  "use strict";
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  const state = {
+    boot: null,
+    auth: null,
+    asOf: "",
+    lookback: 60,
+    selectedCode: "",
+    style: "defensive_value",
+    watchlist: [],
+    lastDetail: null,
+    chart: null,
+    chartRo: null,
+    fontLarge: localStorage.getItem("af_family_large_font") === "1",
+  };
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtNum(v, d = 2, suf = "") {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+    return `${Number(v).toFixed(d)}${suf}`;
+  }
+
+  function fmtPct(v) {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+    const n = Number(v);
+    return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+  }
+
+  function pctCls(v) {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return "flat";
+    const n = Number(v);
+    return n > 0.005 ? "up" : n < -0.005 ? "down" : "flat";
+  }
+
+  function fmtPe(v) {
+    if (v === null || v === undefined) return "--";
+    if (v < 0) return "亏损";
+    if (v > 999) return ">999";
+    return Number(v).toFixed(1);
+  }
+
+  function fmtMvWan(v) {
+    if (v === null || v === undefined || v <= 0) return "--";
+    const yi = v / 1e4;
+    return yi >= 100 ? `${Math.round(yi).toLocaleString()}亿` : `${yi.toFixed(1)}亿`;
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    const el = $("#m-toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.detail || `请求失败 (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function applyFontMode() {
+    document.documentElement.setAttribute("data-font", state.fontLarge ? "large" : "normal");
+    localStorage.setItem("af_family_large_font", state.fontLarge ? "1" : "0");
+    const btn = $("#btn-font-toggle");
+    btn.classList.toggle("active", state.fontLarge);
+    btn.textContent = state.fontLarge ? "标准字" : "大字";
+  }
+
+  /* ---------------- Sheets & Navigation ---------------- */
+  function openSheet(id) {
+    $("#sheet-backdrop").classList.remove("hidden");
+    $$(".sheet").forEach((s) => s.classList.add("hidden"));
+    $(id).classList.remove("hidden");
+  }
+
+  function closeSheets() {
+    $("#sheet-backdrop").classList.add("hidden");
+    $$(".sheet").forEach((s) => s.classList.add("hidden"));
+  }
+
+  function switchTab(tabName) {
+    $$(".m-tab").forEach((t) => t.classList.toggle("active", t.id === `tab-${tabName}`));
+    $$(".bnav-btn").forEach((b) => b.classList.toggle("active", b.dataset.mtab === tabName));
+    window.scrollTo({ top: 0, behavior: "instant" });
+    if (tabName === "picks") loadPicks();
+    if (tabName === "watchlist") renderWatchlistTab();
+  }
+
+  /* ---------------- Auth & DeepSeek Quota Status ---------------- */
+  async function loadAuth() {
+    state.auth = await api("/api/v1/auth/me");
+    renderAuthUi();
+  }
+
+  function renderAuthUi() {
+    const a = state.auth || {};
+    const u = a.user;
+    const btnAuth = $("#btn-auth-open");
+    const btnAdmin = $("#btn-admin-open");
+    const aiBadge = $("#f-ai-quota-badge");
+    const aiSub = $("#f-ai-status");
+
+    if (a.app_mode === "pro") {
+      $("#pro-link-wrap").classList.remove("hidden");
+    } else {
+      $("#pro-link-wrap").classList.add("hidden");
+    }
+
+    if (u) {
+      btnAuth.textContent = u.display_name || u.username;
+      btnAuth.classList.remove("pill-primary");
+      btnAuth.classList.add("active");
+      btnAdmin.classList.toggle("hidden", u.role !== "admin");
+
+      const rem = Number(u.ai_remaining_today ?? 0);
+      const lim = Number(u.daily_ai_limit ?? 0);
+      aiBadge.textContent = `今日剩 ${rem}/${lim} 次`;
+      aiBadge.className = `badge ${rem > 0 ? "badge-blue" : "badge-warn"}`;
+      aiSub.textContent = a.ai_configured
+        ? `已连接 ${a.ai_provider || "AI"} 顾问（服务端已配好，直接提问即可）`
+        : "基础体检已开启；管理员暂未在服务端配置 AI 密钥";
+
+      $("#f-wl-title").textContent = `${u.display_name}的自选股`;
+      $("#f-wl-desc").textContent = "已云端保存，手机电脑换设备也不丢";
+      $("#btn-wl-login-hint").classList.add("hidden");
+    } else {
+      btnAuth.textContent = "登录";
+      btnAuth.classList.remove("active");
+      btnAuth.classList.add("pill-primary");
+      btnAdmin.classList.add("hidden");
+
+      aiBadge.textContent = "登录后可用";
+      aiBadge.className = "badge badge-slate";
+      aiSub.textContent = "使用家人给您的账号登录即可提问，无需配置 API";
+
+      $("#f-wl-title").textContent = "常用参考自选";
+      $("#f-wl-desc").textContent = "登录专属账号后，可保存您自己的自选股";
+      $("#btn-wl-login-hint").classList.remove("hidden");
+    }
+  }
+
+  function openLoginSheet() {
+    $("#login-error").classList.add("hidden");
+    const u = state.auth && state.auth.user;
+    if (u) {
+      $("#login-sheet-title").textContent = `当前账号：${u.display_name}`;
+      $("#login-sheet-sub").textContent = "您的专属账号已登录，浏览器会自动记住 30 天";
+      $("#login-form-area").classList.add("hidden");
+      $("#account-info-area").classList.remove("hidden");
+      $("#acct-summary-box").innerHTML = `
+        <b>登录名：</b>${esc(u.username)}<br>
+        <b>身份：</b>${u.role === "admin" ? "管理员（可建号与调额度）" : "家庭成员"}<br>
+        <b>今日 AI 顾问额度：</b>已用 ${u.ai_used_today} 次 · 剩余 <b>${u.ai_remaining_today} / ${u.daily_ai_limit}</b> 次
+      `;
+    } else {
+      $("#login-sheet-title").textContent = "登录家人专属账号";
+      $("#login-sheet-sub").textContent = "登录一次可保持 30 天，直接用 AI 顾问与个人自选，不用填任何 API";
+      $("#login-form-area").classList.remove("hidden");
+      $("#account-info-area").classList.add("hidden");
+    }
+    openSheet("#sheet-login");
+  }
+
+  async function doLogin() {
+    const errEl = $("#login-error");
+    errEl.classList.add("hidden");
+    const username = $("#login-username").value.trim();
+    const password = $("#login-password").value;
+    if (!username || !password) {
+      errEl.textContent = "请输入账号名称和密码。";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    const btn = $("#btn-do-login");
+    btn.disabled = true;
+    btn.textContent = "登录中…";
+    try {
+      await api("/api/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password, remember_days: 30 }),
+      });
+      $("#login-password").value = "";
+      await loadAuth();
+      await loadWatchlist();
+      syncStarButton();
+      closeSheets();
+      toast(`欢迎回来，${state.auth.user.display_name}`);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "确认登录";
+    }
+  }
+
+  async function doLogout() {
+    await api("/api/v1/auth/logout", { method: "POST" });
+    await loadAuth();
+    await loadWatchlist();
+    syncStarButton();
+    closeSheets();
+    toast("已安全退出账号");
+  }
+
+  /* ---------------- Watchlist & Search ---------------- */
+  async function loadWatchlist() {
+    const res = await api(`/api/v1/watchlist?as_of=${encodeURIComponent(state.asOf)}`);
+    state.watchlist = res.items || [];
+    if (!state.selectedCode && state.watchlist.length) {
+      state.selectedCode = state.watchlist[0].ts_code;
+    }
+    renderQuickChips();
+    renderWatchlistTab();
+  }
+
+  function renderQuickChips() {
+    $("#m-quick-chips").innerHTML = state.watchlist
+      .slice(0, 8)
+      .map(
+        (w) =>
+          `<button class="q-chip ${w.ts_code === state.selectedCode ? "active" : ""}" data-code="${esc(w.ts_code)}">${esc(w.name)}</button>`
+      )
+      .join("");
+    $$("#m-quick-chips .q-chip").forEach((b) => {
+      b.addEventListener("click", () => selectStock(b.dataset.code));
+    });
+  }
+
+  function renderWatchlistTab() {
+    const box = $("#f-wl-list");
+    if (!state.watchlist.length) {
+      box.innerHTML = `<div class="card-desc" style="text-align:center;padding:24px 0;">暂无自选股，可在「查股体检」页搜索添加</div>`;
+      return;
+    }
+    const loggedIn = Boolean(state.auth && state.auth.user);
+    box.innerHTML = state.watchlist
+      .map(
+        (w) => `
+        <div class="wl-item" data-code="${esc(w.ts_code)}">
+          <div>
+            <div class="pick-name">${esc(w.name)}</div>
+            <div class="pick-meta">${esc(w.ts_code)} · ${esc(w.industry)}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;">
+            <div style="text-align:right;">
+              <div style="font-size:17px;font-weight:700;">${fmtNum(w.close)}</div>
+              <div class="${pctCls(w.pct_chg)}" style="font-size:13.5px;font-weight:600;">${fmtPct(w.pct_chg)}</div>
+            </div>
+            ${loggedIn ? `<button class="wl-del-btn" data-rm="${esc(w.ts_code)}">移除</button>` : ""}
+          </div>
+        </div>
+      `
+      )
+      .join("");
+
+    $$("#f-wl-list .wl-item").forEach((row) => {
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("[data-rm]")) return;
+        selectStock(row.dataset.code);
+        switchTab("check");
+      });
+    });
+    $$("#f-wl-list [data-rm]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await toggleStar(btn.dataset.rm);
+      });
+    });
+  }
+
+  function syncStarButton() {
+    const inWl = state.watchlist.some((w) => w.ts_code === state.selectedCode);
+    const btn = $("#btn-f-star");
+    btn.textContent = inWl ? "★ 已自选" : "☆ 加自选";
+    btn.classList.toggle("starred", inWl);
+  }
+
+  async function toggleStar(code) {
+    if (!state.auth || !state.auth.user) {
+      openLoginSheet();
+      toast("请先登录专属账号，即可保存您的自选股");
+      return;
+    }
+    try {
+      const res = await api(`/api/v1/family/watchlist/toggle?as_of=${encodeURIComponent(state.asOf)}`, {
+        method: "POST",
+        body: JSON.stringify({ ts_code: code }),
+      });
+      state.watchlist = res.items || [];
+      renderQuickChips();
+      renderWatchlistTab();
+      syncStarButton();
+      toast(res.in_watchlist ? "已加入您的自选股" : "已移出自选股");
+    } catch (err) {
+      if (err.status === 401) openLoginSheet();
+      toast(err.message);
+    }
+  }
+
+  let searchTimer = null;
+  function bindSearch() {
+    const inp = $("#m-search-input");
+    const clr = $("#btn-search-clear");
+    const box = $("#m-search-results");
+
+    inp.addEventListener("input", () => {
+      const q = inp.value.trim();
+      clr.classList.toggle("hidden", !q);
+      clearTimeout(searchTimer);
+      if (!q) {
+        box.classList.add("hidden");
+        return;
+      }
+      searchTimer = setTimeout(async () => {
+        try {
+          const res = await api(`/api/v1/stocks/search?q=${encodeURIComponent(q)}&as_of=${encodeURIComponent(state.asOf)}&limit=8`);
+          const items = res.items || [];
+          if (!items.length) {
+            box.innerHTML = `<div class="card-desc" style="padding:12px;text-align:center;">没找到这只股票，试试中文名或代码（如 600519）</div>`;
+          } else {
+            box.innerHTML = items
+              .map(
+                (it) => `
+                <div class="sr-row" data-code="${esc(it.ts_code)}">
+                  <div><span class="sr-name">${esc(it.name)}</span><span class="sr-sub">${esc(it.ts_code)} · ${esc(it.industry)}</span></div>
+                  <div class="${pctCls(it.pct_chg)}" style="font-weight:700;">${fmtNum(it.close)} (${fmtPct(it.pct_chg)})</div>
+                </div>
+              `
+              )
+              .join("");
+          }
+          box.classList.remove("hidden");
+          $$("#m-search-results .sr-row").forEach((r) => {
+            r.addEventListener("click", () => {
+              inp.value = "";
+              clr.classList.add("hidden");
+              box.classList.add("hidden");
+              selectStock(r.dataset.code);
+            });
+          });
+        } catch (err) {
+          toast(err.message);
+        }
+      }, 150);
+    });
+
+    clr.addEventListener("click", () => {
+      inp.value = "";
+      clr.classList.add("hidden");
+      box.classList.add("hidden");
+      inp.focus();
+    });
+  }
+
+  /* ---------------- Stock Health Detail & Signal Cards ---------------- */
+  async function selectStock(code) {
+    if (!code) return;
+    state.selectedCode = code;
+    renderQuickChips();
+    syncStarButton();
+    $("#f-ai-reply").classList.add("hidden");
+    try {
+      const detail = await api(
+        `/api/v1/family/stocks/${encodeURIComponent(code)}?as_of=${encodeURIComponent(state.asOf)}&lookback=${state.lookback}`
+      );
+      state.lastDetail = detail;
+      renderDetail(detail);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  function renderDetail(detail) {
+    const q = detail.quote;
+    const h = detail.health;
+    const items = detail.rules || [];
+
+    $("#f-name").textContent = q.name;
+    $("#f-code").textContent = `${q.ts_code} · 截至 ${q.as_of_formatted} 收盘`;
+    $("#f-industry").textContent = q.industry;
+    syncStarButton();
+
+    const cls = pctCls(q.pct_chg);
+    $("#f-close").className = `hero-price ${cls}`;
+    $("#f-close").textContent = fmtNum(q.close);
+    $("#f-delta").className = `hero-delta ${cls}`;
+    const chgSign = q.change !== null && q.change >= 0 ? "+" : "";
+    $("#f-delta").textContent = `${q.change !== null ? chgSign + Number(q.change).toFixed(2) : "--"}  (${fmtPct(q.pct_chg)})`;
+
+    // Circular health score ring (circumference = 2 * pi * 36 = 226.2)
+    const score = Math.max(0, Math.min(100, Number(h.score || 0)));
+    $("#f-score").textContent = Math.round(score);
+    const ring = $("#f-ring-fg");
+    ring.style.strokeDashoffset = (226.2 * (1 - score / 100)).toFixed(1);
+    ring.style.stroke = h.grade_code === "good" ? "#059669" : h.grade_code === "warn" ? "#D97706" : "#DC2626";
+
+    const passCnt = Number(h.pass_count || 0);
+    const failCnt = Number(h.fail_count || 0);
+    const verdictEl = $("#f-verdict-banner");
+    verdictEl.className = `verdict-banner v-${h.grade_code}`;
+    verdictEl.textContent = `体检结论：${h.verdict}`;
+
+    const rfs = h.risk_flags || [];
+    const riskRow = $("#f-risk-row");
+    if (rfs.length) {
+      riskRow.classList.remove("hidden");
+      riskRow.innerHTML = rfs.map((rf) => `<span class="badge badge-fail">⚠ ${esc(rf.label)}</span>`).join("");
+    } else {
+      riskRow.classList.add("hidden");
+    }
+
+    $("#f-mini-stats").innerHTML = [
+      { l: "市盈率", v: fmtPe(q.pe_ttm) },
+      { l: "股息率", v: fmtNum(q.dv_ttm, 2, "%") },
+      { l: "换手率", v: fmtNum(q.turnover, 2, "%") },
+      { l: "总市值", v: fmtMvWan(q.total_mv_wan) },
+    ]
+      .map((x) => `<div class="ms-item"><div class="ms-lbl">${x.l}</div><div class="ms-val">${x.v}</div></div>`)
+      .join("");
+
+    // Traffic-light signal cards
+    const sumBadge = $("#f-chk-summary");
+    sumBadge.className = `badge ${failCnt > 0 ? "badge-fail" : passCnt >= 4 ? "badge-pass" : "badge-warn"}`;
+    sumBadge.textContent = failCnt > 0 ? `${failCnt}项红灯 · ${passCnt}项绿灯` : `${passCnt}/${items.length} 项绿灯`;
+
+    $("#f-signal-list").innerHTML = items
+      .map((it) => {
+        const ico = it.status === "pass" ? "✓" : it.status === "fail" ? "!" : it.status === "warn" ? "注" : "–";
+        const bCls = it.status === "pass" ? "badge-pass" : it.status === "fail" ? "badge-fail" : "badge-warn";
+        return `
+          <div class="sig-item sig-${esc(it.status)}">
+            <div class="sig-dot">${ico}</div>
+            <div class="sig-body">
+              <div class="sig-top">
+                <span class="sig-name">${esc(it.name)}</span>
+                <span class="badge ${bCls}">${esc(it.status_label)}</span>
+              </div>
+              <div class="sig-obs">${esc(it.observed)}</div>
+              <div class="sig-note">${esc(it.note)}</div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    // Plain pros & cons
+    $("#f-rank-desc").textContent = `${q.industry}行业 · 透明 6 维稳健规则评估（不追高、防亏损、避暴炒）`;
+    const pos = h.pros || [];
+    const neg = h.cons || [];
+    $("#f-pros-list").innerHTML = pos.length
+      ? pos.map((c) => `<div class="plain-line">• <b>${esc(c.title)}</b>：${esc(c.note)}</div>`).join("")
+      : `<div class="plain-line">各项表现较均衡，暂无特别突出项。</div>`;
+    $("#f-cons-list").innerHTML = neg.length
+      ? neg.map((c) => `<div class="plain-line">• <b>${esc(c.title)}</b>：${esc(c.note)}</div>`).join("")
+      : `<div class="plain-line">未发现明显硬伤，但仍需留意大盘整体波动，不建议单股重仓。</div>`;
+
+    renderKline(detail.bars || []);
+  }
+
+  function renderKline(bars) {
+    const container = $("#f-kline-chart");
+    if (state.chartRo) { state.chartRo.disconnect(); state.chartRo = null; }
+    if (state.chart) { state.chart.remove(); state.chart = null; }
+    container.innerHTML = "";
+    if (!bars.length || !window.LightweightCharts) return;
+
+    const last = bars[bars.length - 1];
+    $("#f-kline-readout").textContent = `${last.time} 收 ${fmtNum(last.close)} · 5日均 ${fmtNum(last.ma5)} · 20日均 ${fmtNum(last.ma20)}`;
+
+    const chart = window.LightweightCharts.createChart(container, {
+      width: container.clientWidth || 340,
+      height: 220,
+      layout: { background: { color: "#FFFFFF" }, textColor: "#7B8597", fontSize: 11 },
+      grid: { vertLines: { visible: false }, horzLines: { color: "#F1F5F9" } },
+      rightPriceScale: { borderColor: "#E8ECF2", scaleMargins: { top: 0.08, bottom: 0.16 } },
+      timeScale: { borderColor: "#E8ECF2", timeVisible: false, fixLeftEdge: true, fixRightEdge: true },
+    });
+    const cs = chart.addCandlestickSeries({
+      upColor: "#DC2626",
+      downColor: "#059669",
+      borderUpColor: "#DC2626",
+      borderDownColor: "#059669",
+      wickUpColor: "#DC2626",
+      wickDownColor: "#059669",
+    });
+    cs.setData(bars.map((b) => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close })));
+    const ma5 = chart.addLineSeries({ color: "#F59E0B", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+    ma5.setData(bars.filter((b) => b.ma5 !== null).map((b) => ({ time: b.time, value: b.ma5 })));
+    const ma20 = chart.addLineSeries({ color: "#2563EB", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+    ma20.setData(bars.filter((b) => b.ma20 !== null).map((b) => ({ time: b.time, value: b.ma20 })));
+    chart.timeScale().fitContent();
+
+    state.chart = chart;
+    state.chartRo = new ResizeObserver(() => {
+      if (state.chart && container.clientWidth > 0) state.chart.applyOptions({ width: container.clientWidth });
+    });
+    state.chartRo.observe(container);
+  }
+
+  /* ---------------- Server-Funded DeepSeek AI Advisor ---------------- */
+  async function askFamilyAI(questionText) {
+    if (!state.auth || !state.auth.user) {
+      openLoginSheet();
+      toast("请先登录专属账号再使用 AI 顾问");
+      return;
+    }
+    const q = (questionText || $("#f-ai-input").value || "").trim();
+    const replyBox = $("#f-ai-reply");
+    replyBox.classList.remove("hidden");
+    replyBox.textContent = "AI 顾问正在核对行情数据并组织大白话解读，请稍候几秒…";
+    const btn = $("#btn-f-ai-ask");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/family/ai/ask", {
+        method: "POST",
+        body: JSON.stringify({
+          ts_code: state.selectedCode,
+          question: q,
+          as_of_date: state.asOf,
+        }),
+      });
+      replyBox.textContent = res.answer;
+      $("#f-ai-input").value = "";
+      if (state.auth && state.auth.user) {
+        state.auth.user.ai_used_today = res.used_today;
+        state.auth.user.ai_remaining_today = res.remaining_today;
+        state.auth.user.daily_ai_limit = res.daily_limit;
+        renderAuthUi();
+      }
+    } catch (err) {
+      if (err.status === 401) openLoginSheet();
+      replyBox.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* ---------------- Tab 2: Steady Picks (Conservative Family Rules) ---------------- */
+  async function loadPicks() {
+    const box = $("#f-picks-list");
+    box.innerHTML = `<div class="card-desc" style="padding:20px;text-align:center;">正在按稳健规则筛选今日名单…</div>`;
+    try {
+      const res = await api(
+        `/api/v1/family/picks?as_of=${encodeURIComponent(state.asOf)}&mode=${encodeURIComponent(state.style)}&top_k=5`
+      );
+      const list = res.items || [];
+      if (!list.length) {
+        box.innerHTML = `<div class="card-desc" style="padding:20px;text-align:center;">今日暂未筛出同时满足低估、低波与非追高条件的标的，建议多看少动。</div>`;
+        return;
+      }
+      box.innerHTML =
+        `<div class="card-desc" style="margin-bottom:8px;">${esc(res.rules_summary || "")}</div>` +
+        list
+          .map(
+            (it) => `
+          <div class="pick-item" data-code="${esc(it.ts_code)}">
+            <div class="pick-top">
+              <div class="pick-left">
+                <span class="rank-dot ${it.rank <= 3 ? `r${it.rank}` : ""}">${it.rank}</span>
+                <div>
+                  <div class="pick-name">${esc(it.name)}</div>
+                  <div class="pick-meta">${esc(it.ts_code)} · ${esc(it.industry)}</div>
+                </div>
+              </div>
+              <div style="text-align:right;">
+                <div style="font-size:17px;font-weight:700;">¥${fmtNum(it.close_price)}</div>
+                <div class="${pctCls(it.pct_chg)}" style="font-size:13px;font-weight:600;">${fmtPct(it.pct_chg)} · <span style="color:var(--down);">${Math.round(it.health_score)}分</span></div>
+              </div>
+            </div>
+            <div class="pick-reason">${esc((it.reasons || []).join(" · "))}</div>
+          </div>
+        `
+          )
+          .join("");
+
+      $$("#f-picks-list .pick-item").forEach((el) => {
+        el.addEventListener("click", () => {
+          selectStock(el.dataset.code);
+          switchTab("check");
+        });
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="err-txt">${esc(err.message)}</div>`;
+    }
+  }
+
+  /* ---------------- Admin Account & Quota Panel ---------------- */
+  async function loadAdminUsers() {
+    const box = $("#admin-users-list");
+    box.innerHTML = `<div class="card-desc">加载账号列表…</div>`;
+    try {
+      const res = await api("/api/v1/admin/users");
+      $("#admin-quota-summary").textContent = `全站今日 AI 总调用：${res.global_used_today} / ${res.global_daily_limit} 次`;
+      const users = res.users || [];
+      box.innerHTML = users
+        .map(
+          (u) => `
+          <div class="adm-user-row">
+            <div>
+              <b>${esc(u.display_name)}</b> <span class="pick-meta">(${esc(u.username)} · ${u.role === "admin" ? "管理员" : "成员"})</span>
+              <div class="pick-meta">今日已用 <b>${u.ai_used_today} / ${u.daily_ai_limit}</b> 次 · ${u.enabled ? "正常" : "已停用"}</div>
+            </div>
+            <button class="wl-del-btn" data-toggle-u="${esc(u.username)}" data-en="${u.enabled ? "0" : "1"}">${u.enabled ? "停用" : "启用"}</button>
+          </div>
+        `
+        )
+        .join("");
+      $$("#admin-users-list [data-toggle-u]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          try {
+            await api(`/api/v1/admin/users/${encodeURIComponent(b.dataset.toggleU)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ enabled: b.dataset.en === "1" }),
+            });
+            await loadAdminUsers();
+            toast("账号状态已更新");
+          } catch (err) {
+            toast(err.message);
+          }
+        });
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="err-txt">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function saveAdminUser() {
+    const errEl = $("#adm-err");
+    errEl.classList.add("hidden");
+    const username = $("#adm-u").value.trim();
+    const display_name = $("#adm-name").value.trim();
+    const password = $("#adm-pw").value;
+    const daily_ai_limit = Number($("#adm-lim").value || 20);
+    const role = $("#adm-role").value;
+    if (!username) {
+      errEl.textContent = "请填写账号名称（如 mama / baba）。";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    try {
+      await api("/api/v1/admin/users", {
+        method: "POST",
+        body: JSON.stringify({
+          username,
+          display_name,
+          password: password || null,
+          role,
+          daily_ai_limit,
+          enabled: true,
+        }),
+      });
+      $("#adm-u").value = "";
+      $("#adm-name").value = "";
+      $("#adm-pw").value = "";
+      await loadAdminUsers();
+      toast(`账号 ${username} 已保存`);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  }
+
+  /* ---------------- Copy Plain Summary for WeChat ---------------- */
+  async function copyWechatSummary() {
+    if (!state.lastDetail) return;
+    const q = state.lastDetail.quote;
+    const h = state.lastDetail.health;
+    const chks = (state.lastDetail.rules || [])
+      .map((c) => `${c.status === "pass" ? "🟢" : c.status === "fail" ? "🔴" : "🟡"} ${c.name}：${c.status_label}（${c.observed}）`)
+      .join("\n");
+    const txt = `【家享诊股体检简报 · ${q.as_of_formatted}】\n${q.name}（${q.ts_code}）收盘 ${fmtNum(q.close)} 元（${fmtPct(q.pct_chg)}）\n稳健体检分：${Math.round(h.score)} / 100（${h.grade_label}）\n${h.verdict}\n\n${chks}\n\n温馨提示：基于历史公开行情自动整理，仅供参考，切勿盲目追高或满仓。`;
+    try {
+      await navigator.clipboard.writeText(txt);
+      toast("已复制体检简报，可直接粘贴发微信");
+    } catch {
+      toast("浏览器未授权剪贴板，请手动长按复制");
+    }
+  }
+
+  /* ---------------- Init & Events ---------------- */
+  function bindEvents() {
+    $("#btn-font-toggle").addEventListener("click", () => {
+      state.fontLarge = !state.fontLarge;
+      applyFontMode();
+    });
+    $("#btn-auth-open").addEventListener("click", openLoginSheet);
+    $("#btn-wl-login-hint").addEventListener("click", openLoginSheet);
+    $("#btn-admin-open").addEventListener("click", () => {
+      openSheet("#sheet-admin");
+      loadAdminUsers();
+    });
+    $("#sheet-backdrop").addEventListener("click", closeSheets);
+    $$("[data-close-sheet]").forEach((b) => b.addEventListener("click", closeSheets));
+
+    $("#btn-do-login").addEventListener("click", doLogin);
+    $("#login-password").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+    $("#btn-do-logout").addEventListener("click", doLogout);
+
+    $("#btn-adm-save").addEventListener("click", saveAdminUser);
+    $("#btn-adm-reload-data").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/v1/market/reload", { method: "POST" });
+        toast(`已刷新最新盘面：${res.n_stocks} 只股票至 ${res.date_max}`);
+        await initData();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+
+    $("#btn-f-star").addEventListener("click", () => { if (state.selectedCode) toggleStar(state.selectedCode); });
+    $("#btn-copy-summary").addEventListener("click", copyWechatSummary);
+
+    $$("#f-ai-prompts .prompt-chip").forEach((b) => {
+      b.addEventListener("click", () => askFamilyAI(b.dataset.q));
+    });
+    $("#btn-f-ai-ask").addEventListener("click", () => askFamilyAI());
+    $("#f-ai-input").addEventListener("keydown", (e) => { if (e.key === "Enter") askFamilyAI(); });
+
+    $$("#f-period-group .seg-mini-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        $$("#f-period-group .seg-mini-btn").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        state.lookback = Number(b.dataset.days);
+        selectStock(state.selectedCode);
+      });
+    });
+
+    $$("#f-style-switch .style-sw-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        $$("#f-style-switch .style-sw-btn").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        state.style = b.dataset.style;
+        loadPicks();
+      });
+    });
+
+    $$(".bnav-btn").forEach((b) => {
+      b.addEventListener("click", () => switchTab(b.dataset.mtab));
+    });
+
+    bindSearch();
+  }
+
+  async function initData() {
+    state.boot = await api("/api/v1/bootstrap");
+    // Always show the latest available trading day for parents (no confusing time-machine lag!)
+    state.asOf = (state.boot.dates && state.boot.dates[0]) || state.boot.default_as_of;
+    $("#m-date-sub").textContent = `${state.boot.date_max} · ${state.boot.n_stocks} 只 A 股`;
+    await loadWatchlist();
+    if (state.selectedCode) await selectStock(state.selectedCode);
+  }
+
+  async function init() {
+    applyFontMode();
+    bindEvents();
+    await loadAuth();
+    await initData();
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    init().catch((err) => toast(`加载失败：${err.message}`));
+  });
+})();
