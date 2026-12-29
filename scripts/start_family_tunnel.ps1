@@ -41,8 +41,10 @@ if (Test-Path $EnvFile) {
 $CloudflaredCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
 if (-not $CloudflaredCmd) {
     $candidates = @(
+        "${env:ProgramFiles(x86)}\cloudflared\cloudflared.exe",
+        "$env:ProgramFiles\cloudflared\cloudflared.exe",
         "$env:ProgramFiles\Cloudflare\Cloudflared\cloudflared.exe",
-        "$env:ProgramFiles (x86)\Cloudflare\Cloudflared\cloudflared.exe",
+        "${env:ProgramFiles(x86)}\Cloudflare\Cloudflared\cloudflared.exe",
         "$env:LOCALAPPDATA\Microsoft\WinGet\Links\cloudflared.exe"
     )
     foreach ($c in $candidates) {
