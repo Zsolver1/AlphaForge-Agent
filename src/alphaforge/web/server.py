@@ -303,10 +303,15 @@ class AppRuntimeState:
         self.ai_sem = anyio.Semaphore(2)
 
     def _resolve_data_path(self, explicit: Optional[str]) -> str:
-        if explicit and Path(explicit).exists():
-            return str(Path(explicit).resolve())
-
         synced_dir, synced_date = resolve_active_synced_panel(self.panels_dir)
+
+        if explicit and Path(explicit).exists():
+            exp_p = Path(explicit).resolve()
+            if exp_p.is_dir() and (exp_p / "meta.json").exists():
+                exp_date = read_compact_latest_date(exp_p)
+                if synced_dir is not None and synced_date > exp_date:
+                    return str(synced_dir)
+            return str(exp_p)
 
         repo_candidate: Optional[Path] = None
         repo_date = ""

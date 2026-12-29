@@ -448,6 +448,18 @@ def test_live_sync_append_inplace_persist_and_admin_endpoint(
     c2 = TestClient(app2)
     assert c2.get("/api/v1/bootstrap").json()["date_max"] == "2027-01-04"
 
+    # Even when an older explicit compact baseline (e.g. private dataset) is passed, newer synced panel wins!
+    older_baseline = save_panel_compact(base_panel, tmp_path / "older_private_baseline")
+    app3 = create_app(
+        data_path=str(older_baseline),
+        data_dir=str(data_dir),
+        api_token="",
+        app_mode="family",
+        auto_sync=False,
+        session_secret="live-sync-test-secret-key-32-chars",
+    )
+    assert TestClient(app3).get("/api/v1/bootstrap").json()["date_max"] == "2027-01-04"
+
 
 def test_family_daily_review_endpoint_and_index_parser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
