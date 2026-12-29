@@ -12,9 +12,9 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/icon-180.png?v=2" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=2" />
   <title>家享诊股 · 极简股票体检助手</title>
-  <link rel="stylesheet" href="/static/family.css?v=6" />
+  <link rel="stylesheet" href="/static/family.css?v=7" />
   <script defer src="/static/vendor/lightweight-charts.js"></script>
-  <script defer src="/static/family.js?v=7"></script>
+  <script defer src="/static/family.js?v=9"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -129,6 +129,7 @@
             <div>
               <h2 class="card-title">AI 大白话顾问</h2>
               <p class="card-desc" id="f-ai-status">登录专属账号即可提问，无需配置 API</p>
+              <p class="card-desc" id="f-ai-target-hint" style="margin-top:4px;color:var(--accent);font-weight:600;">📌 当前提问针对上方搜索/查看的股票</p>
             </div>
             <span class="badge badge-blue" id="f-ai-quota-badge">需登录</span>
           </div>
@@ -200,7 +201,82 @@
         </div>
       </section>
 
-      <!-- TAB 3: Personal Watchlist -->
+      <!-- TAB 3: Daily Market Review (Previous Trading Day Recap) -->
+      <section class="m-tab" id="tab-review">
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">大盘每日回顾</h2>
+              <p class="card-desc" id="rev-date-sub">正在整理上一个交易日大盘全貌…</p>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="badge badge-slate" id="rev-mood-badge">--</span>
+            </div>
+          </div>
+
+          <div class="verdict-banner" id="rev-headline">正在汇总全市场涨跌与资金数据…</div>
+
+          <div class="idx-grid hidden" id="rev-indices"></div>
+
+          <div class="breadth-wrap">
+            <div class="breadth-labels">
+              <span class="up" id="rev-up-lbl">涨 --</span>
+              <span class="flat" id="rev-flat-lbl">平 --</span>
+              <span class="down" id="rev-down-lbl">跌 --</span>
+            </div>
+            <div class="breadth-bar">
+              <div class="bbar-up" id="rev-bar-up" style="width:50%"></div>
+              <div class="bbar-flat" id="rev-bar-flat" style="width:0%"></div>
+              <div class="bbar-down" id="rev-bar-down" style="width:50%"></div>
+            </div>
+          </div>
+
+          <div class="mini-metrics" id="rev-metrics">
+            <div class="mm-item"><span>全市场中位</span><b id="rev-median">--</b></div>
+            <div class="mm-item"><span>涨停 / 跌停</span><b id="rev-limits">--</b></div>
+            <div class="mm-item"><span>估算成交</span><b id="rev-amount">--</b></div>
+            <div class="mm-item"><span>量能变化</span><b id="rev-vol-trend">--</b></div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">大白话盘后要点</h2>
+              <p class="card-desc">3 条看懂上一交易日市场冷暖与资金方向</p>
+            </div>
+            <button class="text-btn" id="btn-copy-review">📋 复制发微信</button>
+          </div>
+          <ul class="rev-bullets" id="rev-bullets"></ul>
+          <div class="rev-tip-box" id="rev-tip">--</div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">🔥 领涨板块 Top 5</h2>
+              <p class="card-desc">点右侧「看龙头」可直接看体检</p>
+            </div>
+          </div>
+          <div class="sector-list" id="rev-top-sectors"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">❄️ 偏弱板块 Top 5</h2>
+              <p class="card-desc">近期承压方向，注意回避追弱</p>
+            </div>
+          </div>
+          <div class="sector-list" id="rev-bottom-sectors"></div>
+        </article>
+
+        <div class="disclaimer-box">
+          大盘回顾基于全市场 A 股收盘行情客观汇总，仅作复盘参考，不构成买卖建议。
+        </div>
+      </section>
+
+      <!-- TAB 4: Personal Watchlist -->
       <section class="m-tab" id="tab-watchlist">
         <article class="card">
           <div class="card-head">
@@ -218,11 +294,15 @@
       </section>
     </main>
 
-    <!-- Fixed 3-Tab Mobile Bottom Navigation -->
+    <!-- Fixed 4-Tab Mobile Bottom Navigation -->
     <nav class="m-bottom-nav" role="tablist">
       <button class="bnav-btn active" data-mtab="check" role="tab">
         <span class="bnav-ico">🔍</span>
         <span>查股体检</span>
+      </button>
+      <button class="bnav-btn" data-mtab="review" role="tab">
+        <span class="bnav-ico">📰</span>
+        <span>每日回顾</span>
       </button>
       <button class="bnav-btn" data-mtab="picks" role="tab">
         <span class="bnav-ico">🛡️</span>

@@ -56,6 +56,7 @@ from alphaforge.web.analytics import (
     STYLE_META,
     StockSearchIndex,
     WatchlistStore,
+    build_family_daily_review,
     build_family_steady_picks,
     build_family_stock_check,
     build_stock_detail,
@@ -80,6 +81,7 @@ from alphaforge.web.auth import (
 from alphaforge.web.live_sync import (
     CN_TZ,
     build_updated_panel_from_quotes,
+    fetch_major_indices,
     fetch_tencent_batch_quotes,
     persist_synced_panel,
     read_compact_latest_date,
@@ -477,6 +479,7 @@ def create_app(
     ai_cooldown_seconds: Optional[float] = None,
     auto_sync: Optional[bool] = None,
     quote_fetcher: Optional[Callable[[str, float], str]] = None,
+    index_fetcher: Optional[Callable[[str, float], str]] = None,
     family_llm_factory: Optional[Callable[[Dict[str, str]], Any]] = None,
 ) -> FastAPI:
     expected_token = (api_token if api_token is not None else os.getenv("ALPHAFORGE_API_TOKEN", "")).strip()
@@ -885,6 +888,23 @@ def create_app(
         target_date = as_of or str(state.panel.dates[-1])
         clean_mode = mode if mode in ("defensive_value", "low_vol") else "defensive_value"
         return build_family_steady_picks(state.panel, as_of_date=target_date, mode=clean_mode, top_k=top_k)
+
+    indices_cache: Dict[str, Any] = {"ts": 0.0, "data": []}
+
+    @app.get("/api/v1/family/daily-review")
+    async def get_family_daily_review(as_of: Optional[str] = None) -> Dict[str, Any]:
+        target_date = as_of or str(state.panel.dates[-1])
+        idx_data: List[Dict[str, Any]] = []
+        should_fetch_idx = (index_fetcher is not None) or (not in_pytest)
+        if should_fetch_idx:
+            now_ts = time.time()
+            if now_ts - float(indices_cache["ts"]) > 600.0 or not indices_cache["data"]:
+                fetched = await anyio.to_thread.run_sync(lambda: fetch_major_indices(fetcher=index_fetcher))
+                if fetched:
+                    indices_cache["ts"] = now_ts
+                    indices_cache["data"] = fetched
+            idx_data = list(indices_cache["data"])
+        return build_family_daily_review(state.panel, as_of_date=target_date, indices=idx_data)
 
     @app.post("/api/v1/family/ai/ask")
     async def post_family_ai_ask(

@@ -430,3 +430,60 @@ def test_live_sync_append_inplace_persist_and_admin_endpoint(
     )
     c2 = TestClient(app2)
     assert c2.get("/api/v1/bootstrap").json()["date_max"] == "2027-01-04"
+
+
+def test_family_daily_review_endpoint_and_index_parser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    npz_path = _make_panel_file(tmp_path, seed=55, n_stocks=30)
+    monkeypatch.setenv(
+        "ALPHAFORGE_BOOTSTRAP_USERS",
+        json.dumps([{"username": "u1", "name": "家人", "password": "pass1234", "role": "member", "daily_limit": 20}]),
+    )
+
+    def _fake_indices(_url: str, _timeout: float) -> str:
+        def _row(code: str, name: str, close: str, chg: str, pct: str) -> str:
+            f = [""] * 40
+            f[1] = name
+            f[2] = code[2:]
+            f[3] = close
+            f[30] = "20261229150000"
+            f[31] = chg
+            f[32] = pct
+            f[37] = "50000000"
+            return f'v_{code}="' + "~".join(f) + '";'
+
+        return "\n".join([
+            _row("sh000001", "上证指数", "3562.50", "8.83", "0.25"),
+            _row("sz399001", "深证成指", "10317.81", "42.93", "0.42"),
+            _row("sz399006", "创业板指", "2199.48", "5.08", "0.23"),
+            _row("sh000300", "沪深300", "3912.01", "12.05", "0.31"),
+        ])
+
+    app = create_app(
+        data_path=str(npz_path),
+        data_dir=str(tmp_path / "review_dir"),
+        api_token="",
+        app_mode="family",
+        require_login=True,
+        auto_sync=False,
+        index_fetcher=_fake_indices,
+        session_secret="review-test-secret-key-32-characters",
+    )
+    client = TestClient(app)
+
+    # Blocked before login under require_login=True
+    assert client.get("/api/v1/family/daily-review").status_code == 401
+
+    assert client.post("/api/v1/auth/login", json={"username": "u1", "password": "pass1234"}).status_code == 200
+    res = client.get("/api/v1/family/daily-review")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["mood_code"] in ("hot", "warm", "neutral", "cool", "cold")
+    assert len(body["bullets"]) >= 2
+    assert body["family_tip"]
+    assert body["breadth"]["active_count"] > 0
+    assert len(body["indices"]) == 4
+    assert body["indices"][0]["name"] == "上证指数"
+    assert len(body["top_sectors"]) >= 1
+    assert len(body["bottom_sectors"]) >= 1

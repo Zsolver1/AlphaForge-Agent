@@ -1711,3 +1711,206 @@ def build_family_steady_picks(
             "items": chosen,
         }
     )
+
+
+def build_family_daily_review(
+    panel: MarketPanel,
+    *,
+    as_of_date: str,
+    indices: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Build a plain-Chinese, all-market previous-trading-day A-share review for family investors."""
+    d_idx = panel.date_index(as_of_date)
+    date_str = str(panel.dates[d_idx])
+    date_fmt = fmt_date(date_str)
+    n = panel.n_stocks
+
+    pct = np.asarray(panel.fields["pct_chg"][d_idx, :], dtype=np.float64)
+    amt_k = np.asarray(panel.fields["amount"][d_idx, :], dtype=np.float64)  # 千元
+    mv_wan = np.asarray(panel.fields["total_mv"][d_idx, :], dtype=np.float64)  # 万元
+    is_susp = np.asarray(panel.is_suspended[d_idx, :], dtype=bool)
+    is_lu = np.asarray(panel.is_limit_up[d_idx, :], dtype=bool)
+    is_ld = np.asarray(panel.is_limit_down[d_idx, :], dtype=bool)
+
+    active = (~is_susp) & np.isfinite(pct)
+    active_pct = pct[active]
+    active_cnt = int(active_pct.size)
+
+    advancers = int(np.sum(active_pct > 0.005))
+    decliners = int(np.sum(active_pct < -0.005))
+    unchanged = max(0, active_cnt - advancers - decliners)
+    up_ratio = (advancers / active_cnt * 100.0) if active_cnt > 0 else 50.0
+    down_ratio = (decliners / active_cnt * 100.0) if active_cnt > 0 else 50.0
+    flat_ratio = max(0.0, 100.0 - up_ratio - down_ratio)
+
+    median_pct = float(np.median(active_pct)) if active_cnt > 0 else 0.0
+    mean_pct = float(np.mean(active_pct)) if active_cnt > 0 else 0.0
+    limit_up_cnt = int(np.sum(is_lu & (~is_susp)))
+    limit_down_cnt = int(np.sum(is_ld & (~is_susp)))
+
+    # Market total turnover (千元 -> 亿元, / 1e5)
+    valid_amt = amt_k[np.isfinite(amt_k) & (amt_k > 0)]
+    total_amt_yi = float(np.sum(valid_amt) / 1e5) if valid_amt.size > 0 else None
+    prev_amt_yi: Optional[float] = None
+    amt_delta_pct: Optional[float] = None
+    if d_idx > 0 and total_amt_yi is not None and total_amt_yi > 0:
+        prev_amt = np.asarray(panel.fields["amount"][d_idx - 1, :], dtype=np.float64)
+        pv = prev_amt[np.isfinite(prev_amt) & (prev_amt > 0)]
+        if pv.size > 0:
+            prev_amt_yi = float(np.sum(pv) / 1e5)
+            if prev_amt_yi > 1.0:
+                amt_delta_pct = (total_amt_yi / prev_amt_yi - 1.0) * 100.0
+
+    if total_amt_yi is None:
+        amt_text = "--"
+    elif total_amt_yi >= 10000.0:
+        amt_text = f"{total_amt_yi / 10000.0:.2f} 万亿"
+    else:
+        amt_text = f"{total_amt_yi:.0f} 亿"
+
+    if amt_delta_pct is None:
+        vol_trend_label = "量能平稳"
+    elif amt_delta_pct >= 12.0:
+        vol_trend_label = f"明显放量 ({amt_delta_pct:+.1f}%)"
+    elif amt_delta_pct >= 3.0:
+        vol_trend_label = f"温和放量 ({amt_delta_pct:+.1f}%)"
+    elif amt_delta_pct <= -12.0:
+        vol_trend_label = f"明显缩量 ({amt_delta_pct:+.1f}%)"
+    elif amt_delta_pct <= -3.0:
+        vol_trend_label = f"小幅缩量 ({amt_delta_pct:+.1f}%)"
+    else:
+        vol_trend_label = f"与前日持平 ({amt_delta_pct:+.1f}%)"
+
+    # Large-cap (>= 500亿) vs Small-cap (< 100亿) style contrast
+    mv_yi = mv_wan / 1e4
+    large_mask = active & np.isfinite(mv_yi) & (mv_yi >= 500.0)
+    small_mask = active & np.isfinite(mv_yi) & (mv_yi > 0) & (mv_yi < 100.0)
+    large_med = float(np.median(pct[large_mask])) if int(np.sum(large_mask)) >= 5 else None
+    small_med = float(np.median(pct[small_mask])) if int(np.sum(small_mask)) >= 5 else None
+    if large_med is not None and small_med is not None:
+        diff_ls = large_med - small_med
+        if diff_ls >= 0.45:
+            style_summary = f"大盘蓝筹偏强（大盘中位 {large_med:+.2f}% vs 中小盘 {small_med:+.2f}%），权重股护盘明显。"
+        elif diff_ls <= -0.45:
+            style_summary = f"中小盘更活跃（中小盘中位 {small_med:+.2f}% vs 大盘 {large_med:+.2f}%），个股赚钱效应偏向中小市值。"
+        else:
+            style_summary = f"大小盘走势同步（大盘中位 {large_med:+.2f}%，中小盘 {small_med:+.2f}%），整体节奏较均衡。"
+    else:
+        style_summary = f"全市场个股涨跌幅中位数为 {median_pct:+.2f}%。"
+
+    # Sector (industry) leaderboard — filter out tiny/blank buckets when enough real sectors exist
+    ind_buckets: Dict[str, List[int]] = {}
+    for i in range(n):
+        if not active[i]:
+            continue
+        ind = str(panel.industries[i] or "").strip()
+        if not ind or ind in ("未知", "其他", "综合", "--", "nan", "None"):
+            continue
+        ind_buckets.setdefault(ind, []).append(i)
+
+    min_bucket = 3 if len(ind_buckets) >= 10 else 1
+    sector_rows: List[Dict[str, Any]] = []
+    for ind, idxs in ind_buckets.items():
+        if len(idxs) < min_bucket:
+            continue
+        arr = np.array([pct[i] for i in idxs], dtype=np.float64)
+        med = float(np.median(arr))
+        up_c = int(np.sum(arr > 0.005))
+        # Leader stock inside this sector
+        best_i = max(idxs, key=lambda idx: float(pct[idx]))
+        sector_rows.append(
+            {
+                "industry": ind,
+                "median_pct": round(med, 2),
+                "up_count": up_c,
+                "total_count": len(idxs),
+                "up_ratio": round(up_c / len(idxs) * 100.0, 1),
+                "leader_code": str(panel.symbols[best_i]),
+                "leader_name": str(panel.names[best_i]),
+                "leader_pct": round(float(pct[best_i]), 2),
+            }
+        )
+    sector_rows.sort(key=lambda r: r["median_pct"], reverse=True)
+    top_sectors = sector_rows[:5]
+    bottom_sectors = list(reversed(sector_rows[-5:])) if len(sector_rows) > 5 else list(reversed(sector_rows))
+
+    # Plain-Chinese market mood classification & family advice
+    if up_ratio >= 72.0 and median_pct >= 0.8:
+        mood_code, mood_label = "hot", "普涨活跃"
+        headline = f"全市场 {advancers} 只上涨（占比 {up_ratio:.0f}%），赚钱效应较强，情绪明显回暖。"
+        family_tip = "市场普涨时容易心热追高，稳健家庭资金记住「买跌不买涨」，已有盈利仓位可从容观察。"
+    elif up_ratio >= 56.0 and median_pct >= 0.15:
+        mood_code, mood_label = "warm", "偏暖修复"
+        headline = f"多数个股收红（上涨 {advancers} 家 vs 下跌 {decliners} 家），整体走势偏暖温和。"
+        family_tip = "温和回暖行情适合对照「查股体检」挑估值合理、位置不高的稳健标的，忌盲目追涨热点。"
+    elif up_ratio <= 28.0 and median_pct <= -0.8:
+        mood_code, mood_label = "cold", "普跌降温"
+        headline = f"全市场 {decliners} 只下跌（占比 {down_ratio:.0f}%），市场情绪偏冷，注意控制回撤。"
+        family_tip = "普跌日切忌急着抄底接飞刀，先管住手多看少动，等走势企稳、红灯减少再做打算。"
+    elif up_ratio <= 44.0 and median_pct <= -0.15:
+        mood_code, mood_label = "cool", "偏弱回调"
+        headline = f"跌多涨少（下跌 {decliners} 家 vs 上涨 {advancers} 家），盘面偏弱整理。"
+        family_tip = "弱势震荡期优先防守，避开高估值和高换手题材股，控制好单只股票的仓位比例。"
+    else:
+        mood_code, mood_label = "neutral", "震荡分化"
+        headline = f"涨跌大致各半（涨 {advancers} 家 / 跌 {decliners} 家），属于典型板块轮动震荡市。"
+        family_tip = "分化行情最怕来回追热点两头挨打，拿稳基本面扎实的低波标的，少做频繁买卖。"
+
+    top_names = "、".join(s["industry"] for s in top_sectors[:3])
+    bot_names = "、".join(s["industry"] for s in bottom_sectors[:3])
+    bullets = [
+        f"涨跌体感：全市场有效交易 {active_cnt} 只，上涨 {advancers} 只、下跌 {decliners} 只，中位涨跌 {median_pct:+.2f}%（涨停 {limit_up_cnt} 家 / 跌停 {limit_down_cnt} 家）。",
+        f"资金与风格：两市估算总成交 {amt_text}，{vol_trend_label}；{style_summary}",
+    ]
+    if top_names and bot_names:
+        bullets.append(f"板块冷暖：领涨集中在「{top_names}」；相对偏弱的是「{bot_names}」。")
+
+    # Only show live benchmark indices if their trade_date matches the panel OR they are fresh
+    clean_indices: List[Dict[str, Any]] = []
+    indices_date_fmt = ""
+    if indices:
+        idx_dates = [str(x.get("trade_date") or "") for x in indices if x.get("trade_date")]
+        idx_dt = idx_dates[0] if idx_dates else ""
+        if not idx_dt or idx_dt == date_str or d_idx == panel.n_days - 1:
+            clean_indices = indices
+            indices_date_fmt = fmt_date(idx_dt) if idx_dt else date_fmt
+
+    return sanitize_json(
+        {
+            "as_of_date": date_str,
+            "as_of_formatted": date_fmt,
+            "mood_code": mood_code,
+            "mood_label": mood_label,
+            "headline": headline,
+            "family_tip": family_tip,
+            "bullets": bullets,
+            "indices": clean_indices,
+            "indices_date_formatted": indices_date_fmt,
+            "breadth": {
+                "active_count": active_cnt,
+                "advancers": advancers,
+                "decliners": decliners,
+                "unchanged": unchanged,
+                "up_ratio": round(up_ratio, 1),
+                "down_ratio": round(down_ratio, 1),
+                "flat_ratio": round(flat_ratio, 1),
+                "median_pct": round(median_pct, 2),
+                "mean_pct": round(mean_pct, 2),
+                "limit_up": limit_up_cnt,
+                "limit_down": limit_down_cnt,
+            },
+            "turnover": {
+                "total_amount_yi": round(total_amt_yi, 1) if total_amt_yi is not None else None,
+                "amount_text": amt_text,
+                "delta_pct": round(amt_delta_pct, 1) if amt_delta_pct is not None else None,
+                "trend_label": vol_trend_label,
+            },
+            "style": {
+                "large_cap_median_pct": round(large_med, 2) if large_med is not None else None,
+                "small_cap_median_pct": round(small_med, 2) if small_med is not None else None,
+                "summary": style_summary,
+            },
+            "top_sectors": top_sectors,
+            "bottom_sectors": bottom_sectors,
+        }
+    )

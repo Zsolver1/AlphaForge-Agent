@@ -15,6 +15,7 @@
     style: "defensive_value",
     watchlist: [],
     lastDetail: null,
+    lastReview: null,
     chart: null,
     chartRo: null,
     fontLarge: localStorage.getItem("af_family_large_font") === "1",
@@ -106,6 +107,7 @@
     $$(".m-tab").forEach((t) => t.classList.toggle("active", t.id === `tab-${tabName}`));
     $$(".bnav-btn").forEach((b) => b.classList.toggle("active", b.dataset.mtab === tabName));
     window.scrollTo({ top: 0, behavior: "instant" });
+    if (tabName === "review") loadDailyReview();
     if (tabName === "picks") loadPicks();
     if (tabName === "watchlist") renderWatchlistTab();
   }
@@ -456,6 +458,14 @@
     $("#f-name").textContent = q.name;
     $("#f-code").textContent = `${q.ts_code} · 截至 ${q.as_of_formatted} 收盘`;
     $("#f-industry").textContent = q.industry;
+    const aiHint = $("#f-ai-target-hint");
+    if (aiHint) {
+      aiHint.textContent = `📌 当前提问针对上方搜索/查看的股票：${q.name}（${q.ts_code}）`;
+    }
+    const aiInput = $("#f-ai-input");
+    if (aiInput) {
+      aiInput.placeholder = `直接针对「${q.name}」提问，如：现在能买吗？`;
+    }
     syncStarButton();
 
     const cls = pctCls(q.pct_chg);
@@ -610,6 +620,123 @@
       replyBox.textContent = err.message;
     } finally {
       btn.disabled = false;
+    }
+  }
+
+  /* ---------------- Tab: Daily Market Review ---------------- */
+  async function loadDailyReview() {
+    if (!state.asOf) return;
+    try {
+      const d = await api(`/api/v1/family/daily-review?as_of=${encodeURIComponent(state.asOf)}`);
+      state.lastReview = d;
+      $("#rev-date-sub").textContent = `${d.as_of_formatted} 收盘大盘回顾 · 共统计 ${d.breadth.active_count} 只 A 股`;
+
+      const moodBadge = $("#rev-mood-badge");
+      moodBadge.textContent = d.mood_label;
+      const moodCls =
+        d.mood_code === "hot" || d.mood_code === "warm"
+          ? "badge-up"
+          : d.mood_code === "cold" || d.mood_code === "cool"
+            ? "badge-down"
+            : "badge-warn";
+      moodBadge.className = `badge ${moodCls}`;
+
+      const hl = $("#rev-headline");
+      hl.textContent = d.headline;
+      hl.className = `verdict-banner ${
+        d.mood_code === "hot" || d.mood_code === "warm"
+          ? "good"
+          : d.mood_code === "cold" || d.mood_code === "cool"
+            ? "bad"
+            : "warn"
+      }`;
+
+      const idxWrap = $("#rev-indices");
+      const idxs = d.indices || [];
+      if (idxs.length) {
+        idxWrap.classList.remove("hidden");
+        idxWrap.innerHTML = idxs
+          .map(
+            (x) => `
+            <div class="idx-tile">
+              <div class="idx-name">${esc(x.name)}</div>
+              <div class="idx-val ${pctCls(x.pct_chg)}">${fmtNum(x.close)}</div>
+              <div class="idx-chg ${pctCls(x.pct_chg)}">${x.change !== null && x.change !== undefined ? (x.change >= 0 ? "+" : "") + fmtNum(x.change) : ""} (${fmtPct(x.pct_chg)})</div>
+            </div>
+          `
+          )
+          .join("");
+      } else {
+        idxWrap.classList.add("hidden");
+        idxWrap.innerHTML = "";
+      }
+
+      const b = d.breadth;
+      $("#rev-up-lbl").textContent = `🔴 涨 ${b.advancers} 家 (${b.up_ratio}%)`;
+      $("#rev-flat-lbl").textContent = `平 ${b.unchanged}`;
+      $("#rev-down-lbl").textContent = `🟢 跌 ${b.decliners} 家 (${b.down_ratio}%)`;
+      $("#rev-bar-up").style.width = `${b.up_ratio}%`;
+      $("#rev-bar-flat").style.width = `${b.flat_ratio}%`;
+      $("#rev-bar-down").style.width = `${b.down_ratio}%`;
+
+      const medEl = $("#rev-median");
+      medEl.textContent = fmtPct(b.median_pct);
+      medEl.className = pctCls(b.median_pct);
+      $("#rev-limits").textContent = `${b.limit_up} / ${b.limit_down}`;
+      $("#rev-amount").textContent = d.turnover.amount_text || "--";
+      $("#rev-vol-trend").textContent = d.turnover.trend_label || "--";
+
+      $("#rev-bullets").innerHTML = (d.bullets || []).map((t) => `<li>${esc(t)}</li>`).join("");
+      $("#rev-tip").textContent = `💡 稳健提醒：${d.family_tip || ""}`;
+
+      const renderSectors = (sel, rows) => {
+        const el = $(sel);
+        if (!rows || !rows.length) {
+          el.innerHTML = `<div class="card-desc">暂无板块数据</div>`;
+          return;
+        }
+        el.innerHTML = rows
+          .map(
+            (s) => `
+            <div class="sector-row">
+              <div>
+                <div class="sector-name">${esc(s.industry)}</div>
+                <div class="sector-sub">${s.up_count}/${s.total_count} 只上涨 · 领涨：${esc(s.leader_name)}</div>
+              </div>
+              <div class="sector-right">
+                <button class="leader-btn" data-leader="${esc(s.leader_code)}">看龙头</button>
+                <div class="sector-pct ${pctCls(s.median_pct)}">${fmtPct(s.median_pct)}</div>
+              </div>
+            </div>
+          `
+          )
+          .join("");
+        el.querySelectorAll("[data-leader]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            selectStock(btn.dataset.leader);
+            switchTab("check");
+          });
+        });
+      };
+      renderSectors("#rev-top-sectors", d.top_sectors);
+      renderSectors("#rev-bottom-sectors", d.bottom_sectors);
+    } catch (err) {
+      $("#rev-headline").textContent = `大盘回顾加载失败：${err.message}`;
+    }
+  }
+
+  async function copyDailyReview() {
+    const d = state.lastReview;
+    if (!d) return;
+    const idxLine = (d.indices || []).length
+      ? (d.indices || []).map((x) => `${x.name} ${fmtNum(x.close)}(${fmtPct(x.pct_chg)})`).join(" | ") + "\n"
+      : "";
+    const txt = `【家享诊股 · A股每日回顾 (${d.as_of_formatted})】\n市场定调：${d.mood_label}\n${d.headline}\n${idxLine}\n${(d.bullets || []).map((t) => "• " + t).join("\n")}\n\n💡 ${d.family_tip}`;
+    try {
+      await navigator.clipboard.writeText(txt);
+      toast("已复制大盘回顾，可直接发微信");
+    } catch {
+      toast("浏览器未授权剪贴板，请手动长按复制");
     }
   }
 
@@ -835,6 +962,7 @@
       }
     });
     $("#btn-copy-summary").addEventListener("click", copyWechatSummary);
+    $("#btn-copy-review").addEventListener("click", copyDailyReview);
 
     $$("#f-ai-prompts .prompt-chip").forEach((b) => {
       b.addEventListener("click", () => askFamilyAI(b.dataset.q));

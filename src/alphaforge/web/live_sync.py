@@ -433,3 +433,65 @@ def should_auto_sync_now(
     if last_attempt_ts > 0 and (now_ts - last_attempt_ts) < cooldown_sec:
         return False
     return True
+
+
+MAJOR_INDEX_SPECS: Tuple[Tuple[str, str], ...] = (
+    ("sh000001", "上证指数"),
+    ("sz399001", "深证成指"),
+    ("sz399006", "创业板指"),
+    ("sh000300", "沪深300"),
+)
+
+
+def parse_major_indices(raw_text: str) -> List[Dict[str, Any]]:
+    """Parse Tencent `qt.gtimg.cn` response for major A-share benchmark indices."""
+    by_code: Dict[str, Dict[str, Any]] = {}
+    for line in (raw_text or "").splitlines():
+        line = line.strip()
+        if not line or '="' not in line or "~" not in line:
+            continue
+        lhs, rhs = line.split('="', 1)
+        var_code = lhs.split("v_", 1)[-1].strip().lower()
+        parts = rhs.rsplit('"', 1)[0].split("~")
+        if len(parts) < 38:
+            continue
+        close_v = _safe_float(parts[3])
+        if not np.isfinite(close_v) or close_v <= 0:
+            continue
+        chg_v = _safe_float(parts[31])
+        pct_v = _safe_float(parts[32])
+        amt_wan = _safe_float(parts[37])
+        dt_raw = (parts[30] or "").strip()
+        trade_date = dt_raw[:8] if len(dt_raw) >= 8 and dt_raw[:8].isdigit() else ""
+        by_code[var_code] = {
+            "code": var_code,
+            "name": (parts[1] or "").strip(),
+            "close": round(float(close_v), 2),
+            "change": round(float(chg_v), 2) if np.isfinite(chg_v) else None,
+            "pct_chg": round(float(pct_v), 2) if np.isfinite(pct_v) else None,
+            "amount_yi": round(float(amt_wan) / 1e4, 1) if np.isfinite(amt_wan) else None,
+            "trade_date": trade_date,
+        }
+
+    ordered: List[Dict[str, Any]] = []
+    for code, fallback_name in MAJOR_INDEX_SPECS:
+        item = by_code.get(code)
+        if item:
+            if not item["name"]:
+                item["name"] = fallback_name
+            ordered.append(item)
+    return ordered
+
+
+def fetch_major_indices(
+    *,
+    timeout: float = 5.0,
+    fetcher: Optional[Callable[[str, float], str]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch major A-share indices (SH/SZ/CYB/HS300) cleanly with silent empty fallback."""
+    url = TENCENT_URL_PREFIX + ",".join(c for c, _ in MAJOR_INDEX_SPECS)
+    fn = fetcher or _default_direct_fetch
+    try:
+        return parse_major_indices(fn(url, timeout))
+    except Exception:
+        return []
