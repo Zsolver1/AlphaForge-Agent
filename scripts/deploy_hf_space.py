@@ -13,9 +13,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -58,23 +58,37 @@ def _read_dotenv(path: Path) -> Dict[str, str]:
     return out
 
 
+def _validate_hf_token(raw: str) -> str:
+    tok = (raw or "").strip().strip('"').strip("'")
+    if "\x16" in tok:
+        raise SystemExit(
+            "检测到无效控制字符（Ctrl+V 粘贴异常）。请直接重新粘贴 hf_ 开头的完整令牌，或先运行：$env:HF_TOKEN='hf_你的令牌'"
+        )
+    if not re.fullmatch(r"hf_[A-Za-z0-9]{16,}", tok):
+        raise SystemExit(
+            "令牌格式不正确：请粘贴以 hf_ 开头的 Hugging Face Access Token（注意不要粘贴账号密码或多余文字）。"
+        )
+    return tok
+
+
 def _resolve_hf_token(explicit: Optional[str]) -> str:
     if explicit and explicit.strip():
-        return explicit.strip()
+        return _validate_hf_token(explicit)
     for env_key in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
         val = os.getenv(env_key, "").strip()
         if val:
-            return val
+            return _validate_hf_token(val)
     cache_file = Path.home() / ".cache" / "huggingface" / "token"
     if cache_file.is_file():
         cached = cache_file.read_text(encoding="utf-8").strip()
         if cached:
-            return cached
+            return _validate_hf_token(cached)
     print("请在 https://huggingface.co/settings/tokens 创建一个带 Write 权限的 Access Token（hf_...）。")
-    token = getpass.getpass("粘贴你的 Hugging Face Write Token（输入不回显）: ").strip()
+    # Use input() rather than getpass() so Windows PowerShell 5.1 supports Ctrl+V cleanly
+    token = input("粘贴你的 Hugging Face Write Token（支持 Ctrl+V 或右键粘贴）并回车: ").strip()
     if not token:
         raise SystemExit("未提供 Hugging Face Token，已取消部署。")
-    return token
+    return _validate_hf_token(token)
 
 
 def _stage_clean_bundle(stage_dir: Path, data_mode: str) -> None:
@@ -93,27 +107,23 @@ def _stage_clean_bundle(stage_dir: Path, data_mode: str) -> None:
 
     shutil.copytree(REPO_ROOT / "data" / "demo", stage_dir / "data" / "demo", ignore=ignore_junk)
 
-    if data_mode == "top500":
-        npz = REPO_ROOT / "data" / "processed" / "ashare_top500.npz"
-        if npz.is_file():
-            dst = stage_dir / "data" / "processed" / "ashare_top500.npz"
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(npz, dst)
-            print(f"[数据] 已打包真实 500 只 A 股盘面 ({npz.stat().st_size / 1048576:.1f} MB)")
-        else:
-            print("[数据] 未找到 data/processed/ashare_top500.npz，将使用内置演示数据。")
-    elif data_mode == "compact":
-        cdir = REPO_ROOT / "data" / "processed" / "ashare_all_compact"
-        if cdir.is_dir() and (cdir / "meta.json").is_file():
-            shutil.copytree(cdir, stage_dir / "data" / "processed" / "ashare_all_compact", ignore=ignore_junk)
-            print("[数据] 已打包全市场紧凑 mmap 盘面 (ashare_all_compact)")
-        else:
-            print("[数据] 未找到 ashare_all_compact，回退检查 ashare_top500.npz。")
-            npz = REPO_ROOT / "data" / "processed" / "ashare_top500.npz"
-            if npz.is_file():
-                dst = stage_dir / "data" / "processed" / "ashare_top500.npz"
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(npz, dst)
+    cdir = REPO_ROOT / "data" / "processed" / "ashare_all_compact"
+    npz = REPO_ROOT / "data" / "processed" / "ashare_top500.npz"
+
+    if data_mode in ("auto", "compact") and cdir.is_dir() and (cdir / "meta.json").is_file():
+        dst_dir = stage_dir / "data" / "processed" / "ashare_all_compact"
+        shutil.copytree(cdir, dst_dir, ignore=ignore_junk)
+        total_mb = sum(p.stat().st_size for p in dst_dir.rglob("*") if p.is_file()) / 1048576
+        meta = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+        n_stk = len(meta.get("symbols") or meta.get("ts_codes") or [])
+        print(f"[数据] 已打包全市场 {n_stk} 只真实 A 股紧凑盘面 (ashare_all_compact, {total_mb:.1f} MB)")
+    elif data_mode in ("auto", "compact", "top500") and npz.is_file():
+        dst = stage_dir / "data" / "processed" / "ashare_top500.npz"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(npz, dst)
+        print(f"[数据] 已打包真实 500 只 A 股盘面 ({npz.stat().st_size / 1048576:.1f} MB)")
+    elif data_mode != "demo":
+        print("[数据] 未找到本地真实盘面，将使用内置演示数据。")
 
     # Final safety guard: make sure no .env or .db ever sneaked into staging
     for p in stage_dir.rglob("*"):
@@ -125,7 +135,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Safely deploy AlphaForge Family Edition to Hugging Face Spaces.")
     parser.add_argument("--space-name", default="alphaforge-family", help="Target Space name (default: alphaforge-family)")
     parser.add_argument("--owner", default="", help="HF username/org (defaults to token owner)")
-    parser.add_argument("--data", choices=["top500", "compact", "demo"], default="top500", help="Market data to bundle")
+    parser.add_argument(
+        "--data",
+        choices=["auto", "compact", "top500", "demo"],
+        default="auto",
+        help="Market data to bundle (default: auto = all 5,500+ A-shares if exported, else top500)",
+    )
     parser.add_argument("--private", action="store_true", help="Make Space private (requires HF login for visitors)")
     parser.add_argument("--token", default="", help="Optional HF Write token (prefer HF_TOKEN env or prompt)")
     parser.add_argument("--user-db", default=str(REPO_ROOT / "runs" / "cockpit_user.db"), help="Local SQLite user store")
