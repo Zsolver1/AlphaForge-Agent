@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 import uvicorn
 
@@ -13,7 +14,24 @@ from alphaforge.web.server import create_app
 LOCAL_BIND_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
+def _load_dotenv() -> None:
+    """Load optional repo-root .env into process env without overriding explicit shell vars."""
+    env_path = Path(__file__).resolve().parents[3] / ".env"
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
 def main() -> None:
+    _load_dotenv()
     parser = argparse.ArgumentParser(description="Launch AlphaForge-Agent modern FastAPI Web App.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")

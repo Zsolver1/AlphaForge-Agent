@@ -17,6 +17,7 @@ data/raw/
 data/processed/*.parquet
 data/processed/*.npz
 data/processed/*.bin
+data/processed/*_compact/
 runs/
 checkpoints/
 logs/

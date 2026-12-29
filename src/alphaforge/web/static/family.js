@@ -544,7 +544,7 @@
           as_of_date: state.asOf,
         }),
       });
-      replyBox.textContent = res.answer;
+      replyBox.innerHTML = esc(res.answer).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
       $("#f-ai-input").value = "";
       if (state.auth && state.auth.user) {
         state.auth.user.ai_used_today = res.used_today;

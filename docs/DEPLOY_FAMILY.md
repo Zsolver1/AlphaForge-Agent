@@ -19,7 +19,7 @@ alphaforge user add baba --name 爸爸 --password 家人密码 --role member --d
 # 2) 配置 DeepSeek API（仅保存在当前终端或平台 Secrets，绝不写入 Git）
 $env:DEEPSEEK_API_KEY = "sk-你的DeepSeek密钥"
 $env:DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
-$env:DEEPSEEK_MODEL = "deepseek-chat"
+$env:DEEPSEEK_MODEL = "deepseek-flash"
 $env:ALPHAFORGE_GLOBAL_DAILY_AI_LIMIT = "100"
 
 # 3) 启动服务：访问 http://127.0.0.1:8000/family 体验手机版（或 --mode family 让 / 直接展示手机版）

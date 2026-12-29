@@ -223,13 +223,13 @@ def _resolve_server_deepseek_config() -> Optional[Dict[str, str]]:
             "provider": "DeepSeek",
             "api_key": ds_key,
             "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").strip(),
-            "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip(),
+            "model": os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip(),
             "api_mode": os.getenv("DEEPSEEK_API_MODE", "chat").strip(),
         }
     oa_key = os.getenv("OPENAI_API_KEY", "").strip()
     if oa_key:
         base = os.getenv("OPENAI_BASE_URL", "https://api.deepseek.com/v1").strip()
-        model = os.getenv("ALPHAFORGE_MODEL", "deepseek-chat").strip()
+        model = os.getenv("ALPHAFORGE_MODEL", "deepseek-flash").strip()
         provider = "DeepSeek" if "deepseek" in base.lower() or "deepseek" in model.lower() else "云端大模型"
         return {
             "provider": provider,
