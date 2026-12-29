@@ -191,7 +191,10 @@ def test_family_auth_deepseek_quota_cooldown_refund_and_isolation(
 
     assert client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "能买吗"}).status_code == 401
     assert client.post("/api/v1/family/watchlist/toggle", json={"ts_code": code0}).status_code == 401
-    assert client.post("/api/v1/backtests", json={"expression": "rank(-returns)"}).status_code == 403
+    # Pro routes and OpenAPI docs are NOT registered at all in family mode -> 404!
+    assert client.post("/api/v1/backtests", json={"expression": "rank(-returns)"}).status_code == 404
+    assert client.get("/docs").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
     assert client.get("/api/v1/admin/users").status_code == 401
 
     # 3. Mama logs in -> receives HttpOnly session cookie, can use server-funded DeepSeek up to 2/day
@@ -501,3 +504,77 @@ def test_family_daily_review_endpoint_and_index_parser(
     assert body["indices"][0]["name"] == "上证指数"
     assert len(body["top_sectors"]) >= 1
     assert len(body["bottom_sectors"]) >= 1
+
+
+def test_security_lockout_session_invalidation_hidden_docs_and_healthz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    npz_path = _make_panel_file(tmp_path, seed=61)
+    monkeypatch.setenv(
+        "ALPHAFORGE_BOOTSTRAP_USERS",
+        json.dumps([
+            {"username": "admin", "name": "管理员", "password": "adminpass", "role": "admin", "daily_limit": 50},
+            {"username": "alice", "name": "家人", "password": "oldpass123", "role": "member", "daily_limit": 20},
+        ]),
+    )
+    app = create_app(
+        data_path=str(npz_path),
+        data_dir=str(tmp_path / "sec_dir"),
+        api_token="",
+        app_mode="family",
+        require_login=True,
+        auto_sync=False,
+        session_secret="sec-hardening-test-secret-key-32-chars",
+    )
+    c_alice = TestClient(app)
+    c_admin = TestClient(app)
+
+    # 1. Health endpoints stay reachable without login and leak zero paths/secrets
+    hz = c_alice.get("/healthz")
+    assert hz.status_code == 200 and hz.json() == {"status": "ok"}
+    rz = c_alice.get("/readyz")
+    assert rz.status_code == 200
+    assert rz.json()["status"] == "ready"
+    assert "data_path" not in rz.json()
+
+    # 2. Docs are completely hidden in family mode (404 even before login); /api/v1/* returns 401 before login
+    for hidden_doc in ("/docs", "/redoc", "/openapi.json"):
+        assert c_alice.get(hidden_doc).status_code == 404
+
+    # 3. Alice logs in cleanly -> old session cookie is active, and Pro routes are STILL 404 (not registered!)
+    assert c_alice.post("/api/v1/auth/login", json={"username": "alice", "password": "oldpass123"}).status_code == 200
+    assert c_alice.get("/api/v1/auth/me").json()["authenticated"] is True
+    for hidden_pro in ("/api/v1/factors", "/api/v1/market/overview", "/api/v1/skills"):
+        assert c_alice.get(hidden_pro).status_code == 404
+    # Input > 240 chars rejected cleanly by Pydantic
+    r_long = c_alice.post("/api/v1/family/ai/ask", json={"ts_code": "000001.SZ", "question": "问" * 245})
+    assert r_long.status_code == 422
+
+    # Bootstrap hides server filesystem path and exposes staleness fields
+    boot = c_alice.get("/api/v1/bootstrap").json()
+    assert boot["data_path"] == ""
+    assert "is_stale" in boot and "expected_trade_date" in boot
+
+    # 4. Admin logs in, checks storage status, and changes Alice's password -> Alice's OLD cookie dies immediately!
+    assert c_admin.post("/api/v1/auth/login", json={"username": "admin", "password": "adminpass"}).status_code == 200
+    adm_info = c_admin.get("/api/v1/admin/users").json()
+    assert "storage_persistent" in adm_info and adm_info["storage_label"]
+    assert c_admin.patch("/api/v1/admin/users/alice", json={"password": "newpass456"}).status_code == 200
+
+    # Alice's pre-reset Cookie MUST now be invalidated immediately!
+    assert c_alice.get("/api/v1/auth/me").json()["authenticated"] is False
+    assert c_alice.get("/api/v1/bootstrap").status_code == 401
+
+    # 5. 5 consecutive wrong password attempts lock Alice out (HTTP 429) even with the correct password!
+    c_attacker = TestClient(app)
+    for i in range(4):
+        r = c_attacker.post("/api/v1/auth/login", json={"username": "alice", "password": f"bad{i}"})
+        assert r.status_code == 401
+    r5 = c_attacker.post("/api/v1/auth/login", json={"username": "alice", "password": "bad4"})
+    assert r5.status_code == 429
+    # Even the valid password is blocked during lockout!
+    assert c_attacker.post("/api/v1/auth/login", json={"username": "alice", "password": "newpass456"}).status_code == 429
+
+    # Admin resetting password clears lockout immediately so Alice can log in again!
+    assert c_admin.patch("/api/v1/admin/users/alice", json={"password": "freshpass789"}).status_code == 200
+    assert c_alice.post("/api/v1/auth/login", json={"username": "alice", "password": "freshpass789"}).status_code == 200

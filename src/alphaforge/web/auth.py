@@ -33,6 +33,14 @@ class QuotaExceededError(ValueError):
         self.retry_after = int(retry_after)
 
 
+class LoginLockedError(ValueError):
+    """Raised when repeated failed login attempts trigger a temporary lockout."""
+
+    def __init__(self, message: str, *, retry_after: int = 900) -> None:
+        super().__init__(message)
+        self.retry_after = int(retry_after)
+
+
 def today_cn() -> str:
     return datetime.now(CN_TZ).strftime("%Y-%m-%d")
 
@@ -57,10 +65,18 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
-def sign_session(username: str, role: str, secret: str, *, max_age_sec: int = 30 * 86400) -> str:
+def sign_session(
+    username: str,
+    role: str,
+    secret: str,
+    *,
+    session_version: int = 1,
+    max_age_sec: int = 30 * 86400,
+) -> str:
     payload = {
         "u": username,
         "r": role,
+        "v": int(session_version),
         "exp": int(time.time()) + int(max_age_sec),
     }
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
@@ -80,7 +96,11 @@ def verify_session(token: str, secret: str) -> Optional[Dict[str, Any]]:
         payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
-        return {"username": str(payload["u"]), "role": str(payload.get("r", "member"))}
+        return {
+            "username": str(payload["u"]),
+            "role": str(payload.get("r", "member")),
+            "session_version": int(payload.get("v", 1)),
+        }
     except Exception:
         return None
 
@@ -136,8 +156,22 @@ class AuthStore:
                         role TEXT NOT NULL DEFAULT 'member',
                         daily_ai_limit INTEGER NOT NULL DEFAULT 20,
                         enabled INTEGER NOT NULL DEFAULT 1,
+                        session_version INTEGER NOT NULL DEFAULT 1,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+                if "session_version" not in cols:
+                    conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS login_lockouts (
+                        lock_key TEXT PRIMARY KEY,
+                        fail_count INTEGER NOT NULL DEFAULT 0,
+                        locked_until REAL NOT NULL DEFAULT 0,
+                        updated_ts REAL NOT NULL DEFAULT 0
                     )
                     """
                 )
@@ -211,20 +245,33 @@ class AuthStore:
                         (uname, clean_name, pw_hash, clean_role, limit, 1 if enabled else 0, now, now),
                     )
                 else:
+                    pw_changed = False
                     if clean_hash:
                         pw_hash = clean_hash
+                        pw_changed = clean_hash != str(existing["password_hash"])
                     elif password:
                         pw_hash = hash_password(password)
+                        pw_changed = True
                     else:
                         pw_hash = str(existing["password_hash"])
+                    en_int = 1 if enabled else 0
+                    en_changed = en_int != int(existing["enabled"])
+                    cur_ver = int(existing["session_version"]) if "session_version" in existing.keys() else 1
+                    new_ver = cur_ver + 1 if (pw_changed or en_changed) else cur_ver
                     conn.execute(
                         """
                         UPDATE users
-                        SET display_name = ?, password_hash = ?, role = ?, daily_ai_limit = ?, enabled = ?, updated_at = ?
+                        SET display_name = ?, password_hash = ?, role = ?, daily_ai_limit = ?, enabled = ?,
+                            session_version = ?, updated_at = ?
                         WHERE username = ?
                         """,
-                        (clean_name, pw_hash, clean_role, limit, 1 if enabled else 0, now, uname),
+                        (clean_name, pw_hash, clean_role, limit, en_int, new_ver, now, uname),
                     )
+                    if pw_changed or en_changed:
+                        conn.execute(
+                            "DELETE FROM login_lockouts WHERE lock_key = ? OR lock_key LIKE ?",
+                            (f"u:{uname}", f"ip:%:{uname}"),
+                        )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -339,18 +386,101 @@ class AuthStore:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                cur = conn.execute("SELECT username FROM users WHERE username = ?", (uname,)).fetchone()
+                cur = conn.execute("SELECT username, session_version FROM users WHERE username = ?", (uname,)).fetchone()
                 if cur is None:
                     raise KeyError(f"未找到账号：{uname}")
+                new_ver = int(cur["session_version"] or 1) + 1
                 conn.execute(
-                    "UPDATE users SET enabled = ?, updated_at = ? WHERE username = ?",
-                    (1 if enabled else 0, now, uname),
+                    "UPDATE users SET enabled = ?, session_version = ?, updated_at = ? WHERE username = ?",
+                    (1 if enabled else 0, new_ver, now, uname),
+                )
+                conn.execute(
+                    "DELETE FROM login_lockouts WHERE lock_key = ? OR lock_key LIKE ?",
+                    (f"u:{uname}", f"ip:%:{uname}"),
                 )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
         return self.get_user_public(uname)  # type: ignore[return-value]
+
+    def check_login_locked(self, username: str, client_ip: str = "") -> None:
+        """Raise LoginLockedError if username or (ip, username) is currently locked."""
+        uname = (username or "").strip().lower()
+        ip = (client_ip or "").strip()[:64]
+        keys = [f"u:{uname}"] + ([f"ip:{ip}:{uname}"] if ip else [])
+        now_ts = time.time()
+        with closing(self._connect()) as conn:
+            for k in keys:
+                row = conn.execute("SELECT locked_until FROM login_lockouts WHERE lock_key = ?", (k,)).fetchone()
+                if row and float(row["locked_until"]) > now_ts:
+                    rem = max(1, int(float(row["locked_until"]) - now_ts + 0.99))
+                    mins = max(1, (rem + 59) // 60)
+                    raise LoginLockedError(
+                        f"连续密码错误次数过多，账号已临时锁定约 {mins} 分钟，请稍后再试或联系管理员重置。",
+                        retry_after=rem,
+                    )
+
+    def record_login_failure(
+        self,
+        username: str,
+        client_ip: str = "",
+        *,
+        max_attempts: int = 5,
+        lock_seconds: int = 900,
+    ) -> Tuple[int, int]:
+        """Increment consecutive failure counter; locks for `lock_seconds` on reaching `max_attempts`.
+
+        Returns `(fail_count, remaining_attempts)`.
+        """
+        uname = (username or "").strip().lower()
+        ip = (client_ip or "").strip()[:64]
+        keys = [f"u:{uname}"] + ([f"ip:{ip}:{uname}"] if ip else [])
+        now_ts = time.time()
+        worst_cnt = 0
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for k in keys:
+                    row = conn.execute(
+                        "SELECT fail_count, locked_until, updated_ts FROM login_lockouts WHERE lock_key = ?",
+                        (k,),
+                    ).fetchone()
+                    if row is None or (now_ts - float(row["updated_ts"])) > lock_seconds:
+                        cnt = 1
+                    else:
+                        cnt = int(row["fail_count"]) + 1
+                    locked_until = (now_ts + lock_seconds) if cnt >= max_attempts else 0.0
+                    conn.execute(
+                        """
+                        INSERT INTO login_lockouts (lock_key, fail_count, locked_until, updated_ts)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(lock_key) DO UPDATE SET
+                            fail_count = excluded.fail_count,
+                            locked_until = excluded.locked_until,
+                            updated_ts = excluded.updated_ts
+                        """,
+                        (k, cnt, locked_until, now_ts),
+                    )
+                    worst_cnt = max(worst_cnt, cnt)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return worst_cnt, max(0, max_attempts - worst_cnt)
+
+    def clear_login_failures(self, username: str, client_ip: str = "") -> None:
+        uname = (username or "").strip().lower()
+        ip = (client_ip or "").strip()[:64]
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM login_lockouts WHERE lock_key = ?", (f"u:{uname}",))
+                if ip:
+                    conn.execute("DELETE FROM login_lockouts WHERE lock_key = ?", (f"ip:{ip}:{uname}",))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
 
     def consume_ai_quota(
         self,
@@ -443,5 +573,6 @@ class AuthStore:
             "role": str(row["role"]),
             "daily_ai_limit": int(row["daily_ai_limit"]),
             "enabled": bool(int(row["enabled"]) == 1),
+            "session_version": int(row["session_version"]) if "session_version" in row.keys() else 1,
             "created_at": str(row["created_at"]),
         }

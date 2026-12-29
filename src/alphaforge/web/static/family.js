@@ -835,8 +835,10 @@
         const lastSyncLine = sync.last_sync_at
           ? `最近联网同步：${esc(sync.last_sync_at)}（${esc(sync.last_source || "腾讯行情")}，更新 ${sync.last_matched || 0} 只）`
           : "尚未在本次运行中触发联网同步（交易日 15:15 后或唤醒时将自动更新）";
+        const staleTag = res.is_stale ? ` <span class="up">（落后于 ${esc(res.expected_trade_date || "")}）</span>` : ` <span style="color:var(--down);">（已最新）</span>`;
+        const storeLine = res.storage_label ? `<br/><b>数据存储：</b>${esc(res.storage_label)}` : "";
         const errLine = sync.last_error ? `<br/><span class="up">上次异常：${esc(sync.last_error)}</span>` : "";
-        infoEl.innerHTML = `<b>当前盘面：</b>${esc(res.panel_date_max || "--")} · <b>${res.n_stocks || 0}</b> 只 A 股<br/>${lastSyncLine}${errLine}`;
+        infoEl.innerHTML = `<b>当前盘面：</b>${esc(res.panel_date_max || "--")}${staleTag} · <b>${res.n_stocks || 0}</b> 只 A 股${storeLine}<br/>${lastSyncLine}${errLine}`;
       }
       const users = res.users || [];
       box.innerHTML = users
@@ -946,6 +948,21 @@
     $("#gate-password").addEventListener("keydown", (e) => { if (e.key === "Enter") doGateLogin(); });
     $("#btn-do-logout").addEventListener("click", doLogout);
 
+    $("#btn-stale-sync").addEventListener("click", async () => {
+      const btn = $("#btn-stale-sync");
+      btn.disabled = true;
+      btn.textContent = "同步中…";
+      try {
+        const res = await api("/api/v1/market/sync", { method: "POST" });
+        toast(`已联网更新至 ${res.date_max}（${res.matched} 只）`);
+        await initData();
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "立即更新";
+      }
+    });
     $("#btn-adm-save").addEventListener("click", saveAdminUser);
     $("#btn-adm-sync-live").addEventListener("click", async () => {
       const btn = $("#btn-adm-sync-live");
@@ -1028,6 +1045,20 @@
     // Always show the latest available trading day for parents (no confusing time-machine lag!)
     state.asOf = (state.boot.dates && state.boot.dates[0]) || state.boot.default_as_of;
     $("#m-date-sub").textContent = `${state.boot.date_max} · ${state.boot.n_stocks} 只 A 股`;
+
+    // Stale-data explicit warning banner
+    const staleBanner = $("#stale-banner");
+    if (staleBanner) {
+      if (state.boot.is_stale) {
+        $("#stale-banner-text").textContent = `🟠 当前展示截至 ${state.boot.date_max} 收盘数据，暂未更新至最近交易日（${state.boot.expected_trade_date || ""}）`;
+        staleBanner.classList.remove("hidden");
+        const isAdmin = Boolean(state.auth && state.auth.user && state.auth.user.role === "admin");
+        $("#btn-stale-sync").classList.toggle("hidden", !isAdmin);
+      } else {
+        staleBanner.classList.add("hidden");
+      }
+    }
+
     await loadWatchlist();
     if (!state.selectedCode) {
       // Display a default sample stock in the check screen WITHOUT adding it to the user's watchlist

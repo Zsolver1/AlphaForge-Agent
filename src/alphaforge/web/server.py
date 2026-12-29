@@ -22,7 +22,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 import anyio
 import numpy as np
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -73,6 +73,7 @@ from alphaforge.web.analytics import (
 from alphaforge.web.auth import (
     SESSION_COOKIE_NAME,
     AuthStore,
+    LoginLockedError,
     QuotaExceededError,
     resolve_session_secret,
     sign_session,
@@ -81,6 +82,7 @@ from alphaforge.web.auth import (
 from alphaforge.web.live_sync import (
     CN_TZ,
     build_updated_panel_from_quotes,
+    expected_latest_trading_weekday,
     fetch_major_indices,
     fetch_tencent_batch_quotes,
     persist_synced_panel,
@@ -216,8 +218,8 @@ class AdminUserPatchRequest(BaseModel):
 
 
 class FamilyAIAskRequest(BaseModel):
-    ts_code: str
-    question: str = ""
+    ts_code: str = Field(..., min_length=1, max_length=24)
+    question: str = Field(default="", max_length=240)
     as_of_date: Optional[str] = None
 
 
@@ -527,7 +529,31 @@ def create_app(
         user = state.auth_store.get_user_public(sess["username"])
         if not user or not user["enabled"]:
             return None
+        if int(sess.get("session_version", 1)) != int(user.get("session_version", 1)):
+            return None
         return user
+
+    def _client_ip(request: Request) -> str:
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()[:64]
+        return (request.client.host if request.client else "")[:64]
+
+    def _storage_info() -> Dict[str, Any]:
+        norm = str(state.data_dir).replace("\\", "/").lower()
+        if norm.startswith("/mnt/workspace"):
+            return {"storage_persistent": True, "storage_label": "云端持久化存储 (/mnt/workspace，重启不丢自选)"}
+        if norm.startswith("/tmp/") or "/temp/" in norm or "/tmp" == norm:
+            return {"storage_persistent": False, "storage_label": "临时目录 (/tmp，重启仅保留密文账号)"}
+        return {"storage_persistent": True, "storage_label": "本地持久化目录（重启不丢数据）"}
+
+    def _staleness_info() -> Dict[str, Any]:
+        latest = str(state.panel.dates[-1])
+        expected = expected_latest_trading_weekday(datetime.now(CN_TZ))
+        return {
+            "expected_trade_date": fmt_date(expected),
+            "is_stale": bool(latest < expected),
+        }
 
     def require_logged_in(request: Request) -> Dict[str, Any]:
         user = get_current_user(request)
@@ -602,7 +628,16 @@ def create_app(
             if t is not None and t.is_alive():
                 t.join(timeout=1.5)
 
-    app = FastAPI(title="AlphaForge-Agent Web API", version="2.3.0", lifespan=lifespan)
+    is_family_mode = resolved_mode == "family"
+    app = FastAPI(
+        title="AlphaForge-Agent Web API",
+        version="2.4.0",
+        lifespan=lifespan,
+        docs_url=None if is_family_mode else "/docs",
+        redoc_url=None if is_family_mode else "/redoc",
+        openapi_url=None if is_family_mode else "/openapi.json",
+    )
+    pro_router = APIRouter()
     extra_origins = [o.strip() for o in os.getenv("ALPHAFORGE_CORS_ORIGINS", "").split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
@@ -624,6 +659,25 @@ def create_app(
                     return JSONResponse(status_code=401, content={"detail": "请先登录家庭专属账号后再访问。"})
             return await call_next(request)
 
+    @app.get("/healthz")
+    def get_healthz() -> Dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/readyz")
+    def get_readyz() -> Response:
+        if state.panel is None or state.panel.n_stocks <= 0:
+            return JSONResponse(status_code=503, content={"status": "not_ready"})
+        stale = _staleness_info()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ready",
+                "n_stocks": int(state.panel.n_stocks),
+                "date_max": fmt_date(str(state.panel.dates[-1])),
+                "is_stale": stale["is_stale"],
+            },
+        )
+
     @app.get("/api/v1/auth/me")
     def get_auth_me(request: Request) -> Dict[str, Any]:
         user = get_current_user(request)
@@ -644,11 +698,39 @@ def create_app(
 
     @app.post("/api/v1/auth/login")
     def post_auth_login(req: LoginRequest, request: Request, response: Response) -> Dict[str, Any]:
+        ip = _client_ip(request)
+        try:
+            state.auth_store.check_login_locked(req.username, ip)
+        except LoginLockedError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after)},
+            ) from exc
+
         user = state.auth_store.authenticate(req.username, req.password)
         if not user:
-            raise HTTPException(status_code=401, detail="账号或密码错误，或账号已被停用。")
+            fail_cnt, rem = state.auth_store.record_login_failure(req.username, ip, max_attempts=5, lock_seconds=900)
+            if rem <= 0:
+                raise HTTPException(
+                    status_code=429,
+                    detail="连续输错 5 次，账号已临时锁定 15 分钟，请稍后再试或联系管理员重置密码。",
+                    headers={"Retry-After": "900"},
+                )
+            raise HTTPException(
+                status_code=401,
+                detail=f"账号或密码错误，或账号已被停用（连续失败 {fail_cnt}/5 次，剩余 {rem} 次机会）。",
+            )
+
+        state.auth_store.clear_login_failures(req.username, ip)
         max_age = int(req.remember_days) * 86400
-        token = sign_session(user["username"], user["role"], secret, max_age_sec=max_age)
+        token = sign_session(
+            user["username"],
+            user["role"],
+            secret,
+            session_version=int(user.get("session_version", 1)),
+            max_age_sec=max_age,
+        )
         is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
@@ -670,6 +752,8 @@ def create_app(
     @app.get("/api/v1/admin/users", dependencies=[Depends(require_admin)])
     def get_admin_users() -> Dict[str, Any]:
         users, global_used = state.auth_store.list_users_with_usage()
+        stale = _staleness_info()
+        stor = _storage_info()
         return sanitize_json(
             {
                 "users": users,
@@ -677,6 +761,10 @@ def create_app(
                 "global_daily_limit": global_ai_cap,
                 "panel_date_max": fmt_date(str(state.panel.dates[-1])),
                 "n_stocks": int(state.panel.n_stocks),
+                "is_stale": stale["is_stale"],
+                "expected_trade_date": stale["expected_trade_date"],
+                "storage_persistent": stor["storage_persistent"],
+                "storage_label": stor["storage_label"],
                 "sync_status": dict(state.sync_status),
             }
         )
@@ -742,14 +830,17 @@ def create_app(
         default_as_of = dates[max(0, len(dates) - 16)]
         is_demo = str(panel.metadata.get("source", "")).lower().startswith("synthetic")
         snap = state.registry.active_snapshot()
+        stale = _staleness_info()
         return sanitize_json(
             {
-                "data_path": state.data_path,
+                "data_path": "" if is_family_mode else state.data_path,
                 "is_demo": is_demo,
                 "n_stocks": int(panel.n_stocks),
                 "n_days": int(panel.n_days),
                 "date_min": fmt_date(dates[0]),
                 "date_max": fmt_date(dates[-1]),
+                "is_stale": stale["is_stale"],
+                "expected_trade_date": stale["expected_trade_date"],
                 "dates": list(reversed(dates)),
                 "default_as_of": default_as_of,
                 "default_reveal_h": 10,
@@ -770,7 +861,7 @@ def create_app(
             }
         )
 
-    @app.get("/api/v1/market/overview")
+    @pro_router.get("/api/v1/market/overview")
     def get_market_overview(as_of: Optional[str] = None) -> Dict[str, Any]:
         target_date = as_of or str(state.panel.dates[max(0, state.panel.n_days - 16)])
         return compute_market_overview(state.panel, target_date)
@@ -784,7 +875,7 @@ def create_app(
         target_date = as_of or str(state.panel.dates[-1])
         return sanitize_json({"items": state.search_index.search(q, state.panel, target_date, limit=limit)})
 
-    @app.get("/api/v1/stocks/{code}/detail")
+    @pro_router.get("/api/v1/stocks/{code}/detail")
     def get_stock_detail(
         code: str,
         as_of: Optional[str] = None,
@@ -982,10 +1073,10 @@ def create_app(
                     model=cfg["model"],
                     api_mode=cfg["api_mode"],
                     temperature=0.2,
-                    max_tokens=512,
+                    max_tokens=600,
                     timeout=45.0,
                 )
-            text, _ = backend.generate(messages, temperature=0.2, max_tokens=512)
+            text, _ = backend.generate(messages, temperature=0.2, max_tokens=600)
             return text
 
         try:
@@ -1012,7 +1103,7 @@ def create_app(
             }
         )
 
-    @app.post("/api/v1/watchlist/toggle", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/watchlist/toggle", dependencies=[Depends(require_auth)])
     def post_watchlist_toggle(req: WatchlistToggleRequest, as_of: Optional[str] = None) -> Dict[str, Any]:
         resolved = state.search_index.resolve_token(req.ts_code)
         if not resolved:
@@ -1021,7 +1112,7 @@ def create_app(
         target_date = as_of or str(state.panel.dates[max(0, state.panel.n_days - 16)])
         return sanitize_json({"ts_code": resolved, "in_watchlist": in_wl, "items": _enrich_watchlist(target_date)})
 
-    @app.post("/api/v1/watchlist/import", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/watchlist/import", dependencies=[Depends(require_auth)])
     def post_watchlist_import(req: WatchlistImportRequest, as_of: Optional[str] = None) -> Dict[str, Any]:
         parsed = state.search_index.parse_batch(req.raw_text)
         codes = [r["ts_code"] for r in parsed["resolved"]]
@@ -1040,7 +1131,7 @@ def create_app(
             }
         )
 
-    @app.delete("/api/v1/watchlist/{code}", dependencies=[Depends(require_auth)])
+    @pro_router.delete("/api/v1/watchlist/{code}", dependencies=[Depends(require_auth)])
     def delete_watchlist_item(code: str, as_of: Optional[str] = None) -> Dict[str, Any]:
         state.watchlist_store.remove_code(code)
         target_date = as_of or str(state.panel.dates[max(0, state.panel.n_days - 16)])
@@ -1063,7 +1154,7 @@ def create_app(
             reveal_horizon=req.reveal_horizon,
         )
 
-    @app.post("/api/v1/recommendations")
+    @pro_router.post("/api/v1/recommendations")
     def post_recommendations(req: RecommendRequest) -> Dict[str, Any]:
         snap = state.registry.active_snapshot()
         try:
@@ -1072,7 +1163,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"智能选股计算失败：{exc}") from exc
 
-    @app.post("/api/v1/counterfactuals/why-not")
+    @pro_router.post("/api/v1/counterfactuals/why-not")
     def post_why_not(req: WhyNotRequest) -> Dict[str, Any]:
         snap = state.registry.active_snapshot()
         try:
@@ -1084,7 +1175,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"未入选诊断失败：{exc}") from exc
 
-    @app.post("/api/v1/counterfactuals/reweight")
+    @pro_router.post("/api/v1/counterfactuals/reweight")
     def post_reweight(req: ReweightRequest) -> Dict[str, Any]:
         snap = state.registry.active_snapshot()
         try:
@@ -1102,11 +1193,11 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"假设重算失败：{exc}") from exc
 
     # ---------------- Versioned Factor Registry & Active Pool Closed Loop ----------------
-    @app.get("/api/v1/factors")
+    @pro_router.get("/api/v1/factors")
     def get_factors() -> Dict[str, Any]:
         return state.registry.list_state()
 
-    @app.post("/api/v1/factors/preview-impact", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/factors/preview-impact", dependencies=[Depends(require_auth)])
     async def post_factor_preview(req: FactorPreviewRequest) -> Dict[str, Any]:
         def _exec() -> Dict[str, Any]:
             return state.registry.preview_impact(
@@ -1134,7 +1225,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"影响预览失败：{exc}") from exc
 
-    @app.post("/api/v1/factors/admit", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/factors/admit", dependencies=[Depends(require_auth)])
     async def post_factor_admit(req: FactorAdmitRequest) -> Dict[str, Any]:
         def _exec() -> Dict[str, Any]:
             return state.registry.admit_factor(
@@ -1158,7 +1249,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"因子入池失败：{exc}") from exc
 
-    @app.patch("/api/v1/factors/{factor_id}", dependencies=[Depends(require_auth)])
+    @pro_router.patch("/api/v1/factors/{factor_id}", dependencies=[Depends(require_auth)])
     async def patch_factor_status(factor_id: str, req: FactorStatusPatchRequest) -> Dict[str, Any]:
         def _exec() -> Dict[str, Any]:
             return state.registry.update_factor_status(
@@ -1180,7 +1271,7 @@ def create_app(
         except FactorValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/v1/factors/rollback", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/factors/rollback", dependencies=[Depends(require_auth)])
     def post_factor_rollback(req: FactorRollbackRequest) -> Dict[str, Any]:
         try:
             return state.registry.rollback_to_revision(
@@ -1195,7 +1286,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ---------------- Strategy Backtest & Residual Repair ----------------
-    @app.post("/api/v1/backtests", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/backtests", dependencies=[Depends(require_auth)])
     async def post_backtest(req: BacktestRequest) -> Dict[str, Any]:
         def _exec() -> Dict[str, Any]:
             bt = backtest_expression(req.expression, state.panel, config=BacktestConfig())
@@ -1220,7 +1311,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"策略安全检查拦截或回测失败：{exc}") from exc
 
-    @app.post("/api/v1/backtests/repair", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/backtests/repair", dependencies=[Depends(require_auth)])
     async def post_repair(req: RepairRequest) -> Dict[str, Any]:
         def _exec() -> Dict[str, Any]:
             peer_bt = backtest_expression(req.peer_expression, state.panel, config=BacktestConfig())
@@ -1242,7 +1333,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"策略去重优化失败：{exc}") from exc
 
-    @app.get("/api/v1/skills")
+    @pro_router.get("/api/v1/skills")
     def get_skills() -> Dict[str, Any]:
         task_cn = {
             "forge_factor": "策略研发",
@@ -1269,7 +1360,7 @@ def create_app(
         ]
         return sanitize_json({"version": state.skills.version, "items": items})
 
-    @app.get("/api/v1/benchmarks")
+    @pro_router.get("/api/v1/benchmarks")
     def get_benchmarks() -> Dict[str, Any]:
         out: Dict[str, Any] = {"hard_benchmark": None, "retrieval_6way": None, "rigorous_eval": None}
         hard_path = state.repo_root / "runs/alphaforge_qwen35_4b/hard_benchmark_report.json"
@@ -1285,7 +1376,7 @@ def create_app(
             out["rigorous_eval"] = json.loads(rig_path.read_text(encoding="utf-8"))
         return sanitize_json(out)
 
-    @app.get("/api/v1/replays")
+    @pro_router.get("/api/v1/replays")
     def get_replays() -> Dict[str, Any]:
         trace_title_map = {
             "Grounded Stock Audit + Evidence-ID": "案例 1：个股诊股全流程（数据直连，防止编造数字）",
@@ -1328,7 +1419,7 @@ def create_app(
                 )
         return sanitize_json({"items": traces})
 
-    @app.post("/api/v1/digests")
+    @pro_router.post("/api/v1/digests")
     def post_digest(req: DigestRequest) -> Dict[str, Any]:
         wl = state.watchlist_store.list_codes()
         snap = state.registry.active_snapshot()
@@ -1345,7 +1436,7 @@ def create_app(
         digest["pool_revision"] = snap.revision
         return sanitize_json(digest)
 
-    @app.post("/api/v1/digests/push", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/digests/push", dependencies=[Depends(require_auth)])
     def post_digest_push(req: DigestPushRequest) -> Dict[str, Any]:
         rec = state.watchlist_store.get_digest(req.digest_id)
         if not rec:
@@ -1356,7 +1447,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"推送失败：{exc}") from exc
 
-    @app.post("/api/v1/ai/ask", dependencies=[Depends(require_auth)])
+    @pro_router.post("/api/v1/ai/ask", dependencies=[Depends(require_auth)])
     async def post_ai_ask(req: AIAskRequest) -> Dict[str, Any]:
         client_key = req.api_key.strip()
         env_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -1420,6 +1511,9 @@ def create_app(
             # Never echo raw secrets back to clients!
             safe_msg = str(exc).replace(effective_key, "***") if effective_key and effective_key != "EMPTY" else str(exc)
             raise HTTPException(status_code=400, detail=f"模型调用失败：{safe_msg}") from exc
+
+    if not is_family_mode:
+        app.include_router(pro_router)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

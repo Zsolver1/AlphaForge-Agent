@@ -12,9 +12,9 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/icon-180.png?v=2" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=2" />
   <title>家享诊股 · 极简股票体检助手</title>
-  <link rel="stylesheet" href="/static/family.css?v=8" />
+  <link rel="stylesheet" href="/static/family.css?v=9" />
   <script defer src="/static/vendor/lightweight-charts.js"></script>
-  <script defer src="/static/family.js?v=10"></script>
+  <script defer src="/static/family.js?v=11"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -33,6 +33,12 @@
         <button class="pill-btn pill-primary" id="btn-auth-open">登录</button>
       </div>
     </header>
+
+    <!-- Stale-Data Explicit Banner (only shown if panel lags latest completed trading day) -->
+    <div class="stale-banner hidden" id="stale-banner">
+      <span id="stale-banner-text">🟠 行情暂未更新至最近收盘交易日</span>
+      <button class="stale-sync-btn hidden" id="btn-stale-sync">立即更新</button>
+    </div>
 
     <!-- Main Scrollable Content -->
     <main class="m-main">
@@ -149,7 +155,7 @@
           </div>
 
           <div class="ai-input-wrap">
-            <input type="text" id="f-ai-input" class="m-input" placeholder="也可以直接输入您想问的话…" />
+            <input type="text" id="f-ai-input" class="m-input" maxlength="240" placeholder="也可以直接输入您想问的话…" />
             <button class="m-btn m-btn-primary" id="btn-f-ai-ask">提问</button>
           </div>
 
