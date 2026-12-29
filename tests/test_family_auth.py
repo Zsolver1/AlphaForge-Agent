@@ -164,12 +164,14 @@ def test_family_auth_deepseek_quota_cooldown_refund_and_isolation(
     assert client.get("/static/icons/icon-180.png").status_code == 200
     assert client.get("/static/icons/icon-192.png").status_code == 200
 
-    # 2. Anonymous user can inspect basic stock health & picks (Mode B!), but CANNOT use AI or Pro mutations
+    # 2. Anonymous user can inspect basic stock health & picks (Mode B!), with NO pre-populated watchlist stocks
     boot = client.get("/api/v1/bootstrap").json()
     as_of = boot["dates"][0]
     wl_pub = client.get(f"/api/v1/watchlist?as_of={as_of}").json()["items"]
-    code0 = wl_pub[0]["ts_code"]
-    code1 = wl_pub[1]["ts_code"]
+    assert wl_pub == []
+    search_items = client.get(f"/api/v1/stocks/search?q=&as_of={as_of}&limit=4").json()["items"]
+    code0 = search_items[0]["ts_code"]
+    code1 = search_items[1]["ts_code"]
     assert client.get(f"/api/v1/family/stocks/{code0}?as_of={as_of}").status_code == 200
     assert client.get(f"/api/v1/family/picks?as_of={as_of}").status_code == 200
 
@@ -210,16 +212,26 @@ def test_family_auth_deepseek_quota_cooldown_refund_and_isolation(
     r3 = client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "再问一次", "as_of_date": as_of})
     assert r3.status_code == 429
 
-    # Mama customizes her personal watchlist (remove code1)
-    t_m = client.post(f"/api/v1/family/watchlist/toggle?as_of={as_of}", json={"ts_code": code1})
-    assert t_m.status_code == 200
-    assert code1 not in [x["ts_code"] for x in t_m.json()["items"]]
+    # Mama starts with an empty personal watchlist, adds code1, then can remove it back to empty
+    assert client.get(f"/api/v1/watchlist?as_of={as_of}").json()["items"] == []
+    t_m_add = client.post(f"/api/v1/family/watchlist/toggle?as_of={as_of}", json={"ts_code": code1})
+    assert t_m_add.status_code == 200
+    assert [x["ts_code"] for x in t_m_add.json()["items"]] == [code1]
 
-    # 4. Baba logs in -> isolated watchlist STILL has code1, and global daily cap (3) stops baba after 1 call!
+    # 4. Baba logs in -> isolated watchlist is STILL empty, and global daily cap (3) stops baba after 1 call!
     client.post("/api/v1/auth/logout")
     assert client.post("/api/v1/auth/login", json={"username": "baba", "password": "babapass"}).status_code == 200
     wl_b = client.get(f"/api/v1/watchlist?as_of={as_of}").json()["items"]
-    assert code1 in [x["ts_code"] for x in wl_b]
+    assert wl_b == []
+
+    # Verify mama can remove her last watchlist stock cleanly without defaults respawning
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/login", json={"username": "mama", "password": "mamapass"}).status_code == 200
+    t_m_rm = client.post(f"/api/v1/family/watchlist/toggle?as_of={as_of}", json={"ts_code": code1})
+    assert t_m_rm.status_code == 200
+    assert t_m_rm.json()["items"] == []
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/login", json={"username": "baba", "password": "babapass"}).status_code == 200
 
     rb1 = client.post("/api/v1/family/ai/ask", json={"ts_code": code0, "question": "看看", "as_of_date": as_of})
     assert rb1.status_code == 200  # Global usage = 3/3 now!

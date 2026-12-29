@@ -14,7 +14,7 @@
   <title>家享诊股 · 极简股票体检助手</title>
   <link rel="stylesheet" href="/static/family.css?v=6" />
   <script defer src="/static/vendor/lightweight-charts.js"></script>
-  <script defer src="/static/family.js?v=6"></script>
+  <script defer src="/static/family.js?v=7"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -206,7 +206,10 @@
               <h2 class="card-title" id="f-wl-title">我的自选股</h2>
               <p class="card-desc" id="f-wl-desc">点击任意股票马上做体检</p>
             </div>
-            <button class="text-btn hidden" id="btn-wl-login-hint">去登录同步</button>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button class="text-btn hidden" id="btn-wl-clear" style="color:var(--muted);">清空全部</button>
+              <button class="text-btn hidden" id="btn-wl-login-hint">去登录同步</button>
+            </div>
           </div>
           <div class="wl-list" id="f-wl-list"></div>
         </article>

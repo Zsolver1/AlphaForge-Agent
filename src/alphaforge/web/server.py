@@ -259,7 +259,13 @@ def _resolve_server_deepseek_config() -> Optional[Dict[str, str]]:
 class AppRuntimeState:
     """Holds loaded MarketPanel, search index, SQLite stores, FactorRegistry, AuthStore & SkillMemory."""
 
-    def __init__(self, data_path: Optional[str] = None, data_dir: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        data_path: Optional[str] = None,
+        data_dir: Optional[str] = None,
+        *,
+        seed_default_watchlist: bool = True,
+    ) -> None:
         self.repo_root = Path(__file__).resolve().parents[3]
         self.data_dir = resolve_data_dir(data_dir)
         self._explicit_data_path = data_path
@@ -283,7 +289,8 @@ class AppRuntimeState:
         self.store = AlphaStore(self.data_dir / "cockpit_ledger.db")
         user_db = self.data_dir / "cockpit_user.db"
         self.watchlist_store = WatchlistStore(user_db)
-        self.watchlist_store.ensure_defaults(self.panel)
+        if seed_default_watchlist:
+            self.watchlist_store.ensure_defaults(self.panel)
         self.registry = FactorRegistry(user_db)
         self.auth_store = AuthStore(user_db)
         self.auth_store.bootstrap_from_env()
@@ -472,11 +479,15 @@ def create_app(
     quote_fetcher: Optional[Callable[[str, float], str]] = None,
     family_llm_factory: Optional[Callable[[Dict[str, str]], Any]] = None,
 ) -> FastAPI:
-    state = AppRuntimeState(data_path=data_path, data_dir=data_dir)
     expected_token = (api_token if api_token is not None else os.getenv("ALPHAFORGE_API_TOKEN", "")).strip()
     resolved_mode = (app_mode if app_mode is not None else os.getenv("ALPHAFORGE_APP_MODE", "pro")).strip().lower()
     if resolved_mode not in ("pro", "family"):
         resolved_mode = "pro"
+    state = AppRuntimeState(
+        data_path=data_path,
+        data_dir=data_dir,
+        seed_default_watchlist=(resolved_mode != "family"),
+    )
     enforce_login = (
         bool(require_login)
         if require_login is not None
@@ -801,8 +812,6 @@ def create_app(
         d_idx = state.panel.date_index(as_of_date)
         sym_set = {str(s) for s in state.panel.symbols}
         codes = state.watchlist_store.list_codes(owner=owner)
-        if owner != "default" and not codes:
-            codes = state.watchlist_store.ensure_defaults(state.panel, owner=owner)
         items: List[Dict[str, Any]] = []
         for code in codes:
             if code not in sym_set:
@@ -837,13 +846,17 @@ def create_app(
         if not resolved:
             raise HTTPException(status_code=404, detail=f"未在当前行情池中找到标的：{req.ts_code}")
         owner = user["username"]
-        if not state.watchlist_store.list_codes(owner=owner):
-            state.watchlist_store.ensure_defaults(state.panel, owner=owner)
-        in_wl, _ = state.watchlist_store.toggle_code(resolved, owner=owner)
+        in_wl, _ = state.watchlist_store.toggle_code(resolved, owner=owner, allow_empty=True)
         target_date = as_of or str(state.panel.dates[-1])
         return sanitize_json(
             {"ts_code": resolved, "in_watchlist": in_wl, "items": _enrich_watchlist(target_date, owner=owner)}
         )
+
+    @app.post("/api/v1/family/watchlist/clear")
+    def post_family_watchlist_clear(request: Request) -> Dict[str, Any]:
+        user = require_logged_in(request)
+        state.watchlist_store.clear_owner(owner=user["username"])
+        return sanitize_json({"ok": True, "items": []})
 
     @app.get("/api/v1/family/stocks/{code}")
     def get_family_stock_check(

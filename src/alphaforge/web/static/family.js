@@ -281,7 +281,14 @@
   }
 
   function renderQuickChips() {
-    $("#m-quick-chips").innerHTML = state.watchlist
+    const wrap = $("#m-quick-chips");
+    if (!state.watchlist.length) {
+      wrap.innerHTML = "";
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    wrap.innerHTML = state.watchlist
       .slice(0, 8)
       .map(
         (w) =>
@@ -295,11 +302,15 @@
 
   function renderWatchlistTab() {
     const box = $("#f-wl-list");
+    const loggedIn = Boolean(state.auth && state.auth.user);
+    const clearBtn = $("#btn-wl-clear");
+    if (clearBtn) {
+      clearBtn.classList.toggle("hidden", !loggedIn || !state.watchlist.length);
+    }
     if (!state.watchlist.length) {
-      box.innerHTML = `<div class="card-desc" style="text-align:center;padding:24px 0;">暂无自选股，可在「查股体检」页搜索添加</div>`;
+      box.innerHTML = `<div class="card-desc" style="text-align:center;padding:28px 0;">还没有添加自选股<br/>在「查股体检」搜股票后，点右上角 <b>☆ 加自选</b> 即可收藏</div>`;
       return;
     }
-    const loggedIn = Boolean(state.auth && state.auth.user);
     box.innerHTML = state.watchlist
       .map(
         (w) => `
@@ -811,6 +822,18 @@
     });
 
     $("#btn-f-star").addEventListener("click", () => { if (state.selectedCode) toggleStar(state.selectedCode); });
+    $("#btn-wl-clear").addEventListener("click", async () => {
+      try {
+        await api("/api/v1/family/watchlist/clear", { method: "POST" });
+        state.watchlist = [];
+        renderQuickChips();
+        renderWatchlistTab();
+        syncStarButton();
+        toast("已清空自选股");
+      } catch (err) {
+        toast(err.message);
+      }
+    });
     $("#btn-copy-summary").addEventListener("click", copyWechatSummary);
 
     $$("#f-ai-prompts .prompt-chip").forEach((b) => {
@@ -850,6 +873,16 @@
     state.asOf = (state.boot.dates && state.boot.dates[0]) || state.boot.default_as_of;
     $("#m-date-sub").textContent = `${state.boot.date_max} · ${state.boot.n_stocks} 只 A 股`;
     await loadWatchlist();
+    if (!state.selectedCode) {
+      // Display a default sample stock in the check screen WITHOUT adding it to the user's watchlist
+      let sample = await api(`/api/v1/stocks/search?q=600519&as_of=${encodeURIComponent(state.asOf)}&limit=1`).catch(() => ({ items: [] }));
+      if (!sample.items || !sample.items.length) {
+        sample = await api(`/api/v1/stocks/search?q=&as_of=${encodeURIComponent(state.asOf)}&limit=1`).catch(() => ({ items: [] }));
+      }
+      if (sample.items && sample.items.length) {
+        state.selectedCode = sample.items[0].ts_code;
+      }
+    }
     if (state.selectedCode) await selectStock(state.selectedCode);
   }
 

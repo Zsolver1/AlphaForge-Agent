@@ -494,10 +494,15 @@ class WatchlistStore:
         cur = [c for c in self.list_codes(owner=owner) if c != ts_code]
         return self.replace_codes(cur, owner=owner)
 
-    def toggle_code(self, ts_code: str, *, owner: str = "default") -> Tuple[bool, List[str]]:
+    def clear_owner(self, *, owner: str = "default") -> List[str]:
+        return self.replace_codes([], owner=owner)
+
+    def toggle_code(
+        self, ts_code: str, *, owner: str = "default", allow_empty: bool = False
+    ) -> Tuple[bool, List[str]]:
         cur = self.list_codes(owner=owner)
         if ts_code in cur:
-            if len(cur) > 1:
+            if allow_empty or owner != "default" or len(cur) > 1:
                 cur.remove(ts_code)
                 return False, self.replace_codes(cur, owner=owner)
             return True, cur
