@@ -475,18 +475,27 @@
     const chgSign = q.change !== null && q.change >= 0 ? "+" : "";
     $("#f-delta").textContent = `${q.change !== null ? chgSign + Number(q.change).toFixed(2) : "--"}  (${fmtPct(q.pct_chg)})`;
 
-    // Circular health score ring (circumference = 2 * pi * 36 = 226.2)
+    // Circular health score ring (5 conservative tiers)
     const score = Math.max(0, Math.min(100, Number(h.score || 0)));
     $("#f-score").textContent = Math.round(score);
     const ring = $("#f-ring-fg");
     ring.style.strokeDashoffset = (226.2 * (1 - score / 100)).toFixed(1);
-    ring.style.stroke = h.grade_code === "good" ? "#059669" : h.grade_code === "warn" ? "#D97706" : "#DC2626";
+    const ringColorMap = {
+      good: "#059669",
+      warn: "#D97706",
+      caution: "#EA580C",
+      bad: "#DC2626",
+    };
+    ring.style.stroke = ringColorMap[h.grade_code] || "#2563EB";
 
     const passCnt = Number(h.pass_count || 0);
     const failCnt = Number(h.fail_count || 0);
     const verdictEl = $("#f-verdict-banner");
     verdictEl.className = `verdict-banner v-${h.grade_code}`;
-    verdictEl.textContent = `体检结论：${h.verdict}`;
+    verdictEl.textContent = `${h.verdict}`;
+
+    $("#f-position-cap").textContent = h.position_cap || "--";
+    $("#f-action-guide").textContent = h.action_guide || "--";
 
     const rfs = h.risk_flags || [];
     const riskRow = $("#f-risk-row");
@@ -497,32 +506,51 @@
       riskRow.classList.add("hidden");
     }
 
+    const capAlert = $("#f-cap-alert");
+    const hCaps = h.hard_caps || [];
+    if (capAlert) {
+      if (hCaps.length) {
+        capAlert.classList.remove("hidden");
+        capAlert.innerHTML = `🛡️ <b>第一层硬风控门禁已触发（总分封顶 ≤ ${Math.round(h.hard_cap)} 分）</b>：<br/>` +
+          hCaps.map((c) => `• ${esc(c.label)}：${esc(c.tip)}`).join("<br/>");
+      } else {
+        capAlert.classList.add("hidden");
+      }
+    }
+
+    const dvLabel = q.dv_ttm !== null && q.dv_ttm !== undefined
+      ? (q.payout_ratio !== null && q.payout_ratio !== undefined ? `${fmtNum(q.dv_ttm, 2, "%")} / ${Math.round(q.payout_ratio)}%` : fmtNum(q.dv_ttm, 2, "%"))
+      : "--";
     $("#f-mini-stats").innerHTML = [
-      { l: "市盈率", v: fmtPe(q.pe_ttm) },
-      { l: "股息率", v: fmtNum(q.dv_ttm, 2, "%") },
-      { l: "换手率", v: fmtNum(q.turnover, 2, "%") },
-      { l: "总市值", v: fmtMvWan(q.total_mv_wan) },
+      { l: "市盈率 PE", v: fmtPe(q.pe_ttm) },
+      { l: "隐含 ROE", v: q.implied_roe !== null && q.implied_roe !== undefined ? `${fmtNum(q.implied_roe, 1, "%")}` : (q.pe_ttm !== null && q.pe_ttm <= 0 ? "亏损" : "--") },
+      { l: "股息 / 支付率", v: dvLabel },
+      { l: "120日最大回撤", v: q.max_dd_120 !== null && q.max_dd_120 !== undefined ? `${fmtNum(q.max_dd_120, 1, "%")}` : "--" },
     ]
       .map((x) => `<div class="ms-item"><div class="ms-lbl">${x.l}</div><div class="ms-val">${x.v}</div></div>`)
       .join("");
 
-    // Traffic-light signal cards
+    // Two-Layer Five-Dimension continuous progress bars
     const sumBadge = $("#f-chk-summary");
-    sumBadge.className = `badge ${failCnt > 0 ? "badge-fail" : passCnt >= 4 ? "badge-pass" : "badge-warn"}`;
-    sumBadge.textContent = failCnt > 0 ? `${failCnt}项红灯 · ${passCnt}项绿灯` : `${passCnt}/${items.length} 项绿灯`;
+    sumBadge.className = `badge ${hCaps.length > 0 || failCnt > 0 ? "badge-fail" : passCnt >= 3 ? "badge-pass" : "badge-warn"}`;
+    sumBadge.textContent = hCaps.length > 0 ? `硬封顶 ≤${Math.round(h.hard_cap)}分` : `${passCnt}/${items.length} 维优秀`;
 
     $("#f-signal-list").innerHTML = items
       .map((it) => {
         const ico = it.status === "pass" ? "✓" : it.status === "fail" ? "!" : it.status === "warn" ? "注" : "–";
         const bCls = it.status === "pass" ? "badge-pass" : it.status === "fail" ? "badge-fail" : "badge-warn";
+        const pctW = it.score_100 !== null && it.score_100 !== undefined ? Math.max(4, Math.min(100, Number(it.score_100))) : 50;
+        const ptsTxt = it.points !== null && it.points !== undefined ? `${Number(it.points).toFixed(1)}/${it.weight}分` : `--/${it.weight}分`;
         return `
           <div class="sig-item sig-${esc(it.status)}">
             <div class="sig-dot">${ico}</div>
             <div class="sig-body">
               <div class="sig-top">
                 <span class="sig-name">${esc(it.name)}</span>
+                <span class="dim-pts">${ptsTxt}</span>
                 <span class="badge ${bCls}">${esc(it.status_label)}</span>
               </div>
+              <div class="dim-bar-track"><div class="dim-bar-fill ${esc(it.status)}" style="width:${pctW}%"></div></div>
               <div class="sig-obs">${esc(it.observed)}</div>
               <div class="sig-note">${esc(it.note)}</div>
             </div>
@@ -532,7 +560,7 @@
       .join("");
 
     // Plain pros & cons
-    $("#f-rank-desc").textContent = `${q.industry}行业 · 透明 6 维稳健规则评估（不追高、防亏损、避暴炒）`;
+    $("#f-rank-desc").textContent = `${q.industry}行业 · 两层五维连续保守评分（总分 ${score.toFixed(1)} / 100）`;
     const pos = h.pros || [];
     const neg = h.cons || [];
     $("#f-pros-list").innerHTML = pos.length
@@ -885,9 +913,9 @@
     const q = state.lastDetail.quote;
     const h = state.lastDetail.health;
     const chks = (state.lastDetail.rules || [])
-      .map((c) => `${c.status === "pass" ? "🟢" : c.status === "fail" ? "🔴" : "🟡"} ${c.name}：${c.status_label}（${c.observed}）`)
+      .map((c) => `${c.status === "pass" ? "🟢" : c.status === "fail" ? "🔴" : "🟡"} ${c.name}（${c.points ?? "--"}/${c.weight}分）：${c.observed}`)
       .join("\n");
-    const txt = `【家享诊股体检简报 · ${q.as_of_formatted}】\n${q.name}（${q.ts_code}）收盘 ${fmtNum(q.close)} 元（${fmtPct(q.pct_chg)}）\n稳健体检分：${Math.round(h.score)} / 100（${h.grade_label}）\n${h.verdict}\n\n${chks}\n\n温馨提示：基于历史公开行情自动整理，仅供参考，切勿盲目追高或满仓。`;
+    const txt = `【家享诊股 · 两层五维保守体检 (${q.as_of_formatted})】\n${q.name}（${q.ts_code}）收盘 ${fmtNum(q.close)} 元（${fmtPct(q.pct_chg)}）\n综合评分：${Number(h.score).toFixed(1)} / 100（${h.grade_label}）\n仓位纪律：${h.position_cap || ""}\n操作参考：${h.action_guide || ""}\n\n${chks}\n\n温馨提示：基于历史公开行情客观计算，仅供参考，切勿盲目追高或满仓。`;
     try {
       await navigator.clipboard.writeText(txt);
       toast("已复制体检简报，可直接粘贴发微信");

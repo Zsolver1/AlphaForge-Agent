@@ -947,22 +947,25 @@ def create_app(
             raise HTTPException(status_code=429, detail=str(exc)) from exc
 
         rule_lines = [
-            f"- {r['name']}：{r['status_label']}（{r['observed']}，{r['note']}）"
+            f"- {r['name']}（权重{r['weight']}%）：{r['status_label']}（得分 {r.get('points', '--')}/{r['weight']}，{r['observed']}；{r['note']}）"
             for r in (detail.get("rules") or [])
         ]
         pros_txt = "；".join(f"{p['title']}（{p['note']}）" for p in (h.get("pros") or [])) or "整体均衡"
         cons_txt = "；".join(f"{c['title']}（{c['note']}）" for c in (h.get("cons") or [])) or "暂无明显硬伤"
-        risk_txt = "、".join(rf["label"] for rf in (h.get("risk_flags") or [])) or "无特别交易限制"
+        risk_txt = "、".join(rf["label"] for rf in (h.get("risk_flags") or [])) or "无硬风控红线"
         facts = (
             f"股票：{q['name']}（{q['ts_code']}，{q['industry']}行业）\n"
             f"数据日期：{q['as_of_formatted']}\n"
             f"最新收盘价：{q['close']} 元，当日涨跌：{q['pct_chg']}%\n"
-            f"市盈率 PE：{q['pe_ttm']}，股息率：{q['dv_ttm']}%，换手率：{q['turnover']}%\n"
-            f"稳健体检分：{h['score']}/100（{h['grade_label']}；{h['verdict']}）\n"
-            f"风险标识：{risk_txt}\n"
+            f"市盈率 PE：{q['pe_ttm']}，市净率 PB：{q['pb']}，隐含 ROE：{q.get('implied_roe')}%\n"
+            f"股息率：{q['dv_ttm']}%，隐含分红支付率：{q.get('payout_ratio')}%，换手率：{q['turnover']}%\n"
+            f"近120日下行波动率：{q.get('downside_vol')}%，120日最大回撤：{q.get('max_dd_120')}%，下行Beta：{q.get('downside_beta')}，索提诺比率：{q.get('sortino_120')}\n"
+            f"两层五维保守评分：{h['score']}/100（等级：{h['grade_label']}；{h['verdict']}）\n"
+            f"偏保守仓位纪律：{h.get('position_cap', '')}；操作建议：{h.get('action_guide', '')}\n"
+            f"硬风控门禁标识：{risk_txt}\n"
             f"主要优点：{pros_txt}\n"
             f"主要风险与短板：{cons_txt}\n"
-            f"6 项稳健体检规则：\n" + "\n".join(rule_lines)
+            f"五大正交维度细分：\n" + "\n".join(rule_lines)
         )
         messages = [
             {"role": "system", "content": FAMILY_AI_SYSTEM_PROMPT},

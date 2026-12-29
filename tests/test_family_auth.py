@@ -46,17 +46,21 @@ def test_compact_mmap_panel_roundtrip_and_zero_lookahead(tmp_path: Path) -> None
     assert np.array_equal(loaded.tradable_buy, panel.tradable_buy[-80:])
     assert np.array_equal(loaded.is_st, panel.is_st)
 
-    # Family stock check runs identically and strictly <= as_of_date
+    # Family stock check runs identically and strictly <= as_of_date (Two-Layer Five-Dimension)
     sym = str(loaded.symbols[0])
     as_of = str(loaded.dates[60])
     res_compact = build_family_stock_check(loaded, sym, as_of_date=as_of, lookback=30)
-    assert len(res_compact["rules"]) == 6
+    assert len(res_compact["rules"]) == 5
+    assert sum(int(r["weight"]) for r in res_compact["rules"]) == 100
     assert 0.0 <= res_compact["health"]["score"] <= 100.0
+    assert res_compact["health"]["position_cap"]
+    assert res_compact["health"]["action_guide"]
 
     # Perturb future bars after as_of on a fresh panel copy: family check MUST stay bit-identical!
     p_a = make_synthetic_panel(n_days=90, n_stocks=24, seed=77)
     p_b = make_synthetic_panel(n_days=90, n_stocks=24, seed=77)
     p_b.fields["raw_close"][61:, :] *= 8.0
+    p_b.fields["close"][61:, :] *= 8.0
     p_b.fields["returns"][61:, :] = 0.25
     assert build_family_stock_check(p_a, str(p_a.symbols[0]), as_of_date=str(p_a.dates[60])) == build_family_stock_check(
         p_b, str(p_b.symbols[0]), as_of_date=str(p_b.dates[60])
@@ -64,7 +68,7 @@ def test_compact_mmap_panel_roundtrip_and_zero_lookahead(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# 2. Conservative Common-Sense Family Rules & Steady Picks Guardrails
+# 2. Conservative Two-Layer Five-Dimension Scientific Rules & Steady Picks
 # ---------------------------------------------------------------------------
 
 
@@ -73,30 +77,40 @@ def test_family_conservative_rules_cap_st_loss_chasing_and_diversify_picks() -> 
     d_idx = 70
     as_of = str(panel.dates[d_idx])
 
-    # Last stock is planted *ST in make_synthetic_panel -> MUST fail safety & score <= 45!
+    # Last stock is planted *ST in make_synthetic_panel -> MUST trigger SAFETY cap <= 40!
     st_code = str(panel.symbols[-1])
     st_chk = build_family_stock_check(panel, st_code, as_of_date=as_of)
-    assert st_chk["health"]["score"] <= 45.0
-    assert any(r["id"] == "safety" and r["status"] == "fail" for r in st_chk["rules"])
+    assert st_chk["health"]["score"] <= 40.0
+    assert st_chk["health"]["tier_code"] == "avoid"
+    assert any(c["code"] == "SAFETY" for c in st_chk["health"]["hard_caps"])
 
-    # Force stock 3 to be loss-making (PE = -12) -> MUST fail valuation & score <= 55!
+    # Force stock 3 to be loss-making (PE = -12) -> MUST trigger LOSS cap <= 48!
     panel.fields["pe_ttm"][d_idx, 3] = -12.0
     loss_chk = build_family_stock_check(panel, str(panel.symbols[3]), as_of_date=as_of)
-    assert loss_chk["health"]["score"] <= 55.0
-    assert any(r["id"] == "valuation" and r["status"] == "fail" for r in loss_chk["rules"])
+    assert loss_chk["health"]["score"] <= 48.0
+    assert any(c["code"] == "LOSS" for c in loss_chk["health"]["hard_caps"])
 
-    # Force stock 4 to surge +15% above MA5 -> MUST fail no_chase & score <= 59!
-    panel.fields["raw_close"][d_idx, 4] = panel.fields["raw_close"][d_idx - 1, 4] * 1.18
+    # Force stock 4 to surge +30% over 20D & +15% above MA5 -> MUST trigger OVERHEAT cap <= 55!
+    panel.fields["raw_close"][d_idx, 4] = panel.fields["raw_close"][d_idx - 20, 4] * 1.32
+    panel.fields["close"][d_idx, 4] = panel.fields["close"][d_idx - 20, 4] * 1.32
     chase_chk = build_family_stock_check(panel, str(panel.symbols[4]), as_of_date=as_of)
-    assert chase_chk["health"]["score"] <= 59.0
-    assert any(r["id"] == "no_chase" and r["status"] == "fail" for r in chase_chk["rules"])
+    assert chase_chk["health"]["score"] <= 55.0
+    assert any(c["code"] == "OVERHEAT" for c in chase_chk["health"]["hard_caps"])
 
-    # Steady picks MUST exclude ST, loss-making stock 3, and chasing stock 4, and diversify industries
+    # Force stock 5 to have unsustainable >100% payout ratio (PE=25, DV=5% -> 125%) -> cap <= 58!
+    panel.fields["pe_ttm"][d_idx, 5] = 25.0
+    panel.fields["dv_ttm"][d_idx, 5] = 5.0
+    pay_chk = build_family_stock_check(panel, str(panel.symbols[5]), as_of_date=as_of)
+    assert pay_chk["health"]["score"] <= 58.0
+    assert any(c["code"] == "PAYOUT" for c in pay_chk["health"]["hard_caps"])
+
+    # Steady picks MUST exclude ST, loss-making stock 3, chasing stock 4, and fake-high-yield stock 5
     picks = build_family_steady_picks(panel, as_of_date=as_of, mode="defensive_value", top_k=5)
     picked_codes = {it["ts_code"] for it in picks["items"]}
     assert st_code not in picked_codes
     assert str(panel.symbols[3]) not in picked_codes
     assert str(panel.symbols[4]) not in picked_codes
+    assert str(panel.symbols[5]) not in picked_codes
 
 
 # ---------------------------------------------------------------------------

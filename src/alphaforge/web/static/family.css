@@ -733,3 +733,65 @@ html, body {
   font-weight: 600;
   cursor: pointer;
 }
+
+/* ---------------- Two-Layer Five-Dimension Scientific Scoring UI ---------------- */
+.v-caution { background: #FFF7ED; color: #C2410C; border: 1px solid #FED7AA; }
+.action-plan-box {
+  margin-top: 10px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+}
+.ap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ap-title { font-size: 13.5px; font-weight: 700; color: var(--text); }
+.ap-cap {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.ap-body {
+  margin-top: 6px;
+  font-size: 13.5px;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+.cap-alert {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  color: #991B1B;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+.dim-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: #E5E7EB;
+  overflow: hidden;
+  margin: 6px 0 5px 0;
+}
+.dim-bar-fill { height: 100%; border-radius: 999px; }
+.dim-bar-fill.pass { background: #059669; }
+.dim-bar-fill.warn { background: #D97706; }
+.dim-bar-fill.fail { background: #DC2626; }
+.dim-bar-fill.unknown { background: #94A3B8; }
+.dim-pts {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--text);
+  margin-left: auto;
+  margin-right: 6px;
+}
