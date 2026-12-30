@@ -590,3 +590,149 @@ def test_security_lockout_session_invalidation_hidden_docs_and_healthz(
     # Admin resetting password clears lockout immediately so Alice can log in again!
     assert c_admin.patch("/api/v1/admin/users/alice", json={"password": "freshpass789"}).status_code == 200
     assert c_alice.post("/api/v1/auth/login", json={"username": "alice", "password": "freshpass789"}).status_code == 200
+
+
+def test_dual_lane_failover_pk_holdings_announcements_and_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from alphaforge.web.live_sync import (
+        CN_TZ,
+        classify_announcement_title,
+        decide_dual_lane_sync_action,
+        fetch_resilient_batch_quotes,
+    )
+
+    # 1. Dual-lane scheduler: intraday 5-min memory sync, 11:32 lunch persist, 15:08 close persist, night silent, backoff
+    t_mid = datetime(2026, 12, 30, 10, 15, tzinfo=CN_TZ)
+    act, _ = decide_dual_lane_sync_action(t_mid, "20261229", 0.0, "", 0.0, intraday_interval_min=5)
+    assert act == "memory_sync"
+    # Within 5 min of last sync -> none
+    act_cool, _ = decide_dual_lane_sync_action(t_mid, "20261229", t_mid.timestamp() - 120.0, "", 0.0, intraday_interval_min=5)
+    assert act_cool == "none"
+    # During 30-min error backoff -> none
+    act_bo, _ = decide_dual_lane_sync_action(t_mid, "20261229", 0.0, "", t_mid.timestamp() - 60.0, intraday_interval_min=5)
+    assert act_bo == "none"
+    # 11:35 lunch -> persist_sync once
+    t_lunch = datetime(2026, 12, 30, 11, 35, tzinfo=CN_TZ)
+    act_l, slot_l = decide_dual_lane_sync_action(t_lunch, "20261229", 0.0, "", 0.0)
+    assert act_l == "persist_sync" and slot_l == "20261230_lunch"
+    # 15:10 close -> persist_sync once, then night silent
+    t_cls = datetime(2026, 12, 30, 15, 10, tzinfo=CN_TZ)
+    act_c, slot_c = decide_dual_lane_sync_action(t_cls, "20261230", 0.0, "", 0.0)
+    assert act_c == "persist_sync" and slot_c == "20261230_close"
+    act_night, _ = decide_dual_lane_sync_action(t_cls, "20261230", t_cls.timestamp(), "20261230_close", 0.0)
+    assert act_night == "none"
+
+    # 2. 3-source failover: Tencent fails -> falls back to Sina cleanly!
+    def _broken_tencent(_u: str, _t: float) -> str:
+        raise RuntimeError("simulated tencent 403")
+
+    def _ok_sina(_u: str, _t: float) -> str:
+        cols = ["测试股", "10.0", "10.0", "10.5", "10.6", "9.9", "10.5", "10.5", "500000", "5200000"] + ["0"] * 20 + ["2026-12-30", "14:55:00", "00"]
+        return 'var hq_str_sh600519="' + ",".join(cols) + '";'
+
+    q_map, src_lbl = fetch_resilient_batch_quotes(
+        ["600519.SH"],
+        tencent_fetcher=_broken_tencent,
+        eastmoney_fetcher=_broken_tencent,
+        sina_fetcher=_ok_sina,
+    )
+    assert src_lbl == "新浪行情"
+    assert abs(q_map["600519.SH"]["raw_close"] - 10.5) < 1e-6
+
+    # 3. Announcement keyword radar
+    assert classify_announcement_title("关于控股股东减持股份的预披露公告")["level"] == "risk"
+    assert classify_announcement_title("2026年中期权益分派实施公告")["level"] == "good"
+    assert classify_announcement_title("第五届董事会决议公告")["level"] == "info"
+
+    # 4. End-to-end APIs: 30s live overlay, PK compare, thermometer, holdings health, announcements & push test
+    npz_path = _make_panel_file(tmp_path, seed=73, n_stocks=24)
+    base_p = load_panel_npz(npz_path)
+    s0, s1 = str(base_p.symbols[0]), str(base_p.symbols[1])
+    monkeypatch.setenv(
+        "ALPHAFORGE_BOOTSTRAP_USERS",
+        json.dumps([
+            {"username": "admin", "name": "管理员", "password": "adminpass", "role": "admin", "daily_limit": 50},
+            {"username": "mom", "name": "妈妈", "password": "mompass", "role": "member", "daily_limit": 20},
+        ]),
+    )
+
+    def _mock_live(url: str, _t: float) -> str:
+        lines = []
+        for sym, px in [(s0, "66.66"), (s1, "33.33")]:
+            num, exch = sym.split(".")
+            qc = f"{exch.lower()}{num}"
+            f = [""] * 55
+            f[1], f[2], f[3], f[4], f[5], f[6] = f"实时{num}", num, px, "65.00", "65.50", "8800"
+            f[30], f[32], f[33], f[34], f[37], f[38], f[39], f[44], f[45], f[46], f[53] = (
+                "20270105145800", "2.55", "67.00", "65.00", "55000", "0.85", "16.0", "400", "420", "1.9", "15.5"
+            )
+            lines.append(f'v_{qc}="' + "~".join(f) + '";')
+        return "\n".join(lines)
+
+    def _mock_ann(_url: str, _t: float) -> str:
+        return json.dumps({
+            "data": {
+                "list": [
+                    {"notice_date": "2026-12-28 00:00:00", "title": "某公司:股东减持计划公告", "art_code": "AN123"},
+                    {"notice_date": "2026-12-10 00:00:00", "title": "某公司:中期权益分派公告", "art_code": "AN124"},
+                ]
+            }
+        })
+
+    pushed: List[Tuple[str, bytes]] = []
+
+    def _mock_push(url: str, data: bytes, _hdr: Dict[str, str]) -> Tuple[int, str]:
+        pushed.append((url, data))
+        return 200, '{"code":200,"msg":"ok"}'
+
+    app = create_app(
+        data_path=str(npz_path),
+        data_dir=str(tmp_path / "full_suite_dir"),
+        api_token="",
+        app_mode="family",
+        require_login=True,
+        auto_sync=False,
+        quote_fetcher=_mock_live,
+        ann_fetcher=_mock_ann,
+        push_sender=_mock_push,
+        session_secret="full-feature-test-secret-key-32-chars",
+    )
+    c_mom = TestClient(app)
+    c_adm = TestClient(app)
+
+    assert c_mom.post("/api/v1/auth/login", json={"username": "mom", "password": "mompass"}).status_code == 200
+    # 30s live overlay on single stock
+    st_res = c_mom.get(f"/api/v1/family/stocks/{s0}?refresh=1").json()
+    assert st_res["quote"]["is_live"] is True
+    assert abs(st_res["quote"]["close"] - 66.66) < 0.02
+    assert st_res["quote"]["quote_time"] == "14:58"
+
+    # Announcements radar
+    ann_res = c_mom.get(f"/api/v1/family/stocks/{s0}/announcements").json()
+    assert ann_res["risk_count"] == 1
+    assert ann_res["items"][0]["level"] == "risk"
+    assert ann_res["items"][1]["level"] == "good"
+
+    # Two-stock PK compare
+    cmp_res = c_mom.get(f"/api/v1/family/compare?code_a={s0}&code_b={s1}").json()
+    assert len(cmp_res["rows"]) >= 8 and cmp_res["summary"]
+
+    # Market thermometer in daily review
+    rev_res = c_mom.get("/api/v1/family/daily-review").json()
+    assert 0.0 <= rev_res["thermometer"]["score"] <= 100.0
+    assert rev_res["thermometer"]["position_advice"]
+
+    # Personal holdings & 3 family risk redlines
+    h_res = c_mom.post("/api/v1/family/holdings", json={"ts_code": s0, "cost_price": 60.0, "shares": 1000}).json()
+    assert h_res["health"]["has_holdings"] is True
+    assert len(h_res["health"]["checks"]) == 3
+
+    # Admin configures & tests PushPlus WeChat daily closing briefing
+    assert c_adm.post("/api/v1/auth/login", json={"username": "admin", "password": "adminpass"}).status_code == 200
+    assert c_adm.post("/api/v1/admin/push", json={"channel": "pushplus", "target": "test_pp_token_12345", "enabled": True}).status_code == 200
+    pt = c_adm.post("/api/v1/admin/push/test")
+    assert pt.status_code == 200 and pt.json()["ok"] is True
+    assert len(pushed) == 1 and "pushplus" in pushed[0][0]

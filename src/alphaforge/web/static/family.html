@@ -12,9 +12,9 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/icon-180.png?v=2" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=2" />
   <title>家享诊股 · 极简股票体检助手</title>
-  <link rel="stylesheet" href="/static/family.css?v=9" />
+  <link rel="stylesheet" href="/static/family.css?v=10" />
   <script defer src="/static/vendor/lightweight-charts.js"></script>
-  <script defer src="/static/family.js?v=11"></script>
+  <script defer src="/static/family.js?v=12"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -72,12 +72,18 @@
               </div>
               <div class="hero-code" id="f-code">--</div>
             </div>
-            <button class="star-btn" id="btn-f-star">☆ 加自选</button>
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              <button class="star-btn" id="btn-open-compare" title="两只股票对比PK">⚖️ 对比</button>
+              <button class="star-btn" id="btn-f-star">☆ 加自选</button>
+            </div>
           </div>
 
           <div class="hero-price-strip">
             <div>
-              <div class="hero-price" id="f-close">--</div>
+              <div style="display:flex;align-items:baseline;gap:8px;">
+                <div class="hero-price" id="f-close">--</div>
+                <button class="refresh-mini-btn" id="btn-refresh-quote" title="立即刷新最新现价">↻ 刷新</button>
+              </div>
               <div class="hero-delta" id="f-delta">--</div>
             </div>
             <div class="score-ring-wrap" id="f-score-ring-wrap">
@@ -135,6 +141,18 @@
             <div class="plain-title">⚠️ 需要留意</div>
             <div id="f-cons-list"></div>
           </div>
+        </article>
+
+        <!-- Recent Official Announcements & Risk Radar -->
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">🚨 最新公告排雷</h2>
+              <p class="card-desc">自动标红减持 / 亏损 / 问询 / 质押，远离小道消息</p>
+            </div>
+            <span class="badge badge-slate" id="f-ann-badge">扫描中</span>
+          </div>
+          <div class="ann-list" id="f-ann-list"></div>
         </article>
 
         <!-- DeepSeek Server-Funded AI Advisor (Login & Quota Gated) -->
@@ -230,6 +248,21 @@
 
           <div class="verdict-banner" id="rev-headline">正在汇总全市场涨跌与资金数据…</div>
 
+          <!-- Market Valuation & Sentiment Thermometer (0-100°) -->
+          <div class="thermo-card" id="rev-thermo-card">
+            <div class="thermo-head">
+              <span class="thermo-title">🌡️ A股市场温度计</span>
+              <span class="thermo-val" id="rev-thermo-val">--°</span>
+            </div>
+            <div class="thermo-track">
+              <div class="thermo-pin" id="rev-thermo-pin" style="left:50%"></div>
+            </div>
+            <div class="thermo-scale">
+              <span>0° 冰点</span><span>50° 常温</span><span>100° 过热</span>
+            </div>
+            <div class="thermo-advice" id="rev-thermo-advice">正在评估全市场估值水位与保守总仓位参考…</div>
+          </div>
+
           <div class="idx-grid hidden" id="rev-indices"></div>
 
           <div class="breadth-wrap">
@@ -290,13 +323,25 @@
         </div>
       </section>
 
-      <!-- TAB 4: Personal Watchlist -->
+      <!-- TAB 4: Personal Watchlist & Conservative Holdings Health -->
       <section class="m-tab" id="tab-watchlist">
+        <article class="card hidden" id="f-holdings-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">💼 家庭持仓风控体检</h2>
+              <p class="card-desc">只放 3–5 年不急用的闲钱，守住分散与避雷底线</p>
+            </div>
+            <span class="badge badge-blue" id="f-hold-count-badge">0 只</span>
+          </div>
+          <div class="hold-kpi-row" id="f-hold-kpis"></div>
+          <div class="hold-checks" id="f-hold-checks"></div>
+        </article>
+
         <article class="card">
           <div class="card-head">
             <div>
               <h2 class="card-title" id="f-wl-title">我的自选股</h2>
-              <p class="card-desc" id="f-wl-desc">点击任意股票马上做体检</p>
+              <p class="card-desc" id="f-wl-desc">点击股票看体检，点「记持仓」可做家庭分散度检查</p>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
               <button class="text-btn hidden" id="btn-wl-clear" style="color:var(--muted);">清空全部</button>
@@ -396,9 +441,72 @@
 
       <div class="admin-section" style="margin-top:14px;">
         <div class="admin-sec-head">
+          <span class="admin-sec-title">📩 每日 15:15 微信收盘简报推送</span>
+          <span class="badge badge-slate" id="adm-push-badge">未配置</span>
+        </div>
+        <div class="admin-grid">
+          <select id="adm-push-ch" class="m-input">
+            <option value="">关闭推送</option>
+            <option value="pushplus">PushPlus 微信推送（免费）</option>
+            <option value="serverchan">Server酱 微信推送</option>
+            <option value="wecom">企业微信 Webhook</option>
+            <option value="feishu">飞书 Webhook</option>
+          </select>
+          <input type="password" id="adm-push-tgt" class="m-input" placeholder="粘贴 Token 或 Webhook（留空不改）" />
+        </div>
+        <div class="admin-row-actions">
+          <button class="m-btn m-btn-primary" id="btn-adm-push-save" style="flex:1;">保存推送配置</button>
+          <button class="pill-btn" id="btn-adm-push-test" style="height:42px;padding:0 14px;">📩 测试发一条</button>
+        </div>
+      </div>
+
+      <div class="admin-section" style="margin-top:14px;">
+        <div class="admin-sec-head">
           <span class="admin-sec-title">已有账号与今日额度</span>
         </div>
         <div id="admin-users-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Stock PK Compare Sheet (Buy A or Buy B?) -->
+  <div class="sheet hidden" id="sheet-compare">
+    <div class="sheet-head">
+      <div>
+        <div class="sheet-title">⚖️ 两只股票稳健 PK</div>
+        <div class="sheet-sub">不比谁涨得快，只比谁更稳、更抗跌、分红更实在</div>
+      </div>
+      <button class="close-x" data-close-sheet>✕</button>
+    </div>
+    <div class="sheet-body">
+      <div class="acct-summary" style="margin-bottom:10px;">
+        <b>当前股票 A：</b><span id="cmp-a-label">--</span>
+      </div>
+      <label class="m-lbl" for="cmp-search-input">挑选要对比的股票 B（点同行快捷项或直接搜索）</label>
+      <div class="quick-chips" id="cmp-peer-chips" style="padding-top:2px;margin-bottom:8px;"></div>
+      <input type="text" id="cmp-search-input" class="m-input" placeholder="输入股票名称/代码/拼音（如 长江电力 / 600900）" autocomplete="off" />
+      <div class="search-results hidden" id="cmp-search-results"></div>
+      <div id="cmp-result-box" style="margin-top:14px;"></div>
+    </div>
+  </div>
+
+  <!-- Personal Holding Input Sheet (Optional Cost & Shares) -->
+  <div class="sheet hidden" id="sheet-holding">
+    <div class="sheet-head">
+      <div>
+        <div class="sheet-title">💼 记一笔持仓（用于家庭风控体检）</div>
+        <div class="sheet-sub" id="hold-sheet-sub">仅保存在您个人账号，填 0 可清除持仓</div>
+      </div>
+      <button class="close-x" data-close-sheet>✕</button>
+    </div>
+    <div class="sheet-body">
+      <label class="m-lbl" for="hold-cost-input">买入成本价（元/股）</label>
+      <input type="number" step="0.01" min="0" id="hold-cost-input" class="m-input" placeholder="例如：38.50" />
+      <label class="m-lbl" for="hold-shares-input" style="margin-top:12px;">持有股数（股，1手=100股）</label>
+      <input type="number" step="100" min="0" id="hold-shares-input" class="m-input" placeholder="例如：500（填 0 表示清空该股持仓）" />
+      <div class="admin-row-actions" style="margin-top:16px;">
+        <button class="m-btn m-btn-primary" id="btn-hold-save" style="flex:1;">保存并做持仓体检</button>
+        <button class="m-btn m-btn-outline" id="btn-hold-clear">清除持仓</button>
       </div>
     </div>
   </div>

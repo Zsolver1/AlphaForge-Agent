@@ -1,9 +1,10 @@
-"""Incrementally extend an existing A-share MarketPanel (.npz) to the latest trading date via free BaoStock."""
+"""Incrementally extend an existing A-share MarketPanel (.npz or compact mmap dir) via free BaoStock + Tencent top-off."""
 
 from __future__ import annotations
 
 import argparse
 import pickle
+import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -16,9 +17,12 @@ from alphaforge.sandbox.panel import (
     MarketPanel,
     _build_tradability_masks,
     _compute_derived_fields,
+    load_panel_compact,
     load_panel_npz,
+    save_panel_compact,
     save_panel_npz,
 )
+from alphaforge.web.live_sync import build_updated_panel_from_quotes, fetch_tencent_batch_quotes
 
 
 def _ts_to_bs(ts_code: str) -> str:
@@ -51,19 +55,35 @@ def _fetch_chunk_worker(args: Tuple[List[str], str, str, int]) -> Dict[str, pd.D
             bs_code = _ts_to_bs(ts_code)
             if bs_code.startswith("bj."):
                 continue
-            rs = bs.query_history_k_data_plus(
-                bs_code,
-                "date,open,high,low,close,preclose,volume,amount,turn,pctChg,peTTM,pbMRQ,psTTM,isST",
-                start_date=start_iso,
-                end_date=end_date,
-                frequency="d",
-                adjustflag="3",
-            )
             rows: List[List[str]] = []
-            while rs.error_code == "0" and rs.next():
-                rows.append(rs.get_row_data())
+            fields_hdr: List[str] = []
+            for attempt in range(2):
+                try:
+                    rs = bs.query_history_k_data_plus(
+                        bs_code,
+                        "date,open,high,low,close,preclose,volume,amount,turn,pctChg,peTTM,pbMRQ,psTTM,isST",
+                        start_date=start_iso,
+                        end_date=end_date,
+                        frequency="d",
+                        adjustflag="3",
+                    )
+                    if rs.error_code != "0":
+                        raise RuntimeError(rs.error_msg)
+                    fields_hdr = list(rs.fields)
+                    rows = []
+                    while rs.error_code == "0" and rs.next():
+                        rows.append(rs.get_row_data())
+                    break
+                except Exception:
+                    if attempt == 0:
+                        try:
+                            bs.logout()
+                        except Exception:
+                            pass
+                        time.sleep(0.4)
+                        bs.login()
             if rows:
-                df = pd.DataFrame(rows, columns=rs.fields)
+                df = pd.DataFrame(rows, columns=fields_hdr)
                 df["trade_date"] = df["date"].str.replace("-", "", regex=False)
                 for col in (
                     "open",
@@ -81,7 +101,7 @@ def _fetch_chunk_worker(args: Tuple[List[str], str, str, int]) -> Dict[str, pd.D
                 ):
                     df[col] = df[col].map(_safe_float)
                 out[ts_code] = df
-            if i % 50 == 0 or i == len(chunk):
+            if i % 100 == 0 or i == len(chunk):
                 print(
                     f"[BaoStock w{worker_id}] {i}/{len(chunk)} ({len(out)} ok) in {time.perf_counter() - t0:.1f}s",
                     flush=True,
@@ -96,16 +116,45 @@ def _split_chunks(items: Sequence[str], n_chunks: int) -> List[List[str]]:
     return [list(items[i::n_c]) for i in range(n_c)]
 
 
+def _load_any_panel(in_path: Path) -> MarketPanel:
+    if in_path.is_dir() and (in_path / "meta.json").is_file():
+        loaded = load_panel_compact(in_path)
+        # Materialize mmap arrays into RAM so replacing `in_path` on Windows does not hit file locks
+        loaded.fields = {k: np.array(v, copy=True) for k, v in loaded.fields.items()}
+        return loaded
+    return load_panel_npz(in_path)
+
+
+def _save_any_panel(panel: MarketPanel, out_path: Path, *, max_days: int = 260) -> None:
+    if out_path.suffix.lower() == ".npz":
+        save_panel_npz(panel, out_path)
+        return
+    staging = out_path.parent / f".{out_path.name}_staging"
+    backup = out_path.parent / f".{out_path.name}_prev"
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    save_panel_compact(panel, staging, max_days=max_days)
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+    if out_path.exists():
+        out_path.rename(backup)
+    staging.rename(out_path)
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def extend_panel_via_baostock(
-    in_npz: Path,
-    out_npz: Path,
+    in_path: Path,
+    out_path: Path,
     end_date: str,
     *,
-    workers: int = 4,
+    workers: int = 6,
     max_stocks: int = 0,
+    max_days: int = 260,
+    top_off_tencent: bool = False,
     cache_pkl: Optional[Path] = None,
 ) -> MarketPanel:
-    old = load_panel_npz(in_npz)
+    old = _load_any_panel(in_path)
     last_old_date = str(old.dates[-1])
     last_iso = f"{last_old_date[:4]}-{last_old_date[4:6]}-{last_old_date[6:8]}"
     start_iso = (pd.Timestamp(last_iso) - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
@@ -325,9 +374,17 @@ def extend_panel_via_baostock(
         is_new_listing=masks["is_new_listing"],
         metadata=meta,
     )
-    save_panel_npz(updated, out_npz)
+    if top_off_tencent:
+        print("[Tencent] Topping off latest market close, names & BJ stocks ...", flush=True)
+        quotes = fetch_tencent_batch_quotes(updated.symbols)
+        if quotes:
+            updated, info = build_updated_panel_from_quotes(updated, quotes, source_name="baostock+tencent")
+            print(f"[Tencent] Top-off done: {info}", flush=True)
+
+    _save_any_panel(updated, out_path, max_days=max_days)
+    kept_days = min(updated.n_days, max_days) if (max_days > 0 and out_path.suffix.lower() != ".npz") else updated.n_days
     print(
-        f"Saved extended MarketPanel -> {out_npz} ({updated.n_days} days: {updated.dates[0]}..{updated.dates[-1]}, "
+        f"Saved extended MarketPanel -> {out_path} (kept {kept_days} days, latest {updated.dates[-1]}, "
         f"{updated.n_stocks} stocks)",
         flush=True,
     )
@@ -335,21 +392,25 @@ def extend_panel_via_baostock(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Incrementally update ashare_top500.npz via free BaoStock.")
-    parser.add_argument("--in-npz", default="data/processed/ashare_top500.npz")
-    parser.add_argument("--out-npz", default="data/processed/ashare_top500.npz")
-    parser.add_argument("--end-date", default="2026-12-25")
-    parser.add_argument("--workers", type=int, default=4)
+    parser = argparse.ArgumentParser(description="Incrementally update A-share MarketPanel (.npz or compact dir) via BaoStock.")
+    parser.add_argument("--in-path", "--in-npz", dest="in_path", default="data/processed/ashare_top500.npz")
+    parser.add_argument("--out-path", "--out-npz", dest="out_path", default="data/processed/ashare_top500.npz")
+    parser.add_argument("--end-date", default="2026-12-30")
+    parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--max-stocks", type=int, default=0)
+    parser.add_argument("--max-days", type=int, default=260, help="Retention window when saving compact mmap dir")
+    parser.add_argument("--top-off-tencent", action="store_true", help="Top off latest day + BJ quotes via Tencent")
     parser.add_argument("--cache-pkl", default="")
     args = parser.parse_args()
     cache_p = Path(args.cache_pkl) if args.cache_pkl else None
     extend_panel_via_baostock(
-        Path(args.in_npz),
-        Path(args.out_npz),
+        Path(args.in_path),
+        Path(args.out_path),
         end_date=args.end_date,
         workers=args.workers,
         max_stocks=args.max_stocks,
+        max_days=args.max_days,
+        top_off_tencent=bool(args.top_off_tencent),
         cache_pkl=cache_p,
     )
 

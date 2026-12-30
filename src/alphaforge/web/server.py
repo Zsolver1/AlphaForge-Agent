@@ -18,7 +18,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 import anyio
 import numpy as np
@@ -57,11 +57,15 @@ from alphaforge.web.analytics import (
     StockSearchIndex,
     WatchlistStore,
     build_family_daily_review,
+    build_family_holdings_health,
+    build_family_push_briefing,
     build_family_steady_picks,
     build_family_stock_check,
+    build_family_stock_compare,
     build_stock_detail,
     compute_market_overview,
     corr_health_label,
+    find_same_industry_peers,
     fmt_date,
     generate_daily_digest,
     humanize_reason,
@@ -82,13 +86,17 @@ from alphaforge.web.auth import (
 from alphaforge.web.live_sync import (
     CN_TZ,
     build_updated_panel_from_quotes,
+    decide_dual_lane_sync_action,
     expected_latest_trading_weekday,
+    fetch_live_quotes_for_codes,
     fetch_major_indices,
-    fetch_tencent_batch_quotes,
+    fetch_resilient_batch_quotes,
+    fetch_stock_announcements,
+    is_cn_trading_session,
     persist_synced_panel,
     read_compact_latest_date,
     resolve_active_synced_panel,
-    should_auto_sync_now,
+    send_family_daily_push,
 )
 from alphaforge.web.registry import (
     FactorRegistry,
@@ -223,15 +231,27 @@ class FamilyAIAskRequest(BaseModel):
     as_of_date: Optional[str] = None
 
 
-FAMILY_AI_SYSTEM_PROMPT = """你是一位耐心、温和、客观的家庭理财与股票体检顾问，服务对象是不懂量化术语的普通家庭长辈。
+class FamilyHoldingRequest(BaseModel):
+    ts_code: str = Field(..., min_length=1, max_length=24)
+    cost_price: float = Field(default=0.0, ge=0.0, le=100000.0)
+    shares: float = Field(default=0.0, ge=0.0, le=100000000.0)
+
+
+class AdminPushConfigRequest(BaseModel):
+    channel: str = Field(default="", max_length=24)
+    target: str = Field(default="", max_length=512)
+    enabled: bool = True
+
+
+FAMILY_AI_SYSTEM_PROMPT = """你是一位耐心、温和、极端重视本金安全的家庭理财顾问，服务对象是偏向稳健保守的股票小白长辈。
 请严格遵守以下规则：
 1. 只能引用下方「已核验行情与体检事实」中出现的真实数字，绝对禁止编造任何价格、涨跌幅、市盈率、分红率或预测目标价。
-2. 严禁使用晦涩量化术语（不要提 RankIC、ICIR、夏普、MMR、CGIR、因子权重、截断、DSL 等），全部用通俗易懂的大白话说明。
-3. 严禁承诺收益或给出确定性买卖指令（绝不说“稳赚”“必涨”“赶紧满仓”），强调理性与风险控制。
-4. 按以下 3 段简洁回复（总字数控制在 220 字以内，方便手机阅读）：
-   • 现状小结：一句话说清当前位置、综合体检分及突出亮点。
-   • 风险提醒：点出最需要注意的 1-2 个隐患（如追高乖离、波动偏大、估值偏贵、ST/涨跌停等）。
-   • 稳健建议：结合提问给出温和、审慎的观察思路，并附一句“仅供参考，股市有风险，切勿盲目追高或满仓”。"""
+2. 严禁使用晦涩专业黑话（不要提 RankIC、ICIR、夏普、MMR、CGIR、因子权重、DSL 等），全部用像“买菜、存定期、不把鸡蛋放一个篮子”一样的日常大白话解释。
+3. 严禁承诺收益或给出确定性买卖指令（绝不说“稳赚”“必涨”“满仓买”），永远优先强调本金安全、不追高、不用生活急钱炒股、不轻信小道消息。
+4. 按以下 3 段简洁回复（总字数控制在 220 字以内，方便长辈手机阅读）：
+   • 大白话现状：一句话说明这只股目前处于什么保守等级、稳不稳、贵不贵。
+   • 重点避坑提醒：点出最需要注意的 1-2 个风险（如回撤太大、近期追高、波动剧烈、分红偏低或亏损等）。
+   • 保守参考思路：结合仓位纪律给出温和谨慎的建议（如“先放自选观望”“分批小仓位留意”“高风险建议回避”），并附一句“仅供参考，股市有风险，切勿盲目追高或满仓”。"""
 
 
 def _resolve_server_deepseek_config() -> Optional[Dict[str, str]]:
@@ -282,13 +302,19 @@ class AppRuntimeState:
         self.sync_status: Dict[str, Any] = {
             "in_progress": False,
             "auto_sync_enabled": False,
+            "intraday_interval_min": 5,
             "last_sync_at": "",
             "last_trade_date": fmt_date(str(self.panel.dates[-1])),
             "last_matched": 0,
             "last_source": str(self.panel.metadata.get("sync_source", "内置盘面")),
+            "last_mode": "",
             "last_action": "",
             "last_error": "",
             "last_attempt_ts": 0.0,
+            "last_sync_ts": 0.0,
+            "last_error_ts": 0.0,
+            "last_persist_slot": "",
+            "last_push_date": "",
         }
         self.store = AlphaStore(self.data_dir / "cockpit_ledger.db")
         user_db = self.data_dir / "cockpit_user.db"
@@ -339,10 +365,18 @@ class AppRuntimeState:
     def sync_live_market(
         self,
         *,
+        persist: bool = True,
+        max_workers: int = 4,
         fetcher: Optional[Callable[[str, float], str]] = None,
+        sina_fetcher: Optional[Callable[[str, float], str]] = None,
+        eastmoney_fetcher: Optional[Callable[[str, float], str]] = None,
         max_days: int = 320,
     ) -> Dict[str, Any]:
-        """Fetch latest A-share closing/live quotes, persist to versioned compact dir, and hot-swap."""
+        """3-source resilient A-share sync (Tencent -> EastMoney -> Sina).
+
+        Supports zero-disk in-memory hot refresh (`persist=False`) during intraday 5-min ticks
+        and durable versioned SSD persistence (`persist=True`) at lunch/close checkpoints.
+        """
         if not self._sync_lock.acquire(blocking=False):
             raise RuntimeError("正在联网同步行情中，请几秒后再试。")
         t0 = time.perf_counter()
@@ -351,23 +385,39 @@ class AppRuntimeState:
         try:
             with self._panel_lock:
                 cur_panel = self.panel
-            quotes = fetch_tencent_batch_quotes(cur_panel.symbols, fetcher=fetcher)
+            quotes, source_label = fetch_resilient_batch_quotes(
+                cur_panel.symbols,
+                max_workers=max_workers,
+                tencent_fetcher=fetcher,
+                sina_fetcher=sina_fetcher,
+                eastmoney_fetcher=eastmoney_fetcher,
+            )
             if not quotes:
                 raise RuntimeError("未能从公开行情源拉取到有效股票数据，请稍后重试。")
-            updated, info = build_updated_panel_from_quotes(cur_panel, quotes, source_name="腾讯行情")
+            updated, info = build_updated_panel_from_quotes(cur_panel, quotes, source_name=source_label)
             if info["action"] != "up_to_date":
-                saved_dir = persist_synced_panel(updated, self.panels_dir, max_days=max_days)
-                reloaded = load_panel_compact(saved_dir)
-                new_index = StockSearchIndex(reloaded)
-                with self._panel_lock:
-                    self.data_path = str(saved_dir)
-                    self.panel = reloaded
-                    self.search_index = new_index
+                if persist:
+                    saved_dir = persist_synced_panel(updated, self.panels_dir, max_days=max_days)
+                    reloaded = load_panel_compact(saved_dir)
+                    new_index = StockSearchIndex(reloaded)
+                    with self._panel_lock:
+                        self.data_path = str(saved_dir)
+                        self.panel = reloaded
+                        self.search_index = new_index
+                else:
+                    new_index = StockSearchIndex(updated)
+                    with self._panel_lock:
+                        self.panel = updated
+                        self.search_index = new_index
             elapsed = round(time.perf_counter() - t0, 2)
+            now_ts = time.time()
             now_str = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            mode_lbl = "落盘持久化" if persist else "纯内存热更"
             res = {
                 "ok": True,
                 **info,
+                "persist": persist,
+                "mode_label": mode_lbl,
                 "date_min": fmt_date(str(self.panel.dates[0])),
                 "date_max": fmt_date(str(self.panel.dates[-1])),
                 "elapsed_sec": elapsed,
@@ -376,16 +426,20 @@ class AppRuntimeState:
             self.sync_status.update(
                 {
                     "last_sync_at": now_str,
+                    "last_sync_ts": now_ts,
                     "last_trade_date": res["date_max"],
                     "last_matched": int(info.get("matched", 0)),
-                    "last_source": str(info.get("source", "腾讯行情")),
+                    "last_source": source_label,
+                    "last_mode": mode_lbl,
                     "last_action": str(info.get("action", "")),
                     "last_error": "",
+                    "last_error_ts": 0.0,
                 }
             )
             return res
         except Exception as exc:
             self.sync_status["last_error"] = str(exc)
+            self.sync_status["last_error_ts"] = time.time()
             raise
         finally:
             self.sync_status["in_progress"] = False
@@ -486,7 +540,11 @@ def create_app(
     ai_cooldown_seconds: Optional[float] = None,
     auto_sync: Optional[bool] = None,
     quote_fetcher: Optional[Callable[[str, float], str]] = None,
+    sina_fetcher: Optional[Callable[[str, float], str]] = None,
+    eastmoney_fetcher: Optional[Callable[[str, float], str]] = None,
     index_fetcher: Optional[Callable[[str, float], str]] = None,
+    ann_fetcher: Optional[Callable[[str, float], str]] = None,
+    push_sender: Optional[Callable[[str, bytes, Dict[str, str]], Any]] = None,
     family_llm_factory: Optional[Callable[[Dict[str, str]], Any]] = None,
 ) -> FastAPI:
     expected_token = (api_token if api_token is not None else os.getenv("ALPHAFORGE_API_TOKEN", "")).strip()
@@ -514,6 +572,8 @@ def create_app(
     else:
         enable_auto_sync = (resolved_mode == "family") and not in_pytest
     state.sync_status["auto_sync_enabled"] = enable_auto_sync
+    intraday_min = max(0, min(60, int(os.getenv("ALPHAFORGE_INTRADAY_SYNC_MIN", "5"))))
+    state.sync_status["intraday_interval_min"] = intraday_min
     secret = resolve_session_secret(state.data_dir, explicit=session_secret)
     global_ai_cap = (
         int(global_daily_ai_limit)
@@ -597,27 +657,149 @@ def create_app(
                 raise HTTPException(status_code=403, detail="家庭版模式下该专业管理接口仅限管理员使用。")
 
     stop_auto_sync = threading.Event()
+    live_quote_cache: Dict[str, Tuple[float, Dict[str, Any], str]] = {}
+    ann_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+    indices_cache: Dict[str, Any] = {"ts": 0.0, "data": []}
+
+    def _resolve_push_config() -> Dict[str, Any]:
+        # Prefer admin-saved SQLite config; fallback to env vars
+        raw = state.watchlist_store.get_kv("family_push_config", "")
+        if raw:
+            try:
+                cfg = json.loads(raw)
+                if isinstance(cfg, dict) and cfg.get("channel") and cfg.get("target"):
+                    return {
+                        "channel": str(cfg["channel"]),
+                        "target": str(cfg["target"]),
+                        "enabled": bool(cfg.get("enabled", True)),
+                        "source": "admin_panel",
+                    }
+            except Exception:
+                pass
+        env_ch = os.getenv("ALPHAFORGE_PUSH_CHANNEL", "").strip().lower()
+        env_tgt = os.getenv("ALPHAFORGE_PUSH_TOKEN", "").strip() or os.getenv("ALPHAFORGE_PUSH_WEBHOOK", "").strip()
+        if env_ch and env_tgt:
+            return {"channel": env_ch, "target": env_tgt, "enabled": True, "source": "env"}
+        return {"channel": "", "target": "", "enabled": False, "source": "none"}
+
+    def _collect_all_family_watchlist_codes() -> List[str]:
+        users, _ = state.auth_store.list_users_with_usage()
+        seen: set = set()
+        ordered: List[str] = []
+        for u in users:
+            for c in state.watchlist_store.list_codes(owner=u["username"]):
+                if c not in seen:
+                    seen.add(c)
+                    ordered.append(c)
+        return ordered
+
+    def _send_closing_push_now() -> Dict[str, Any]:
+        cfg = _resolve_push_config()
+        if not cfg["enabled"] or not cfg["channel"] or not cfg["target"]:
+            raise ValueError("尚未配置微信/消息推送通道（请在下方选择 PushPlus 或 Server酱 并填入 Token）。")
+        target_date = str(state.panel.dates[-1])
+        idx_data = fetch_major_indices(fetcher=index_fetcher) if (index_fetcher is not None or not in_pytest) else []
+        wl_codes = _collect_all_family_watchlist_codes()
+        title, md = build_family_push_briefing(
+            state.panel,
+            as_of_date=target_date,
+            watchlist_codes=wl_codes,
+            indices=idx_data,
+        )
+        return send_family_daily_push(cfg["channel"], cfg["target"], title, md, sender=push_sender)
+
+    def _get_live_quotes_cached(codes: List[str], *, force: bool = False) -> Tuple[Dict[str, Dict[str, Any]], str]:
+        """Fast-lane 30s cached single/watchlist live quote lookup (Tencent 0.06s -> Sina 0.03s)."""
+        if not codes:
+            return {}, ""
+        can_network = (quote_fetcher is not None) or (sina_fetcher is not None) or (not in_pytest)
+        if not can_network:
+            return {}, ""
+        now_cn = datetime.now(CN_TZ)
+        if not force and quote_fetcher is None and sina_fetcher is None and not is_cn_trading_session(now_cn):
+            return {}, ""
+
+        now_ts = time.time()
+        ttl = 5.0 if force else 30.0
+        out: Dict[str, Dict[str, Any]] = {}
+        missing: List[str] = []
+        src_used = ""
+        for c in codes:
+            cached = live_quote_cache.get(c)
+            if cached and (now_ts - cached[0]) < ttl:
+                out[c] = cached[1]
+                src_used = src_used or cached[2]
+            else:
+                missing.append(c)
+
+        if missing:
+            fetched, src = fetch_live_quotes_for_codes(
+                missing,
+                timeout=4.0,
+                tencent_fetcher=quote_fetcher,
+                sina_fetcher=sina_fetcher,
+            )
+            if fetched:
+                src_used = src or src_used
+                if len(live_quote_cache) > 600:
+                    live_quote_cache.clear()
+                for k, v in fetched.items():
+                    live_quote_cache[k] = (now_ts, v, src)
+                    out[k] = v
+        return out, src_used
 
     def _auto_sync_worker() -> None:
-        if stop_auto_sync.wait(20.0):
+        if stop_auto_sync.wait(15.0):
             return
         while not stop_auto_sync.is_set():
             try:
                 now_cn = datetime.now(CN_TZ)
                 last_date = str(state.panel.dates[-1])
-                last_attempt = float(state.sync_status.get("last_attempt_ts") or 0.0)
-                if should_auto_sync_now(now_cn, last_date, last_attempt):
-                    res = state.sync_live_market(fetcher=quote_fetcher)
+                action, slot = decide_dual_lane_sync_action(
+                    now_cn,
+                    last_date,
+                    float(state.sync_status.get("last_sync_ts") or 0.0),
+                    str(state.sync_status.get("last_persist_slot") or ""),
+                    float(state.sync_status.get("last_error_ts") or 0.0),
+                    intraday_interval_min=intraday_min,
+                    error_backoff_sec=1800.0,
+                )
+                if action in ("memory_sync", "persist_sync"):
+                    is_persist = action == "persist_sync"
+                    res = state.sync_live_market(
+                        persist=is_persist,
+                        max_workers=4,
+                        fetcher=quote_fetcher,
+                        sina_fetcher=sina_fetcher,
+                        eastmoney_fetcher=eastmoney_fetcher,
+                    )
+                    if is_persist and slot:
+                        state.sync_status["last_persist_slot"] = slot
                     logger.info(
-                        "Auto-synced A-share close: %s (%s/%s stocks, %.2fs)",
+                        "Dual-lane auto-sync [%s via %s]: %s (%s/%s stocks, %.2fs)",
+                        res.get("mode_label"),
+                        res.get("last_source", res.get("source")),
                         res.get("date_max"),
                         res.get("matched"),
                         res.get("n_stocks"),
                         res.get("elapsed_sec", 0.0),
                     )
+                    # Trigger daily 15:15 WeChat closing briefing once after official close persist!
+                    if slot.endswith("_close"):
+                        today_str = now_cn.strftime("%Y%m%d")
+                        if state.sync_status.get("last_push_date") != today_str:
+                            cfg = _resolve_push_config()
+                            if cfg["enabled"] and cfg["channel"] and cfg["target"]:
+                                try:
+                                    _send_closing_push_now()
+                                    state.sync_status["last_push_date"] = today_str
+                                    logger.info("Sent daily WeChat closing briefing (%s)", cfg["channel"])
+                                except Exception as p_exc:
+                                    logger.warning("Daily closing push failed: %s", p_exc)
             except Exception as exc:
-                logger.warning("Auto-sync attempt skipped/failed: %s", exc)
-            if stop_auto_sync.wait(600.0):
+                logger.warning("Auto-sync attempt skipped/failed (30-min backoff): %s", exc)
+            # Check every 60s so 5-min intraday ticks and 11:32 / 15:08 checkpoints stay punctual
+            if stop_auto_sync.wait(60.0):
                 break
 
     @asynccontextmanager
@@ -819,7 +1001,15 @@ def create_app(
     async def post_market_sync() -> Dict[str, Any]:
         try:
             with anyio.fail_after(45.0):
-                res = await anyio.to_thread.run_sync(lambda: state.sync_live_market(fetcher=quote_fetcher))
+                res = await anyio.to_thread.run_sync(
+                    lambda: state.sync_live_market(
+                        persist=True,
+                        max_workers=6,
+                        fetcher=quote_fetcher,
+                        sina_fetcher=sina_fetcher,
+                        eastmoney_fetcher=eastmoney_fetcher,
+                    )
+                )
             return sanitize_json(res)
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail="联网同步超时，请稍后再试。") from exc
@@ -827,6 +1017,51 @@ def create_app(
             raise HTTPException(status_code=409 if "正在" in str(exc) else 502, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"联网同步行情失败：{exc}") from exc
+
+    @app.get("/api/v1/admin/push", dependencies=[Depends(require_admin)])
+    def get_admin_push() -> Dict[str, Any]:
+        cfg = _resolve_push_config()
+        # Never return raw token back to browser — return masked preview only
+        raw_t = cfg["target"]
+        masked = (raw_t[:4] + "****" + raw_t[-4:]) if len(raw_t) > 10 else ("****" if raw_t else "")
+        return sanitize_json(
+            {
+                "configured": bool(cfg["channel"] and cfg["target"]),
+                "enabled": cfg["enabled"],
+                "channel": cfg["channel"],
+                "target_masked": masked,
+                "source": cfg["source"],
+                "last_push_date": state.sync_status.get("last_push_date", ""),
+            }
+        )
+
+    @app.post("/api/v1/admin/push", dependencies=[Depends(require_admin)])
+    def post_admin_push(req: AdminPushConfigRequest) -> Dict[str, Any]:
+        ch = (req.channel or "").strip().lower()
+        tgt = (req.target or "").strip()
+        if not ch:
+            state.watchlist_store.set_kv("family_push_config", "")
+            return {"ok": True, "configured": False}
+        if ch not in ("pushplus", "serverchan", "wecom", "feishu"):
+            raise HTTPException(status_code=400, detail="推送通道仅支持 pushplus / serverchan / wecom / feishu。")
+        if not tgt:
+            existing = _resolve_push_config()
+            tgt = existing.get("target", "")
+        if not tgt:
+            raise HTTPException(status_code=400, detail="请填写推送 Token 或 Webhook 地址。")
+        state.watchlist_store.set_kv(
+            "family_push_config",
+            json.dumps({"channel": ch, "target": tgt, "enabled": bool(req.enabled)}, ensure_ascii=False),
+        )
+        return {"ok": True, "configured": True, "channel": ch, "enabled": bool(req.enabled)}
+
+    @app.post("/api/v1/admin/push/test", dependencies=[Depends(require_admin)])
+    async def post_admin_push_test() -> Dict[str, Any]:
+        try:
+            res = await anyio.to_thread.run_sync(_send_closing_push_now)
+            return sanitize_json(res)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"推送测试失败：{exc}") from exc
 
     @app.get("/api/v1/bootstrap")
     def get_bootstrap() -> Dict[str, Any]:
@@ -907,32 +1142,56 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=404, detail=f"未找到股票或计算失败：{exc}") from exc
 
-    def _enrich_watchlist(as_of_date: str, *, owner: str = "default") -> List[Dict[str, Any]]:
+    def _enrich_watchlist(
+        as_of_date: str,
+        *,
+        owner: str = "default",
+        live_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
         d_idx = state.panel.date_index(as_of_date)
         sym_set = {str(s) for s in state.panel.symbols}
         codes = state.watchlist_store.list_codes(owner=owner)
+        holdings = state.watchlist_store.list_holdings(owner=owner) if owner != "default" else {}
         items: List[Dict[str, Any]] = []
         for code in codes:
             if code not in sym_set:
                 continue
             idx = state.panel.symbol_index(code)
+            cl = safe_float(state.panel.fields["raw_close"][d_idx, idx])
+            pct = safe_float(state.panel.fields["pct_chg"][d_idx, idx])
+            is_live = False
+            lq = (live_quotes or {}).get(code)
+            if lq and safe_float(lq.get("raw_close")):
+                cl = safe_float(lq.get("raw_close"))
+                if safe_float(lq.get("pct_chg")) is not None:
+                    pct = safe_float(lq.get("pct_chg"))
+                is_live = True
+            h = holdings.get(code)
             items.append(
                 {
                     "ts_code": code,
                     "name": str(state.panel.names[idx]),
                     "industry": str(state.panel.industries[idx]),
-                    "close": safe_float(state.panel.fields["raw_close"][d_idx, idx]),
-                    "pct_chg": safe_float(state.panel.fields["pct_chg"][d_idx, idx]),
+                    "close": cl,
+                    "pct_chg": round(pct, 2) if pct is not None else None,
+                    "is_live": is_live,
+                    "holding": h,
                 }
             )
         return items
 
     @app.get("/api/v1/watchlist")
-    def get_watchlist(request: Request, as_of: Optional[str] = None) -> Dict[str, Any]:
+    async def get_watchlist(request: Request, as_of: Optional[str] = None, refresh: int = 0) -> Dict[str, Any]:
         target_date = as_of or str(state.panel.dates[max(0, state.panel.n_days - 16)])
         user = get_current_user(request)
         owner = user["username"] if user else "default"
-        return sanitize_json({"owner": owner, "items": _enrich_watchlist(target_date, owner=owner)})
+        codes = state.watchlist_store.list_codes(owner=owner)
+        live_q: Dict[str, Dict[str, Any]] = {}
+        if codes and target_date == str(state.panel.dates[-1]):
+            live_q, _ = await anyio.to_thread.run_sync(
+                lambda: _get_live_quotes_cached(codes, force=bool(refresh))
+            )
+        return sanitize_json({"owner": owner, "items": _enrich_watchlist(target_date, owner=owner, live_quotes=live_q)})
 
     @app.post("/api/v1/family/watchlist/toggle")
     def post_family_watchlist_toggle(
@@ -957,20 +1216,115 @@ def create_app(
         state.watchlist_store.clear_owner(owner=user["username"])
         return sanitize_json({"ok": True, "items": []})
 
+    @app.post("/api/v1/family/holdings")
+    async def post_family_holding(
+        req: FamilyHoldingRequest,
+        request: Request,
+        as_of: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        user = require_logged_in(request)
+        resolved = state.search_index.resolve_token(req.ts_code)
+        if not resolved:
+            raise HTTPException(status_code=404, detail=f"未在当前行情池中找到标的：{req.ts_code}")
+        owner = user["username"]
+        if req.shares > 0 and req.cost_price > 0:
+            state.watchlist_store.add_codes([resolved], owner=owner)
+        holdings = state.watchlist_store.upsert_holding(
+            owner=owner,
+            ts_code=resolved,
+            cost_price=req.cost_price,
+            shares=req.shares,
+        )
+        target_date = as_of or str(state.panel.dates[-1])
+        live_q, live_src = await anyio.to_thread.run_sync(lambda: _get_live_quotes_cached(list(holdings.keys())))
+        health = build_family_holdings_health(
+            state.panel, holdings, as_of_date=target_date, live_quotes=live_q, live_source=live_src
+        )
+        return sanitize_json({"ok": True, "holdings": holdings, "health": health})
+
+    @app.get("/api/v1/family/holdings/health")
+    async def get_family_holdings_health(request: Request, as_of: Optional[str] = None) -> Dict[str, Any]:
+        user = require_logged_in(request)
+        owner = user["username"]
+        holdings = state.watchlist_store.list_holdings(owner=owner)
+        target_date = as_of or str(state.panel.dates[-1])
+        live_q, live_src = await anyio.to_thread.run_sync(lambda: _get_live_quotes_cached(list(holdings.keys())))
+        return build_family_holdings_health(
+            state.panel, holdings, as_of_date=target_date, live_quotes=live_q, live_source=live_src
+        )
+
+    @app.get("/api/v1/family/compare")
+    async def get_family_compare(
+        code_a: str,
+        code_b: str,
+        as_of: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        ra = state.search_index.resolve_token(code_a)
+        rb = state.search_index.resolve_token(code_b)
+        if not ra or not rb:
+            raise HTTPException(status_code=404, detail="未找到要对比的股票，请重新选择。")
+        target_date = as_of or str(state.panel.dates[-1])
+        live_q, live_src = await anyio.to_thread.run_sync(lambda: _get_live_quotes_cached([ra, rb]))
+        return build_family_stock_compare(
+            state.panel,
+            ra,
+            rb,
+            as_of_date=target_date,
+            live_a=live_q.get(ra),
+            live_b=live_q.get(rb),
+            live_source=live_src,
+        )
+
+    @app.get("/api/v1/family/stocks/{code}/announcements")
+    async def get_family_stock_announcements(code: str, limit: int = Query(default=5, ge=1, le=8)) -> Dict[str, Any]:
+        resolved = state.search_index.resolve_token(code) or code
+        now_ts = time.time()
+        cached = ann_cache.get(resolved)
+        if cached and (now_ts - cached[0]) < 1800.0:
+            items = cached[1][:limit]
+        elif ann_fetcher is not None or not in_pytest:
+            items = await anyio.to_thread.run_sync(
+                lambda: fetch_stock_announcements(resolved, limit=limit, fetcher=ann_fetcher)
+            )
+            if len(ann_cache) > 500:
+                ann_cache.clear()
+            ann_cache[resolved] = (now_ts, items)
+        else:
+            items = []
+        risk_cnt = sum(1 for it in items if it.get("level") == "risk")
+        return sanitize_json({"ts_code": resolved, "risk_count": risk_cnt, "items": items})
+
     @app.get("/api/v1/family/stocks/{code}")
-    def get_family_stock_check(
+    async def get_family_stock_check(
         code: str,
         request: Request,
         as_of: Optional[str] = None,
         lookback: int = Query(default=60, ge=10, le=260),
+        refresh: int = Query(default=0, ge=0, le=1),
     ) -> Dict[str, Any]:
         target_date = as_of or str(state.panel.dates[-1])
+        resolved = state.search_index.resolve_token(code) or code
+        live_q: Optional[Dict[str, Any]] = None
+        live_src = ""
+        if target_date == str(state.panel.dates[-1]):
+            lq_map, live_src = await anyio.to_thread.run_sync(
+                lambda: _get_live_quotes_cached([resolved], force=bool(refresh))
+            )
+            live_q = lq_map.get(resolved)
         try:
-            res = build_family_stock_check(state.panel, code, as_of_date=target_date, lookback=lookback)
+            res = build_family_stock_check(
+                state.panel,
+                resolved,
+                as_of_date=target_date,
+                lookback=lookback,
+                live_quote=live_q,
+                live_source=live_src,
+            )
             user = get_current_user(request)
             owner = user["username"] if user else "default"
             wl = set(state.watchlist_store.list_codes(owner=owner))
             res["in_watchlist"] = res["quote"]["ts_code"] in wl
+            res["peers"] = find_same_industry_peers(state.panel, res["quote"]["ts_code"], as_of_date=target_date, limit=4)
             return res
         except Exception as exc:
             raise HTTPException(status_code=404, detail=f"未找到该股票：{exc}") from exc
@@ -984,8 +1338,6 @@ def create_app(
         target_date = as_of or str(state.panel.dates[-1])
         clean_mode = mode if mode in ("defensive_value", "low_vol") else "defensive_value"
         return build_family_steady_picks(state.panel, as_of_date=target_date, mode=clean_mode, top_k=top_k)
-
-    indices_cache: Dict[str, Any] = {"ts": 0.0, "data": []}
 
     @app.get("/api/v1/family/daily-review")
     async def get_family_daily_review(as_of: Optional[str] = None) -> Dict[str, Any]:

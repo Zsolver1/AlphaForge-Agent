@@ -16,6 +16,7 @@
     watchlist: [],
     lastDetail: null,
     lastReview: null,
+    holdingEditCode: "",
     chart: null,
     chartRo: null,
     fontLarge: localStorage.getItem("af_family_large_font") === "1",
@@ -109,7 +110,10 @@
     window.scrollTo({ top: 0, behavior: "instant" });
     if (tabName === "review") loadDailyReview();
     if (tabName === "picks") loadPicks();
-    if (tabName === "watchlist") renderWatchlistTab();
+    if (tabName === "watchlist") {
+      renderWatchlistTab();
+      loadHoldingsHealth();
+    }
   }
 
   /* ---------------- Auth & DeepSeek Quota Status ---------------- */
@@ -315,29 +319,41 @@
     }
     box.innerHTML = state.watchlist
       .map(
-        (w) => `
+        (w) => {
+          const hTxt = w.holding && w.holding.shares > 0
+            ? ` · 持 ${Math.round(w.holding.shares)}股 (成本${fmtNum(w.holding.cost_price)})`
+            : "";
+          const liveTag = w.is_live ? `<span class="live-pill">实时</span>` : "";
+          return `
         <div class="wl-item" data-code="${esc(w.ts_code)}">
           <div>
-            <div class="pick-name">${esc(w.name)}</div>
-            <div class="pick-meta">${esc(w.ts_code)} · ${esc(w.industry)}</div>
+            <div class="pick-name">${esc(w.name)}${liveTag}</div>
+            <div class="pick-meta">${esc(w.ts_code)} · ${esc(w.industry)}${esc(hTxt)}</div>
           </div>
-          <div style="display:flex;align-items:center;gap:12px;">
+          <div style="display:flex;align-items:center;gap:8px;">
             <div style="text-align:right;">
-              <div style="font-size:17px;font-weight:700;">${fmtNum(w.close)}</div>
-              <div class="${pctCls(w.pct_chg)}" style="font-size:13.5px;font-weight:600;">${fmtPct(w.pct_chg)}</div>
+              <div style="font-size:16.5px;font-weight:700;">${fmtNum(w.close)}</div>
+              <div class="${pctCls(w.pct_chg)}" style="font-size:13px;font-weight:600;">${fmtPct(w.pct_chg)}</div>
             </div>
-            ${loggedIn ? `<button class="wl-del-btn" data-rm="${esc(w.ts_code)}">移除</button>` : ""}
+            ${loggedIn ? `<button class="wl-hold-btn" data-hold="${esc(w.ts_code)}" data-hname="${esc(w.name)}">${w.holding ? "改持仓" : "记持仓"}</button><button class="wl-del-btn" data-rm="${esc(w.ts_code)}">移出</button>` : ""}
           </div>
         </div>
-      `
+      `;
+        }
       )
       .join("");
 
     $$("#f-wl-list .wl-item").forEach((row) => {
       row.addEventListener("click", (e) => {
-        if (e.target.closest("[data-rm]")) return;
+        if (e.target.closest("[data-rm]") || e.target.closest("[data-hold]")) return;
         selectStock(row.dataset.code);
         switchTab("check");
+      });
+    });
+    $$("#f-wl-list [data-hold]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openHoldingSheet(btn.dataset.hold, btn.dataset.hname);
       });
     });
     $$("#f-wl-list [data-rm]").forEach((btn) => {
@@ -346,6 +362,70 @@
         await toggleStar(btn.dataset.rm);
       });
     });
+  }
+
+  function openHoldingSheet(code, name) {
+    state.holdingEditCode = code;
+    const found = state.watchlist.find((x) => x.ts_code === code);
+    const h = found && found.holding ? found.holding : null;
+    $("#hold-sheet-sub").textContent = `${name}（${code}）· 仅保存在您个人账号，填 0 可清空`;
+    $("#hold-cost-input").value = h ? String(h.cost_price) : "";
+    $("#hold-shares-input").value = h ? String(Math.round(h.shares)) : "";
+    openSheet("#sheet-holding");
+  }
+
+  async function saveHolding(clearMode = false) {
+    if (!state.holdingEditCode) return;
+    const cost = clearMode ? 0 : Number($("#hold-cost-input").value || 0);
+    const shares = clearMode ? 0 : Number($("#hold-shares-input").value || 0);
+    try {
+      const res = await api(`/api/v1/family/holdings?as_of=${encodeURIComponent(state.asOf)}`, {
+        method: "POST",
+        body: JSON.stringify({ ts_code: state.holdingEditCode, cost_price: cost, shares }),
+      });
+      closeSheets();
+      await loadWatchlist();
+      renderHoldingsHealth(res.health);
+      toast(clearMode || shares <= 0 ? "已清除该股持仓记录" : "持仓已保存，风控体检已更新");
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  async function loadHoldingsHealth() {
+    if (!state.auth || !state.auth.user || !state.asOf) {
+      $("#f-holdings-card").classList.add("hidden");
+      return;
+    }
+    try {
+      const res = await api(`/api/v1/family/holdings/health?as_of=${encodeURIComponent(state.asOf)}`);
+      renderHoldingsHealth(res);
+    } catch {
+      $("#f-holdings-card").classList.add("hidden");
+    }
+  }
+
+  function renderHoldingsHealth(h) {
+    const card = $("#f-holdings-card");
+    if (!h || !h.has_holdings) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+    $("#f-hold-count-badge").textContent = `${h.count} 只持仓`;
+    const pnlCls = pctCls(h.total_pnl_rmb);
+    const pnlSign = Number(h.total_pnl_rmb) >= 0 ? "+" : "";
+    $("#f-hold-kpis").innerHTML = `
+      <div class="hold-kpi"><span>总市值(元)</span><b>${Math.round(h.total_market_value).toLocaleString()}</b></div>
+      <div class="hold-kpi"><span>累计盈亏</span><b class="${pnlCls}">${pnlSign}${Math.round(h.total_pnl_rmb).toLocaleString()}</b></div>
+      <div class="hold-kpi"><span>总收益率</span><b class="${pnlCls}">${fmtPct(h.total_pnl_pct)}</b></div>
+    `;
+    $("#f-hold-checks").innerHTML = (h.checks || [])
+      .map((c) => {
+        const icon = c.status === "pass" ? "🟢" : c.status === "fail" ? "🔴" : "🟡";
+        return `<div class="hold-chk-row ${esc(c.status)}">${icon} <b>${esc(c.name)}</b>：${esc(c.note)}</div>`;
+      })
+      .join("");
   }
 
   function syncStarButton() {
@@ -433,7 +513,7 @@
   }
 
   /* ---------------- Stock Health Detail & Signal Cards ---------------- */
-  async function selectStock(code) {
+  async function selectStock(code, forceRefresh = false) {
     if (!code) return;
     state.selectedCode = code;
     renderQuickChips();
@@ -441,12 +521,124 @@
     $("#f-ai-reply").classList.add("hidden");
     try {
       const detail = await api(
-        `/api/v1/family/stocks/${encodeURIComponent(code)}?as_of=${encodeURIComponent(state.asOf)}&lookback=${state.lookback}`
+        `/api/v1/family/stocks/${encodeURIComponent(code)}?as_of=${encodeURIComponent(state.asOf)}&lookback=${state.lookback}${forceRefresh ? "&refresh=1" : ""}`
       );
       state.lastDetail = detail;
       renderDetail(detail);
+      loadAnnouncements(detail.quote.ts_code);
     } catch (err) {
       toast(err.message);
+    }
+  }
+
+  async function loadAnnouncements(code) {
+    const box = $("#f-ann-list");
+    const badge = $("#f-ann-badge");
+    if (!box) return;
+    badge.className = "badge badge-slate";
+    badge.textContent = "扫描中";
+    box.innerHTML = `<div class="card-desc">正在检查最新官方公告…</div>`;
+    try {
+      const res = await api(`/api/v1/family/stocks/${encodeURIComponent(code)}/announcements?limit=5`);
+      const items = res.items || [];
+      if (!items.length) {
+        badge.textContent = "暂无公告";
+        box.innerHTML = `<div class="card-desc">近期未拉取到公开公告（不影响核心行情体检）。</div>`;
+        return;
+      }
+      if (res.risk_count > 0) {
+        badge.className = "badge badge-fail";
+        badge.textContent = `⚠ 发现 ${res.risk_count} 条警示`;
+      } else {
+        badge.className = "badge badge-pass";
+        badge.textContent = "近期无雷区关键词";
+      }
+      box.innerHTML = items
+        .map((it) => {
+          const bCls = it.level === "risk" ? "badge-fail" : it.level === "good" ? "badge-pass" : "badge-slate";
+          return `
+            <div class="ann-row ann-${esc(it.level)}">
+              <div class="ann-top">
+                <span class="ann-date">${esc(it.date)}</span>
+                <span class="badge ${bCls}">${esc(it.tag)}</span>
+              </div>
+              <div class="ann-title">${esc(it.title)}</div>
+              <div class="ann-actions">
+                <button class="ann-ai-btn" data-ann-q="${esc(it.title)}">🤖 翻译人话</button>
+                ${it.url ? `<a class="text-link" style="font-size:12.5px;" href="${esc(it.url)}" target="_blank" rel="noopener">看原文 →</a>` : ""}
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      box.querySelectorAll("[data-ann-q]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const q = `请用大白话给股票小白解释一下这条最新公告意味着什么、是利好还是需要防备的风险：「${btn.dataset.annQ.slice(0, 120)}」`;
+          $("#f-ai-reply").scrollIntoView({ behavior: "smooth", block: "center" });
+          askFamilyAI(q);
+        });
+      });
+    } catch {
+      badge.textContent = "暂不可用";
+      box.innerHTML = `<div class="card-desc">公告接口暂时繁忙，稍后可重试。</div>`;
+    }
+  }
+
+  /* ---------------- Two-Stock PK Comparison Sheet ---------------- */
+  function openCompareSheet() {
+    if (!state.lastDetail) return;
+    const qa = state.lastDetail.quote;
+    $("#cmp-a-label").textContent = `${qa.name}（${qa.ts_code} · ${qa.industry}）`;
+    $("#cmp-search-input").value = "";
+    $("#cmp-search-results").classList.add("hidden");
+    $("#cmp-result-box").innerHTML = `<div class="card-desc" style="text-align:center;padding:18px 0;">点上面同行股票或搜索任意股票，立即生成偏保守 PK 对比表</div>`;
+
+    const peers = state.lastDetail.peers || [];
+    const chips = $("#cmp-peer-chips");
+    chips.innerHTML = peers
+      .map((p) => `<button class="q-chip" data-cmp-b="${esc(p.ts_code)}">vs ${esc(p.name)}</button>`)
+      .join("");
+    chips.querySelectorAll("[data-cmp-b]").forEach((b) => {
+      b.addEventListener("click", () => runCompare(qa.ts_code, b.dataset.cmpB));
+    });
+    openSheet("#sheet-compare");
+  }
+
+  async function runCompare(codeA, codeB) {
+    const box = $("#cmp-result-box");
+    box.innerHTML = `<div class="card-desc">正在按两层五维模型对比中…</div>`;
+    $("#cmp-search-results").classList.add("hidden");
+    try {
+      const d = await api(
+        `/api/v1/family/compare?code_a=${encodeURIComponent(codeA)}&code_b=${encodeURIComponent(codeB)}&as_of=${encodeURIComponent(state.asOf)}`
+      );
+      const warnCls = d.overall_winner === "none" ? " cmp-warn" : "";
+      const rowsHtml = (d.rows || [])
+        .map(
+          (r) => `
+          <tr>
+            <td>${esc(r.label)}</td>
+            <td class="${r.winner === "a" ? "cmp-win" : ""}">${esc(r.a_text)}</td>
+            <td class="${r.winner === "b" ? "cmp-win" : ""}">${esc(r.b_text)}</td>
+          </tr>
+        `
+        )
+        .join("");
+      box.innerHTML = `
+        <div class="cmp-summary${warnCls}">${esc(d.summary)}</div>
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th>对比维度</th>
+              <th>${esc(d.a.quote.name)}<br/><span style="font-size:11.5px;color:var(--muted);">${esc(d.a.health.grade_label)}</span></th>
+              <th>${esc(d.b.quote.name)}<br/><span style="font-size:11.5px;color:var(--muted);">${esc(d.b.health.grade_label)}</span></th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      `;
+    } catch (err) {
+      box.innerHTML = `<div class="err-txt">${esc(err.message)}</div>`;
     }
   }
 
@@ -456,7 +648,10 @@
     const items = detail.rules || [];
 
     $("#f-name").textContent = q.name;
-    $("#f-code").textContent = `${q.ts_code} · 截至 ${q.as_of_formatted} 收盘`;
+    const statusLabel = q.is_live
+      ? `<span class="live-pill">🟢 盘中实时 ${esc(q.quote_time || "")}</span>`
+      : `截至 ${esc(q.as_of_formatted)} 收盘`;
+    $("#f-code").innerHTML = `${esc(q.ts_code)} · ${statusLabel}`;
     $("#f-industry").textContent = q.industry;
     const aiHint = $("#f-ai-target-hint");
     if (aiHint) {
@@ -679,6 +874,15 @@
             : "warn"
       }`;
 
+      const th = d.thermometer;
+      if (th) {
+        const sc = Math.max(0, Math.min(100, Number(th.score || 50)));
+        $("#rev-thermo-val").textContent = `${sc.toFixed(0)}° · ${th.label}`;
+        $("#rev-thermo-pin").style.left = `${sc}%`;
+        const peBit = th.pe_median ? `全市场中位PE ${th.pe_median}倍` + (th.pe_hist_pct !== null ? `（历史 ${th.pe_hist_pct}% 分位）` : "") + "；" : "";
+        $("#rev-thermo-advice").textContent = `${peBit}${th.position_advice || ""}`;
+      }
+
       const idxWrap = $("#rev-indices");
       const idxs = d.indices || [];
       if (idxs.length) {
@@ -827,19 +1031,23 @@
       const sync = res.sync_status || {};
       const badge = $("#adm-sync-badge");
       if (badge) {
-        badge.textContent = sync.auto_sync_enabled ? "每日 15:15 自动更新" : "手动更新模式";
+        const iv = Number(sync.intraday_interval_min || 0);
+        badge.textContent = sync.auto_sync_enabled
+          ? (iv > 0 ? `盘中 ${iv} 分钟热更 · 收盘落盘` : "每日 15:08 自动更新")
+          : "手动更新模式";
         badge.className = `badge ${sync.auto_sync_enabled ? "badge-blue" : "badge-slate"}`;
       }
       const infoEl = $("#adm-sync-info");
       if (infoEl) {
         const lastSyncLine = sync.last_sync_at
-          ? `最近联网同步：${esc(sync.last_sync_at)}（${esc(sync.last_source || "腾讯行情")}，更新 ${sync.last_matched || 0} 只）`
-          : "尚未在本次运行中触发联网同步（交易日 15:15 后或唤醒时将自动更新）";
+          ? `最近联网同步：${esc(sync.last_sync_at)}（${esc(sync.last_source || "腾讯行情")} · ${esc(sync.last_mode || "同步")}，更新 ${sync.last_matched || 0} 只）`
+          : "尚未在本次运行中触发联网同步（交易时段将自动每 5 分钟内存热更、11:32/15:08 落盘）";
         const staleTag = res.is_stale ? ` <span class="up">（落后于 ${esc(res.expected_trade_date || "")}）</span>` : ` <span style="color:var(--down);">（已最新）</span>`;
         const storeLine = res.storage_label ? `<br/><b>数据存储：</b>${esc(res.storage_label)}` : "";
         const errLine = sync.last_error ? `<br/><span class="up">上次异常：${esc(sync.last_error)}</span>` : "";
         infoEl.innerHTML = `<b>当前盘面：</b>${esc(res.panel_date_max || "--")}${staleTag} · <b>${res.n_stocks || 0}</b> 只 A 股${storeLine}<br/>${lastSyncLine}${errLine}`;
       }
+      loadAdminPushConfig();
       const users = res.users || [];
       box.innerHTML = users
         .map(
@@ -870,6 +1078,21 @@
       });
     } catch (err) {
       box.innerHTML = `<div class="err-txt">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function loadAdminPushConfig() {
+    try {
+      const p = await api("/api/v1/admin/push");
+      const b = $("#adm-push-badge");
+      if (b) {
+        b.textContent = p.configured && p.enabled ? `已开启 (${p.channel})` : "未配置";
+        b.className = `badge ${p.configured && p.enabled ? "badge-pass" : "badge-slate"}`;
+      }
+      if (p.channel) $("#adm-push-ch").value = p.channel;
+      if (p.target_masked) $("#adm-push-tgt").placeholder = `已配置：${p.target_masked}（留空保持不变）`;
+    } catch {
+      /* ignore */
     }
   }
 
@@ -994,6 +1217,68 @@
     });
 
     $("#btn-f-star").addEventListener("click", () => { if (state.selectedCode) toggleStar(state.selectedCode); });
+    $("#btn-open-compare").addEventListener("click", openCompareSheet);
+    $("#btn-refresh-quote").addEventListener("click", () => {
+      if (state.selectedCode) {
+        selectStock(state.selectedCode, true);
+        toast("正在刷新最新实时行情…");
+      }
+    });
+    $("#btn-hold-save").addEventListener("click", () => saveHolding(false));
+    $("#btn-hold-clear").addEventListener("click", () => saveHolding(true));
+
+    // Compare sheet Stock B live search
+    let cmpTimer = null;
+    $("#cmp-search-input").addEventListener("input", () => {
+      clearTimeout(cmpTimer);
+      const q = $("#cmp-search-input").value.trim();
+      const box = $("#cmp-search-results");
+      if (!q) { box.classList.add("hidden"); return; }
+      cmpTimer = setTimeout(async () => {
+        try {
+          const res = await api(`/api/v1/stocks/search?q=${encodeURIComponent(q)}&as_of=${encodeURIComponent(state.asOf)}&limit=6`);
+          const list = res.items || [];
+          if (!list.length) { box.classList.add("hidden"); return; }
+          box.classList.remove("hidden");
+          box.innerHTML = list
+            .map((it) => `<div class="sr-row" data-cb="${esc(it.ts_code)}"><div><span class="sr-name">${esc(it.name)}</span><span class="sr-sub">${esc(it.ts_code)}</span></div><span class="badge badge-slate">${esc(it.industry)}</span></div>`)
+            .join("");
+          box.querySelectorAll("[data-cb]").forEach((row) => {
+            row.addEventListener("click", () => {
+              if (state.lastDetail) runCompare(state.lastDetail.quote.ts_code, row.dataset.cb);
+            });
+          });
+        } catch {
+          box.classList.add("hidden");
+        }
+      }, 180);
+    });
+
+    $("#btn-adm-push-save").addEventListener("click", async () => {
+      try {
+        await api("/api/v1/admin/push", {
+          method: "POST",
+          body: JSON.stringify({
+            channel: $("#adm-push-ch").value,
+            target: $("#adm-push-tgt").value.trim(),
+            enabled: Boolean($("#adm-push-ch").value),
+          }),
+        });
+        $("#adm-push-tgt").value = "";
+        await loadAdminPushConfig();
+        toast("推送配置已保存");
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    $("#btn-adm-push-test").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/v1/admin/push/test", { method: "POST" });
+        toast(res.message || "测试推送已发送，请查看微信");
+      } catch (err) {
+        toast(err.message);
+      }
+    });
     $("#btn-wl-clear").addEventListener("click", async () => {
       try {
         await api("/api/v1/family/watchlist/clear", { method: "POST" });

@@ -20,7 +20,7 @@ import warnings
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 import numpy as np
@@ -431,6 +431,27 @@ class WatchlistStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_holdings (
+                    owner TEXT NOT NULL,
+                    ts_code TEXT NOT NULL,
+                    cost_price REAL NOT NULL DEFAULT 0,
+                    shares REAL NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (owner, ts_code)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_kv (
+                    k TEXT PRIMARY KEY,
+                    v TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def ensure_defaults(self, panel: MarketPanel, *, owner: str = "default") -> List[str]:
@@ -508,6 +529,51 @@ class WatchlistStore:
                 return False, self.replace_codes(cur, owner=owner)
             return True, cur
         return True, self.replace_codes([ts_code] + cur[:39], owner=owner)
+
+    def list_holdings(self, *, owner: str) -> Dict[str, Dict[str, float]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT ts_code, cost_price, shares FROM user_holdings WHERE owner = ? AND shares > 0",
+                (owner,),
+            ).fetchall()
+        return {str(r[0]): {"cost_price": float(r[1]), "shares": float(r[2])} for r in rows}
+
+    def upsert_holding(self, *, owner: str, ts_code: str, cost_price: float, shares: float) -> Dict[str, Dict[str, float]]:
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as conn:
+            if shares <= 0 or cost_price <= 0:
+                conn.execute("DELETE FROM user_holdings WHERE owner = ? AND ts_code = ?", (owner, ts_code))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO user_holdings (owner, ts_code, cost_price, shares, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(owner, ts_code) DO UPDATE SET
+                        cost_price = excluded.cost_price,
+                        shares = excluded.shares,
+                        updated_at = excluded.updated_at
+                    """,
+                    (owner, ts_code, float(cost_price), float(shares), now),
+                )
+            conn.commit()
+        return self.list_holdings(owner=owner)
+
+    def get_kv(self, key: str, default: str = "") -> str:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT v FROM app_kv WHERE k = ?", (key,)).fetchone()
+        return str(row[0]) if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                INSERT INTO app_kv (k, v, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+            conn.commit()
 
     def save_digest(self, as_of_date: str, style: str, markdown: str) -> str:
         digest_id = hashlib.sha256(f"{as_of_date}:{style}:{markdown}".encode("utf-8")).hexdigest()[:12]
@@ -1385,6 +1451,8 @@ def build_family_stock_check(
     *,
     as_of_date: str,
     lookback: int = 60,
+    live_quote: Optional[Dict[str, Any]] = None,
+    live_source: str = "",
 ) -> Dict[str, Any]:
     """Two-Layer Five-Dimension conservative scientific scoring engine (0-100, strictly <= as_of_date).
 
@@ -1404,25 +1472,108 @@ def build_family_stock_check(
     name = str(panel.names[s_idx])
     industry = str(panel.industries[s_idx])
 
-    raw_close_arr = np.asarray(panel.fields["raw_close"][: d_idx + 1, s_idx], dtype=np.float64)
-    adj_close_arr = np.asarray(panel.fields["close"][: d_idx + 1, s_idx], dtype=np.float64)
-    ret_arr = np.asarray(panel.fields["returns"][: d_idx + 1, s_idx], dtype=np.float64)
-    turn_arr = np.asarray(panel.fields["turnover"][: d_idx + 1, s_idx], dtype=np.float64)
-    amt_arr = np.asarray(panel.fields["amount"][: d_idx + 1, s_idx], dtype=np.float64)  # 千元
-    pe_hist = np.asarray(panel.fields["pe_ttm"][: d_idx + 1, s_idx], dtype=np.float64)
-    pb_hist = np.asarray(panel.fields["pb"][: d_idx + 1, s_idx], dtype=np.float64)
+    raw_close_arr = np.asarray(panel.fields["raw_close"][: d_idx + 1, s_idx], dtype=np.float64).copy()
+    adj_close_arr = np.asarray(panel.fields["close"][: d_idx + 1, s_idx], dtype=np.float64).copy()
+    ret_arr = np.asarray(panel.fields["returns"][: d_idx + 1, s_idx], dtype=np.float64).copy()
+    turn_arr = np.asarray(panel.fields["turnover"][: d_idx + 1, s_idx], dtype=np.float64).copy()
+    amt_arr = np.asarray(panel.fields["amount"][: d_idx + 1, s_idx], dtype=np.float64).copy()  # 千元
+    pe_hist = np.asarray(panel.fields["pe_ttm"][: d_idx + 1, s_idx], dtype=np.float64).copy()
+    pb_hist = np.asarray(panel.fields["pb"][: d_idx + 1, s_idx], dtype=np.float64).copy()
 
     cl = safe_float(raw_close_arr[-1])
     adj_cl = safe_float(adj_close_arr[-1])
     pre_cl = safe_float(panel.fields["raw_pre_close"][d_idx, s_idx])
     pct_chg = safe_float(panel.fields["pct_chg"][d_idx, s_idx])
-    change = (cl - pre_cl) if (cl is not None and pre_cl is not None) else None
     pe_val = safe_float(pe_hist[-1])
     pb_val = safe_float(pb_hist[-1])
     dv_val = safe_float(panel.fields["dv_ttm"][d_idx, s_idx])
     tot_mv_wan = safe_float(panel.fields["total_mv"][d_idx, s_idx])
-    tot_mv_yi = (tot_mv_wan / 1e4) if (tot_mv_wan is not None and tot_mv_wan > 0) else None
     t_today = safe_float(turn_arr[-1])
+
+    # Optional zero-copy 30s live-quote overlay for single-stock fast lane (only when viewing latest bar)
+    effective_date = str(panel.dates[d_idx])
+    quote_time = ""
+    is_live_overlay = False
+    live_bar_override: Optional[Dict[str, Any]] = None
+    if live_quote and d_idx == panel.n_days - 1:
+        lq_close = safe_float(live_quote.get("raw_close"))
+        lq_date = str(live_quote.get("trade_date") or "")
+        if lq_close is not None and lq_close > 0 and (not lq_date or lq_date >= effective_date):
+            prev_base = cl if (cl is not None and cl > 0) else lq_close
+            price_ratio = lq_close / prev_base
+            lq_pre = safe_float(live_quote.get("raw_pre_close")) or pre_cl or lq_close
+            lq_open = safe_float(live_quote.get("raw_open")) or lq_close
+            lq_high = safe_float(live_quote.get("raw_high")) or max(lq_open, lq_close)
+            lq_low = safe_float(live_quote.get("raw_low")) or min(lq_open, lq_close)
+            lq_pct = safe_float(live_quote.get("pct_chg"))
+            if lq_pct is None and lq_pre and lq_pre > 0:
+                lq_pct = (lq_close / lq_pre - 1.0) * 100.0
+            lq_ret = (lq_pct / 100.0) if lq_pct is not None else 0.0
+            lq_turn = safe_float(live_quote.get("turnover"))
+            lq_amt = safe_float(live_quote.get("amount"))
+            lq_pe = safe_float(live_quote.get("pe_ttm"))
+            lq_pb = safe_float(live_quote.get("pb"))
+            lq_mv = safe_float(live_quote.get("total_mv"))
+            adj_scale = (adj_cl / prev_base) if (adj_cl is not None and prev_base > 0) else 1.0
+            lq_adj_close = lq_close * adj_scale
+
+            if lq_date and lq_date > effective_date:
+                raw_close_arr = np.append(raw_close_arr, lq_close)
+                adj_close_arr = np.append(adj_close_arr, lq_adj_close)
+                ret_arr = np.append(ret_arr, lq_ret)
+                turn_arr = np.append(turn_arr, lq_turn if lq_turn is not None else (t_today or np.nan))
+                amt_arr = np.append(amt_arr, lq_amt if lq_amt is not None else np.nan)
+                pe_hist = np.append(pe_hist, lq_pe if lq_pe is not None else ((pe_val * price_ratio) if pe_val else np.nan))
+                pb_hist = np.append(pb_hist, lq_pb if lq_pb is not None else ((pb_val * price_ratio) if pb_val else np.nan))
+                effective_date = lq_date
+            else:
+                raw_close_arr[-1] = lq_close
+                adj_close_arr[-1] = lq_adj_close
+                ret_arr[-1] = lq_ret
+                if lq_turn is not None:
+                    turn_arr[-1] = lq_turn
+                if lq_amt is not None:
+                    amt_arr[-1] = lq_amt
+                if lq_pe is not None:
+                    pe_hist[-1] = lq_pe
+                if lq_pb is not None:
+                    pb_hist[-1] = lq_pb
+
+            cl = lq_close
+            adj_cl = lq_adj_close
+            pre_cl = lq_pre
+            pct_chg = lq_pct
+            if lq_turn is not None:
+                t_today = lq_turn
+            if lq_pe is not None:
+                pe_val = lq_pe
+            elif pe_val is not None:
+                pe_val = pe_val * price_ratio
+            if lq_pb is not None:
+                pb_val = lq_pb
+            elif pb_val is not None:
+                pb_val = pb_val * price_ratio
+            if lq_mv is not None and lq_mv > 0:
+                tot_mv_wan = lq_mv
+            elif tot_mv_wan is not None:
+                tot_mv_wan = tot_mv_wan * price_ratio
+            if dv_val is not None and dv_val > 0 and price_ratio > 0:
+                dv_val = dv_val / price_ratio
+            fresh_nm = str(live_quote.get("name") or "").strip()
+            if fresh_nm:
+                name = fresh_nm
+            quote_time = str(live_quote.get("quote_time") or "")
+            is_live_overlay = True
+            live_bar_override = {
+                "time": fmt_date(effective_date),
+                "open": round(lq_open, 2),
+                "high": round(lq_high, 2),
+                "low": round(lq_low, 2),
+                "close": round(lq_close, 2),
+            }
+
+    change = (cl - pre_cl) if (cl is not None and pre_cl is not None) else None
+    tot_mv_yi = (tot_mv_wan / 1e4) if (tot_mv_wan is not None and tot_mv_wan > 0) else None
 
     # Derived scientific fundamentals (0 external APIs required!)
     implied_roe: Optional[float] = None
@@ -1931,14 +2082,25 @@ def build_family_stock_check(
             }
         )
 
+    if live_bar_override is not None:
+        live_bar_override["ma5"] = round(ma5_raw, 2) if ma5_raw is not None else None
+        live_bar_override["ma20"] = round(ma20_raw, 2) if ma20_raw is not None else None
+        if bars and bars[-1]["time"] == live_bar_override["time"]:
+            bars[-1] = live_bar_override
+        else:
+            bars.append(live_bar_override)
+
     return sanitize_json(
         {
             "quote": {
                 "ts_code": code,
                 "name": name,
                 "industry": industry,
-                "as_of_date": str(panel.dates[d_idx]),
-                "as_of_formatted": fmt_date(str(panel.dates[d_idx])),
+                "as_of_date": effective_date,
+                "as_of_formatted": fmt_date(effective_date),
+                "quote_time": quote_time,
+                "is_live": is_live_overlay,
+                "quote_source": live_source if is_live_overlay else "",
                 "close": cl,
                 "change": round(change, 2) if change is not None else None,
                 "pct_chg": round(pct_chg, 2) if pct_chg is not None else None,
@@ -2307,6 +2469,44 @@ def build_family_daily_review(
             clean_indices = indices
             indices_date_fmt = fmt_date(idx_dt) if idx_dt else date_fmt
 
+    # Market Valuation & Sentiment Thermometer (0-100 degrees: PE median history + breadth + turnover)
+    pe_today_all = np.asarray(panel.fields["pe_ttm"][d_idx, :], dtype=np.float64)
+    pos_pe_today = pe_today_all[active & np.isfinite(pe_today_all) & (pe_today_all > 0) & (pe_today_all < 300.0)]
+    pe_median = float(np.median(pos_pe_today)) if pos_pe_today.size >= 10 else None
+    pe_hist_pct: Optional[float] = None
+    if pe_median is not None:
+        step = max(1, (d_idx + 1) // 45)
+        hist_meds: List[float] = []
+        for t in range(0, d_idx + 1, step):
+            col = np.asarray(panel.fields["pe_ttm"][t, :], dtype=np.float64)
+            vp = col[np.isfinite(col) & (col > 0) & (col < 300.0)]
+            if vp.size >= 10:
+                hist_meds.append(float(np.median(vp)))
+        if hist_meds:
+            pe_hist_pct = float(np.mean(np.array(hist_meds) <= pe_median)) * 100.0
+    # Absolute PE anchor (20x -> 25°, 35x -> 65°, 50x+ -> 95°) blended with history percentile & breadth
+    pe_abs_temp = _lin_score(pe_median, 15.0, 50.0, higher_is_better=True) if pe_median is not None else 50.0
+    vol_temp = _lin_score(amt_delta_pct, -25.0, 35.0, higher_is_better=True) if amt_delta_pct is not None else 50.0
+    thermo_val = _weighted_avg(
+        [(pe_hist_pct, 0.35), (pe_abs_temp, 0.25), (up_ratio, 0.25), (vol_temp, 0.15)]
+    )
+    thermo_score = round(thermo_val if thermo_val is not None else 50.0, 1)
+    if thermo_score <= 25.0:
+        t_code, t_lbl = "cold", "冰点偏冷"
+        t_adv = "市场整体处于偏冷低位，优质红利与核心底仓股可耐心分批观察，切忌恐慌割肉。"
+    elif thermo_score <= 45.0:
+        t_code, t_lbl = "cool", "温和偏冷"
+        t_adv = "整体估值与情绪不高，可从容持有稳健底仓，逢回调留意高分红蓝筹。"
+    elif thermo_score <= 65.0:
+        t_code, t_lbl = "neutral", "常温均衡"
+        t_adv = "大盘温度适中不冷不热，按个股两层五维打分精选，不追高、不急躁。"
+    elif thermo_score <= 80.0:
+        t_code, t_lbl = "warm", "偏热升温"
+        t_adv = "市场情绪和估值有所升温，控制新开仓节奏，盈利较丰厚的标的注意设好止盈保护。"
+    else:
+        t_code, t_lbl = "hot", "过热警示"
+        t_adv = "市场进入过热区间，保守资金务必严控总仓位、坚决不追涨题材股，落袋为安优先。"
+
     return sanitize_json(
         {
             "as_of_date": date_str,
@@ -2316,6 +2516,14 @@ def build_family_daily_review(
             "headline": headline,
             "family_tip": family_tip,
             "bullets": bullets,
+            "thermometer": {
+                "score": thermo_score,
+                "level_code": t_code,
+                "label": t_lbl,
+                "pe_median": round(pe_median, 1) if pe_median is not None else None,
+                "pe_hist_pct": round(pe_hist_pct, 0) if pe_hist_pct is not None else None,
+                "position_advice": t_adv,
+            },
             "indices": clean_indices,
             "indices_date_formatted": indices_date_fmt,
             "breadth": {
@@ -2346,3 +2554,324 @@ def build_family_daily_review(
             "bottom_sectors": bottom_sectors,
         }
     )
+
+
+def build_family_stock_compare(
+    panel: MarketPanel,
+    code_a: str,
+    code_b: str,
+    *,
+    as_of_date: str,
+    live_a: Optional[Dict[str, Any]] = None,
+    live_b: Optional[Dict[str, Any]] = None,
+    live_source: str = "",
+) -> Dict[str, Any]:
+    """Side-by-side conservative PK comparison between two stocks ('Buy A or Buy B?')."""
+    chk_a = build_family_stock_check(panel, code_a, as_of_date=as_of_date, lookback=20, live_quote=live_a, live_source=live_source)
+    chk_b = build_family_stock_check(panel, code_b, as_of_date=as_of_date, lookback=20, live_quote=live_b, live_source=live_source)
+    qa, ha = chk_a["quote"], chk_a["health"]
+    qb, hb = chk_b["quote"], chk_b["health"]
+    ra_map = {r["id"]: r for r in chk_a["rules"]}
+    rb_map = {r["id"]: r for r in chk_b["rules"]}
+
+    def _cmp_row(
+        label: str,
+        va: Optional[float],
+        vb: Optional[float],
+        fmt: Callable[[float], str],
+        *,
+        higher_is_better: bool = True,
+        tie_eps: float = 0.2,
+    ) -> Dict[str, Any]:
+        ta = fmt(va) if (va is not None and math.isfinite(va)) else "--"
+        tb = fmt(vb) if (vb is not None and math.isfinite(vb)) else "--"
+        winner = "tie"
+        if va is not None and vb is not None and math.isfinite(va) and math.isfinite(vb):
+            diff = va - vb
+            if abs(diff) > tie_eps:
+                winner = ("a" if diff > 0 else "b") if higher_is_better else ("a" if diff < 0 else "b")
+        elif va is not None and math.isfinite(va):
+            winner = "a"
+        elif vb is not None and math.isfinite(vb):
+            winner = "b"
+        return {"label": label, "a_text": ta, "b_text": tb, "winner": winner}
+
+    rows: List[Dict[str, Any]] = [
+        _cmp_row("两层五维总分", ha["score"], hb["score"], lambda x: f"{x:.1f}分", higher_is_better=True, tie_eps=1.0),
+        _cmp_row(
+            "下行风控抗跌 (30分)",
+            ra_map["downside_risk"].get("points"),
+            rb_map["downside_risk"].get("points"),
+            lambda x: f"{x:.1f}",
+            higher_is_better=True,
+            tie_eps=0.5,
+        ),
+        _cmp_row(
+            "盈利质量护城河 (25分)",
+            ra_map["quality_moat"].get("points"),
+            rb_map["quality_moat"].get("points"),
+            lambda x: f"{x:.1f}",
+            higher_is_better=True,
+            tie_eps=0.5,
+        ),
+        _cmp_row(
+            "现金分红持续 (20分)",
+            ra_map["dividend_sustain"].get("points"),
+            rb_map["dividend_sustain"].get("points"),
+            lambda x: f"{x:.1f}",
+            higher_is_better=True,
+            tie_eps=0.5,
+        ),
+        _cmp_row("隐含 ROE", qa.get("implied_roe"), qb.get("implied_roe"), lambda x: f"{x:.1f}%", higher_is_better=True, tie_eps=0.5),
+        _cmp_row("股息率", qa.get("dv_ttm"), qb.get("dv_ttm"), lambda x: f"{x:.2f}%", higher_is_better=True, tie_eps=0.15),
+        _cmp_row(
+            "120日最大回撤",
+            abs(qa["max_dd_120"]) if qa.get("max_dd_120") is not None else None,
+            abs(qb["max_dd_120"]) if qb.get("max_dd_120") is not None else None,
+            lambda x: f"-{x:.1f}%",
+            higher_is_better=False,
+            tie_eps=0.8,
+        ),
+        _cmp_row("120日下行波动", qa.get("downside_vol"), qb.get("downside_vol"), lambda x: f"{x:.1f}%", higher_is_better=False, tie_eps=0.6),
+        _cmp_row(
+            "市盈率 PE",
+            qa["pe_ttm"] if (qa.get("pe_ttm") and qa["pe_ttm"] > 0) else None,
+            qb["pe_ttm"] if (qb.get("pe_ttm") and qb["pe_ttm"] > 0) else None,
+            lambda x: f"{x:.1f}倍",
+            higher_is_better=False,
+            tie_eps=0.8,
+        ),
+        _cmp_row(
+            "总市值",
+            (qa["total_mv_wan"] / 1e4) if qa.get("total_mv_wan") else None,
+            (qb["total_mv_wan"] / 1e4) if qb.get("total_mv_wan") else None,
+            lambda x: f"{x:.0f}亿",
+            higher_is_better=True,
+            tie_eps=20.0,
+        ),
+    ]
+
+    a_wins = sum(1 for r in rows if r["winner"] == "a")
+    b_wins = sum(1 for r in rows if r["winner"] == "b")
+    diff_score = float(ha["score"]) - float(hb["score"])
+    if float(ha["score"]) < 60.0 and float(hb["score"]) < 60.0:
+        overall = "none"
+        summary = (
+            f"⚠️ 偏保守提醒：【{qa['name']}】（{ha['score']:.1f}分·{ha['grade_label']}）与【{qb['name']}】（{hb['score']:.1f}分·{hb['grade_label']}）"
+            "目前均未达到 60 分稳健门槛，存在明显波动/回撤或红线隐患，建议两只都先不碰、继续观望！"
+        )
+    elif abs(diff_score) < 2.0:
+        overall = "tie"
+        summary = (
+            f"【{qa['name']}】（{ha['score']:.1f}分·{ha['grade_label']}）与【{qb['name']}】（{hb['score']:.1f}分·{hb['grade_label']}）"
+            f"稳健水平非常接近（细分胜项 {a_wins} vs {b_wins}），可结合您已有持仓行业分散度来挑。"
+        )
+    elif diff_score > 0:
+        overall = "a"
+        a_edges = [r["label"] for r in rows[1:8] if r["winner"] == "a"][:3]
+        edge_txt = "、".join(a_edges) if a_edges else "综合稳健度"
+        summary = (
+            f"从偏保守视角，【{qa['name']}】整体更占优（{ha['score']:.1f} 分 vs {hb['score']:.1f} 分，{ha['grade_label']}），"
+            f"主要胜在：{edge_txt}。"
+        )
+    else:
+        overall = "b"
+        b_edges = [r["label"] for r in rows[1:8] if r["winner"] == "b"][:3]
+        edge_txt = "、".join(b_edges) if b_edges else "综合稳健度"
+        summary = (
+            f"从偏保守视角，【{qb['name']}】整体更占优（{hb['score']:.1f} 分 vs {ha['score']:.1f} 分，{hb['grade_label']}），"
+            f"主要胜在：{edge_txt}。"
+        )
+
+    return sanitize_json(
+        {
+            "a": {"quote": qa, "health": ha},
+            "b": {"quote": qb, "health": hb},
+            "rows": rows,
+            "a_wins": a_wins,
+            "b_wins": b_wins,
+            "overall_winner": overall,
+            "summary": summary,
+        }
+    )
+
+
+def find_same_industry_peers(panel: MarketPanel, ts_code: str, *, as_of_date: str, limit: int = 4) -> List[Dict[str, str]]:
+    """Suggest large-cap peers in the same industry for 1-tap PK comparison."""
+    s_idx = panel.symbol_index(ts_code)
+    d_idx = panel.date_index(as_of_date)
+    ind = str(panel.industries[s_idx])
+    mv = np.asarray(panel.fields["total_mv"][d_idx, :], dtype=np.float64)
+    cands: List[Tuple[float, int]] = []
+    for i in range(panel.n_stocks):
+        if i == s_idx or str(panel.industries[i]) != ind or bool(panel.is_st[i]):
+            continue
+        m_val = float(mv[i]) if np.isfinite(mv[i]) else 0.0
+        cands.append((m_val, i))
+    cands.sort(key=lambda x: x[0], reverse=True)
+    return [{"ts_code": str(panel.symbols[i]), "name": str(panel.names[i])} for _, i in cands[:limit]]
+
+
+def build_family_holdings_health(
+    panel: MarketPanel,
+    holdings: Dict[str, Dict[str, float]],
+    *,
+    as_of_date: str,
+    live_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+    live_source: str = "",
+) -> Dict[str, Any]:
+    """Compute personal portfolio P&L and 3 conservative family risk redlines (<=15% stock, <=25% sector, no <=59 score)."""
+    sym_set = {str(s) for s in panel.symbols}
+    items: List[Dict[str, Any]] = []
+    total_mv = 0.0
+    total_cost = 0.0
+    ind_mv: Dict[str, float] = {}
+
+    for code, h in holdings.items():
+        if code not in sym_set:
+            continue
+        shares = float(h.get("shares") or 0.0)
+        cost_p = float(h.get("cost_price") or 0.0)
+        if shares <= 0 or cost_p <= 0:
+            continue
+        lq = (live_quotes or {}).get(code)
+        chk = build_family_stock_check(panel, code, as_of_date=as_of_date, lookback=10, live_quote=lq, live_source=live_source)
+        q, health = chk["quote"], chk["health"]
+        price = float(q["close"] or 0.0)
+        mv_rmb = price * shares
+        cost_rmb = cost_p * shares
+        pnl_rmb = mv_rmb - cost_rmb
+        pnl_pct = (pnl_rmb / cost_rmb * 100.0) if cost_rmb > 0 else 0.0
+        total_mv += mv_rmb
+        total_cost += cost_rmb
+        ind = str(q["industry"])
+        ind_mv[ind] = ind_mv.get(ind, 0.0) + mv_rmb
+        items.append(
+            {
+                "ts_code": code,
+                "name": q["name"],
+                "industry": ind,
+                "shares": shares,
+                "cost_price": round(cost_p, 2),
+                "close": round(price, 2),
+                "market_value": round(mv_rmb, 2),
+                "pnl_rmb": round(pnl_rmb, 2),
+                "pnl_pct": round(pnl_pct, 2),
+                "score": health["score"],
+                "grade_label": health["grade_label"],
+                "grade_code": health["grade_code"],
+            }
+        )
+
+    for it in items:
+        it["weight_pct"] = round((it["market_value"] / total_mv * 100.0), 1) if total_mv > 0 else 0.0
+    items.sort(key=lambda x: x["market_value"], reverse=True)
+
+    sector_weights = sorted(
+        [
+            {"industry": ind, "weight_pct": round((v / total_mv * 100.0), 1) if total_mv > 0 else 0.0}
+            for ind, v in ind_mv.items()
+        ],
+        key=lambda x: x["weight_pct"],
+        reverse=True,
+    )
+
+    over_stock = [it for it in items if it["weight_pct"] > 15.0 and len(items) >= 2]
+    over_sector = [s for s in sector_weights if s["weight_pct"] > 25.0 and len(items) >= 2]
+    risky = [it for it in items if float(it["score"]) < 60.0]
+
+    checks = [
+        {
+            "id": "single_stock_cap",
+            "name": "单股仓位 ≤ 15%",
+            "status": "fail" if over_stock else ("warn" if len(items) == 1 else "pass"),
+            "note": (
+                "以下单股偏重：" + "、".join(f"{x['name']}({x['weight_pct']}%)" for x in over_stock[:3])
+                if over_stock
+                else ("目前仅录入了 1 只持仓，建议记录全部持仓以核对分散度。" if len(items) == 1 else "单股仓位分布均衡，未超过 15% 红线。")
+            ),
+        },
+        {
+            "id": "single_industry_cap",
+            "name": "单行业合计 ≤ 25%",
+            "status": "fail" if over_sector else ("warn" if len(items) == 1 else "pass"),
+            "note": (
+                "行业偏集中：" + "、".join(f"{x['industry']}({x['weight_pct']}%)" for x in over_sector[:3])
+                if over_sector
+                else ("仅 1 只持仓，暂无法评估跨行业分散。" if len(items) == 1 else "行业分散健康，未出现单一板块押注过重。")
+            ),
+        },
+        {
+            "id": "risky_holdings",
+            "name": "持仓无高危红灯股 (≥60分)",
+            "status": "fail" if risky else "pass",
+            "note": (
+                "发现防守警示/红线股：" + "、".join(f"{x['name']}({x['score']}分)" for x in risky[:3]) + "，请点开查看风险。"
+                if risky
+                else "当前所有持仓体检分均 ≥ 60 分，未触发高危踩雷预警。"
+            ),
+        },
+    ]
+
+    total_pnl = total_mv - total_cost
+    total_pnl_pct = (total_pnl / total_cost * 100.0) if total_cost > 0 else 0.0
+    return sanitize_json(
+        {
+            "has_holdings": len(items) > 0,
+            "count": len(items),
+            "total_market_value": round(total_mv, 2),
+            "total_cost": round(total_cost, 2),
+            "total_pnl_rmb": round(total_pnl, 2),
+            "total_pnl_pct": round(total_pnl_pct, 2),
+            "items": items,
+            "sector_weights": sector_weights[:6],
+            "checks": checks,
+        }
+    )
+
+
+def build_family_push_briefing(
+    panel: MarketPanel,
+    *,
+    as_of_date: str,
+    watchlist_codes: Sequence[str],
+    indices: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[str, str]:
+    """Build concise WeChat daily closing briefing `(title, markdown_body)` for 15:15 push."""
+    rev = build_family_daily_review(panel, as_of_date=as_of_date, indices=indices)
+    th = rev["thermometer"]
+    b = rev["breadth"]
+    title = f"家享诊股收盘简报 ({rev['as_of_formatted']}) · {rev['mood_label']} {th['score']}°"
+
+    lines = [
+        f"### 📈 A股收盘简报 · {rev['as_of_formatted']}",
+        f"**市场温度**：{th['score']}°（{th['label']}）｜**大盘定调**：{rev['mood_label']}",
+        f"**涨跌统计**：🔴 涨 {b['advancers']} 家 / 🟢 跌 {b['decliners']} 家（中位 {b['median_pct']:+.2f}%），成交 {rev['turnover']['amount_text']}（{rev['turnover']['trend_label']}）",
+    ]
+    if rev.get("indices"):
+        idx_str = " ｜ ".join(f"{x['name']} {x['close']:.2f}({x['pct_chg']:+.2f}%)" for x in rev["indices"][:3])
+        lines.append(f"**主要指数**：{idx_str}")
+    top_sec = "、".join(f"{s['industry']}({s['median_pct']:+.2f}%)" for s in (rev.get("top_sectors") or [])[:3])
+    if top_sec:
+        lines.append(f"**领涨板块**：{top_sec}")
+
+    sym_set = {str(s) for s in panel.symbols}
+    wl_lines: List[str] = []
+    for code in list(watchlist_codes)[:12]:
+        if code not in sym_set:
+            continue
+        chk = build_family_stock_check(panel, code, as_of_date=as_of_date, lookback=10)
+        q, h = chk["quote"], chk["health"]
+        dot = "🔴" if float(h["score"]) < 60 else ("🟡" if float(h["score"]) < 75 else "🟢")
+        warn_tag = f" ⚠️{h['hard_caps'][0]['label']}" if h.get("hard_caps") else ""
+        wl_lines.append(f"- {dot} **{q['name']}** {q['close']:.2f}（{q['pct_chg']:+.2f}%）｜{h['score']:.0f}分 {h['grade_label']}{warn_tag}")
+
+    if wl_lines:
+        lines.append("")
+        lines.append("### ⭐ 家庭关注自选体检")
+        lines.extend(wl_lines)
+
+    lines.append("")
+    lines.append(f"> 💡 **稳健提醒**：{th['position_advice']}")
+    lines.append("> *仅供参考，股市有风险，切勿盲目追高或满仓。*")
+    return title, "\n".join(lines)

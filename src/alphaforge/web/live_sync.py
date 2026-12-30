@@ -34,6 +34,13 @@ from alphaforge.sandbox.panel import (
 
 CN_TZ = timezone(timedelta(hours=8))
 TENCENT_URL_PREFIX = "https://qt.gtimg.cn/q="
+SINA_URL_PREFIX = "https://hq.sinajs.cn/list="
+EASTMONEY_CLIST_URL = (
+    "https://push2.eastmoney.com/api/qt/clist/get"
+    "?pn={pn}&pz={pz}&po=1&np=1&fltt=2&invt=2&fid=f12"
+    "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
+    "&fields=f2,f3,f5,f6,f8,f9,f12,f14,f15,f16,f17,f18,f20,f21,f23"
+)
 ACTIVE_POINTER_NAME = "ACTIVE_PANEL.txt"
 
 
@@ -92,6 +99,7 @@ def parse_tencent_quotes(raw_text: str) -> Dict[str, Dict[str, Any]]:
 
         dt_raw = (parts[30] or "").strip()
         trade_date = dt_raw[:8] if len(dt_raw) >= 8 and dt_raw[:8].isdigit() else ""
+        quote_time = f"{dt_raw[8:10]}:{dt_raw[10:12]}" if len(dt_raw) >= 12 and dt_raw[8:12].isdigit() else ""
 
         vol_hand = _safe_float(parts[6])
         pct_v = _safe_float(parts[32])
@@ -116,6 +124,7 @@ def parse_tencent_quotes(raw_text: str) -> Dict[str, Dict[str, Any]]:
         out[ts_code] = {
             "name": (parts[1] or "").strip(),
             "trade_date": trade_date,
+            "quote_time": quote_time,
             "raw_open": open_v,
             "raw_high": high_v,
             "raw_low": low_v,
@@ -133,19 +142,319 @@ def parse_tencent_quotes(raw_text: str) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-def _default_direct_fetch(url: str, timeout: float = 10.0) -> str:
+def _default_direct_fetch(
+    url: str,
+    timeout: float = 10.0,
+    *,
+    referer: str = "https://gu.qq.com/",
+    encoding: str = "gbk",
+) -> str:
     """Direct HTTP GET bypassing local VPN proxies so domestic quote APIs connect fast & reliably."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Referer": "https://gu.qq.com/",
+            "Referer": referer,
         },
     )
     with opener.open(req, timeout=timeout) as resp:
         raw = resp.read()
-    return raw.decode("gbk", errors="replace")
+    return raw.decode(encoding, errors="replace")
+
+
+def parse_sina_quotes(raw_text: str) -> Dict[str, Dict[str, Any]]:
+    """Parse Sina Finance `hq.sinajs.cn` GBK payload into normalized per-stock quotes."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for line in (raw_text or "").splitlines():
+        line = line.strip()
+        if not line or '="' not in line:
+            continue
+        lhs, rhs = line.split('="', 1)
+        payload = rhs.rsplit('"', 1)[0]
+        parts = payload.split(",")
+        if len(parts) < 32:
+            continue
+        var_code = lhs.split("hq_str_", 1)[-1].strip().lower()
+        if len(var_code) < 8:
+            continue
+        exch = var_code[:2].upper()
+        num = var_code[2:8]
+        if exch not in ("SH", "SZ", "BJ") or not num.isdigit():
+            continue
+        ts_code = f"{num}.{exch}"
+
+        open_v = _safe_float(parts[1])
+        pre_v = _safe_float(parts[2])
+        close_v = _safe_float(parts[3])
+        high_v = _safe_float(parts[4])
+        low_v = _safe_float(parts[5])
+        if not np.isfinite(close_v) or close_v <= 0:
+            continue
+        if not np.isfinite(open_v) or open_v <= 0:
+            open_v = close_v
+        if not np.isfinite(high_v) or high_v <= 0:
+            high_v = max(open_v, close_v)
+        if not np.isfinite(low_v) or low_v <= 0:
+            low_v = min(open_v, close_v)
+        if not np.isfinite(pre_v) or pre_v <= 0:
+            pre_v = close_v
+
+        vol_shares = _safe_float(parts[8])
+        amt_rmb = _safe_float(parts[9])
+        pct_v = ((close_v / pre_v) - 1.0) * 100.0 if pre_v > 0 else 0.0
+        trade_date = (parts[30] or "").replace("-", "").strip()
+        if len(trade_date) != 8 or not trade_date.isdigit():
+            trade_date = ""
+        quote_time = (parts[31] or "").strip()[:5]
+
+        out[ts_code] = {
+            "name": (parts[0] or "").strip(),
+            "trade_date": trade_date,
+            "quote_time": quote_time,
+            "raw_open": open_v,
+            "raw_high": high_v,
+            "raw_low": low_v,
+            "raw_close": close_v,
+            "raw_pre_close": pre_v,
+            "volume": (vol_shares / 100.0) if (np.isfinite(vol_shares) and vol_shares >= 0) else 0.0,
+            "amount": (amt_rmb / 1000.0) if np.isfinite(amt_rmb) else float("nan"),
+            "pct_chg": pct_v,
+            "turnover": float("nan"),
+            "pe_ttm": float("nan"),
+            "pb": float("nan"),
+            "circ_mv": float("nan"),
+            "total_mv": float("nan"),
+        }
+    return out
+
+
+def fetch_sina_batch_quotes(
+    symbols: Sequence[str],
+    *,
+    batch_size: int = 80,
+    max_workers: int = 4,
+    timeout: float = 8.0,
+    fetcher: Optional[Callable[[str, float], str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Fast Sina Finance fallback quote batch fetcher (0.03s per batch)."""
+    q_codes = [c for s in symbols if (c := ts_code_to_tencent(str(s))) is not None]
+    if not q_codes:
+        return {}
+    batches = [q_codes[i : i + batch_size] for i in range(0, len(q_codes), batch_size)]
+
+    def _sina_get(url: str, to: float) -> str:
+        if fetcher is not None:
+            return fetcher(url, to)
+        return _default_direct_fetch(url, to, referer="https://finance.sina.com.cn/", encoding="gbk")
+
+    merged: Dict[str, Dict[str, Any]] = {}
+    errors: List[str] = []
+
+    def _one(codes: List[str]) -> Dict[str, Dict[str, Any]]:
+        return parse_sina_quotes(_sina_get(SINA_URL_PREFIX + ",".join(codes), timeout))
+
+    if len(batches) == 1 or max_workers <= 1:
+        for b in batches:
+            merged.update(_one(b))
+        return merged
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(batches))) as ex:
+        futs = [ex.submit(_one, b) for b in batches]
+        for fut in as_completed(futs):
+            try:
+                merged.update(fut.result())
+            except Exception as exc:
+                errors.append(str(exc))
+    if not merged and errors:
+        raise RuntimeError(f"新浪行情接口请求失败：{errors[0]}")
+    return merged
+
+
+def _em_code_to_ts(raw_code: str) -> Optional[str]:
+    num = (raw_code or "").strip()
+    if len(num) != 6 or not num.isdigit():
+        return None
+    if num.startswith(("6", "900")):
+        return f"{num}.SH"
+    if num.startswith(("0", "2", "3")):
+        return f"{num}.SZ"
+    if num.startswith(("4", "8", "92")):
+        return f"{num}.BJ"
+    return None
+
+
+def parse_eastmoney_clist(raw_text: str, *, trade_date: str = "", quote_time: str = "") -> Dict[str, Dict[str, Any]]:
+    """Parse EastMoney push2 `clist/get` JSON page into normalized per-stock quotes."""
+    payload = json.loads(raw_text or "{}")
+    diff = ((payload.get("data") or {}).get("diff")) or []
+    if not isinstance(diff, list):
+        return {}
+    now_cn = datetime.now(CN_TZ)
+    eff_date = trade_date or expected_latest_trading_weekday(now_cn)
+    eff_time = quote_time or now_cn.strftime("%H:%M")
+
+    def _nf(val: Any) -> float:
+        if val is None or val == "-":
+            return float("nan")
+        try:
+            f = float(val)
+            return f if np.isfinite(f) else float("nan")
+        except (TypeError, ValueError):
+            return float("nan")
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in diff:
+        if not isinstance(row, dict):
+            continue
+        ts_code = _em_code_to_ts(str(row.get("f12", "")))
+        if not ts_code:
+            continue
+        close_v = _nf(row.get("f2"))
+        if not np.isfinite(close_v) or close_v <= 0:
+            continue
+        pre_v = _nf(row.get("f18"))
+        open_v = _nf(row.get("f17"))
+        high_v = _nf(row.get("f15"))
+        low_v = _nf(row.get("f16"))
+        if not np.isfinite(open_v) or open_v <= 0:
+            open_v = close_v
+        if not np.isfinite(high_v) or high_v <= 0:
+            high_v = max(open_v, close_v)
+        if not np.isfinite(low_v) or low_v <= 0:
+            low_v = min(open_v, close_v)
+        if not np.isfinite(pre_v) or pre_v <= 0:
+            pre_v = close_v
+        amt_rmb = _nf(row.get("f6"))
+        tot_rmb = _nf(row.get("f20"))
+        circ_rmb = _nf(row.get("f21"))
+        out[ts_code] = {
+            "name": str(row.get("f14") or "").strip(),
+            "trade_date": eff_date,
+            "quote_time": eff_time,
+            "raw_open": open_v,
+            "raw_high": high_v,
+            "raw_low": low_v,
+            "raw_close": close_v,
+            "raw_pre_close": pre_v,
+            "volume": _nf(row.get("f5")) if np.isfinite(_nf(row.get("f5"))) else 0.0,
+            "amount": (amt_rmb / 1000.0) if np.isfinite(amt_rmb) else float("nan"),
+            "pct_chg": _nf(row.get("f3")),
+            "turnover": _nf(row.get("f8")),
+            "pe_ttm": _nf(row.get("f9")),
+            "pb": _nf(row.get("f23")),
+            "total_mv": (tot_rmb / 10000.0) if (np.isfinite(tot_rmb) and tot_rmb > 0) else float("nan"),
+            "circ_mv": (circ_rmb / 10000.0) if (np.isfinite(circ_rmb) and circ_rmb > 0) else float("nan"),
+        }
+    return out
+
+
+def fetch_eastmoney_all_quotes(
+    *,
+    page_size: int = 200,
+    max_workers: int = 4,
+    timeout: float = 8.0,
+    fetcher: Optional[Callable[[str, float], str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Full-market EastMoney push2 fallback fetcher (includes PE, PB, turnover & market cap)."""
+
+    def _em_get(url: str, to: float) -> str:
+        if fetcher is not None:
+            return fetcher(url, to)
+        return _default_direct_fetch(url, to, referer="https://quote.eastmoney.com/", encoding="utf-8")
+
+    # Fetch page 1 first to discover total stock count
+    first_raw = _em_get(EASTMONEY_CLIST_URL.format(pn=1, pz=page_size), timeout)
+    first_json = json.loads(first_raw or "{}")
+    total = int(((first_json.get("data") or {}).get("total")) or 0)
+    merged = parse_eastmoney_clist(first_raw)
+    if total <= page_size:
+        return merged
+
+    n_pages = min(40, (total + page_size - 1) // page_size)
+    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, n_pages - 1))) as ex:
+        futs = [
+            ex.submit(lambda p=pn: parse_eastmoney_clist(_em_get(EASTMONEY_CLIST_URL.format(pn=p, pz=page_size), timeout)))
+            for pn in range(2, n_pages + 1)
+        ]
+        for fut in as_completed(futs):
+            try:
+                merged.update(fut.result())
+            except Exception:
+                continue
+    return merged
+
+
+def fetch_resilient_batch_quotes(
+    symbols: Sequence[str],
+    *,
+    max_workers: int = 4,
+    timeout: float = 8.0,
+    tencent_fetcher: Optional[Callable[[str, float], str]] = None,
+    sina_fetcher: Optional[Callable[[str, float], str]] = None,
+    eastmoney_fetcher: Optional[Callable[[str, float], str]] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], str]:
+    """3-source automatic failover batch quote fetcher: Tencent -> EastMoney -> Sina."""
+    n = len(symbols)
+    min_ok = max(1, min(3, n)) if n < 50 else max(10, int(n * 0.15))
+    errs: List[str] = []
+
+    # 1. Primary: Tencent Finance (complete fields + official trade timestamp)
+    try:
+        q = fetch_tencent_batch_quotes(symbols, max_workers=max_workers, timeout=timeout, fetcher=tencent_fetcher)
+        if len(q) >= min_ok:
+            return q, "腾讯行情"
+        errs.append(f"腾讯返回数量不足({len(q)}/{n})")
+    except Exception as exc:
+        errs.append(f"腾讯:{exc}")
+
+    # 2. Secondary (full-market): EastMoney push2 (complete PE/PB/MV/turnover)
+    if n >= 50 or eastmoney_fetcher is not None:
+        try:
+            q_em = fetch_eastmoney_all_quotes(max_workers=max_workers, timeout=timeout, fetcher=eastmoney_fetcher)
+            sym_set = {str(s) for s in symbols}
+            matched_em = {k: v for k, v in q_em.items() if k in sym_set}
+            if len(matched_em) >= min_ok:
+                return matched_em, "东方财富"
+            errs.append(f"东财匹配不足({len(matched_em)}/{n})")
+        except Exception as exc:
+            errs.append(f"东财:{exc}")
+
+    # 3. Tertiary (ultra-fast OHLCV): Sina Finance
+    try:
+        q_sina = fetch_sina_batch_quotes(symbols, max_workers=max_workers, timeout=timeout, fetcher=sina_fetcher)
+        if len(q_sina) >= min_ok:
+            return q_sina, "新浪行情"
+        errs.append(f"新浪返回不足({len(q_sina)}/{n})")
+    except Exception as exc:
+        errs.append(f"新浪:{exc}")
+
+    raise RuntimeError("三源行情接口均暂不可用：" + "；".join(errs))
+
+
+def fetch_live_quotes_for_codes(
+    symbols: Sequence[str],
+    *,
+    timeout: float = 4.0,
+    tencent_fetcher: Optional[Callable[[str, float], str]] = None,
+    sina_fetcher: Optional[Callable[[str, float], str]] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], str]:
+    """Fast-lane single-stock / watchlist live quote fetcher (Tencent 0.06s -> Sina 0.03s failover)."""
+    if not symbols:
+        return {}, ""
+    try:
+        q = fetch_tencent_batch_quotes(symbols, max_workers=1, timeout=timeout, fetcher=tencent_fetcher)
+        if q:
+            return q, "腾讯实时"
+    except Exception:
+        pass
+    try:
+        q2 = fetch_sina_batch_quotes(symbols, max_workers=1, timeout=timeout, fetcher=sina_fetcher)
+        if q2:
+            return q2, "新浪实时"
+    except Exception:
+        pass
+    return {}, ""
 
 
 def fetch_tencent_batch_quotes(
@@ -277,11 +586,22 @@ def build_updated_panel_from_quotes(
         ext["volume"][write_row, j] = float(q["volume"])
         ext["amount"][write_row, j] = float(q["amount"])
         ext["pct_chg"][write_row, j] = float(q["pct_chg"])
-        ext["turnover"][write_row, j] = float(q["turnover"])
-        ext["pe_ttm"][write_row, j] = float(q["pe_ttm"])
-        ext["pb"][write_row, j] = float(q["pb"])
-        ext["total_mv"][write_row, j] = float(q["total_mv"])
-        ext["circ_mv"][write_row, j] = float(q["circ_mv"])
+        # Preserve / scale slow-changing valuation fields gracefully when fallback source omits them (e.g. Sina)
+        price_ratio = (close_v / prev_close) if (np.isfinite(prev_close) and prev_close > 0) else 1.0
+        for fld, scale_by_price in (
+            ("turnover", False),
+            ("pe_ttm", True),
+            ("pb", True),
+            ("total_mv", True),
+            ("circ_mv", True),
+        ):
+            qv = float(q.get(fld, float("nan")))
+            if np.isfinite(qv):
+                ext[fld][write_row, j] = qv
+            else:
+                pv = float(ext[fld][prev_row, j])
+                if np.isfinite(pv):
+                    ext[fld][write_row, j] = (pv * price_ratio) if scale_by_price else pv
 
         last_dv = float(ext["dv_ttm"][prev_row, j])
         if np.isfinite(last_dv) and last_dv > 0 and np.isfinite(prev_close) and prev_close > 0:
@@ -418,6 +738,72 @@ def expected_latest_trading_weekday(now_cn: datetime) -> str:
     return target.strftime("%Y%m%d")
 
 
+def is_cn_trading_session(now_cn: datetime) -> bool:
+    """True during A-share weekday live trading windows (09:25-11:35, 12:58-15:08 CN time)."""
+    dt = now_cn.astimezone(CN_TZ)
+    if dt.weekday() >= 5:
+        return False
+    hm = (dt.hour, dt.minute)
+    return ((9, 25) <= hm <= (11, 35)) or ((12, 58) <= hm <= (15, 8))
+
+
+def decide_dual_lane_sync_action(
+    now_cn: datetime,
+    last_panel_date: str,
+    last_sync_ts: float,
+    last_persist_slot: str,
+    last_error_ts: float,
+    *,
+    intraday_interval_min: int = 5,
+    error_backoff_sec: float = 1800.0,
+) -> Tuple[str, str]:
+    """Dual-lane background scheduler decision (strictly Beijing Time).
+
+    Returns `(action, slot_key)` where `action` is:
+      - `"persist_sync"`: write compact panel to SSD (at 11:32 lunch close, 15:08 close, or catch-up)
+      - `"memory_sync"`: zero-disk in-memory hot refresh every `intraday_interval_min` min in session
+      - `"none"`: idle / outside trading hours / in error backoff
+    """
+    dt = now_cn.astimezone(CN_TZ)
+    now_ts = dt.timestamp()
+    if last_error_ts > 0 and (now_ts - last_error_ts) < error_backoff_sec:
+        return "none", ""
+
+    today = dt.strftime("%Y%m%d")
+    hm = (dt.hour, dt.minute)
+
+    # 1. Catch-up persist whenever disk panel lags latest completed trading weekday
+    expected = expected_latest_trading_weekday(dt)
+    if (last_panel_date or "") < expected:
+        slot = f"{expected}_catchup"
+        if last_persist_slot != slot or (now_ts - last_sync_ts) >= 7200.0:
+            return "persist_sync", slot
+
+    if dt.weekday() >= 5:
+        return "none", ""
+
+    # 2. Scheduled persistent checkpoints: 11:32 lunch close & 15:08 official daily close
+    if hm >= (15, 8):
+        slot = f"{today}_close"
+        if last_persist_slot != slot:
+            return "persist_sync", slot
+        return "none", ""
+
+    if (11, 32) <= hm < (12, 58):
+        slot = f"{today}_lunch"
+        if last_persist_slot != slot:
+            return "persist_sync", slot
+        return "none", ""
+
+    # 3. Intraday pure-memory hot refresh (zero SSD wear!) every `intraday_interval_min` minutes
+    in_active_window = ((9, 30) <= hm < (11, 32)) or ((13, 0) <= hm < (15, 8))
+    if intraday_interval_min > 0 and in_active_window:
+        if last_sync_ts <= 0 or (now_ts - last_sync_ts) >= (intraday_interval_min * 60.0):
+            return "memory_sync", f"{today}_intraday"
+
+    return "none", ""
+
+
 def should_auto_sync_now(
     now_cn: datetime,
     last_panel_date: str,
@@ -463,6 +849,7 @@ def parse_major_indices(raw_text: str) -> List[Dict[str, Any]]:
         amt_wan = _safe_float(parts[37])
         dt_raw = (parts[30] or "").strip()
         trade_date = dt_raw[:8] if len(dt_raw) >= 8 and dt_raw[:8].isdigit() else ""
+        quote_time = f"{dt_raw[8:10]}:{dt_raw[10:12]}" if len(dt_raw) >= 12 and dt_raw[8:12].isdigit() else ""
         by_code[var_code] = {
             "code": var_code,
             "name": (parts[1] or "").strip(),
@@ -471,6 +858,7 @@ def parse_major_indices(raw_text: str) -> List[Dict[str, Any]]:
             "pct_chg": round(float(pct_v), 2) if np.isfinite(pct_v) else None,
             "amount_yi": round(float(amt_wan) / 1e4, 1) if np.isfinite(amt_wan) else None,
             "trade_date": trade_date,
+            "quote_time": quote_time,
         }
 
     ordered: List[Dict[str, Any]] = []
@@ -495,3 +883,173 @@ def fetch_major_indices(
         return parse_major_indices(fn(url, timeout))
     except Exception:
         return []
+
+
+# ---------------------------------------------------------------------------
+# Free Stock Announcements & Risk-Keyword Radar (EastMoney Public Notice API)
+# ---------------------------------------------------------------------------
+
+EASTMONEY_ANN_URL = (
+    "https://np-anotice-stock.eastmoney.com/api/security/ann"
+    "?sr=-1&page_size={limit}&page_index=1&ann_type=A&stock_list={num}&f_node=0&s_node=0"
+)
+
+ANN_RISK_KEYWORDS: Tuple[str, ...] = (
+    "减持",
+    "预亏",
+    "首亏",
+    "续亏",
+    "预减",
+    "亏损",
+    "问询",
+    "关注函",
+    "警示函",
+    "立案",
+    "处罚",
+    "退市",
+    "风险警示",
+    "质押",
+    "冻结",
+    "轮候冻结",
+    "诉讼",
+    "仲裁",
+    "违规",
+    "商誉减值",
+    "逾期",
+    "违约",
+)
+
+ANN_GOOD_KEYWORDS: Tuple[str, ...] = (
+    "分红",
+    "权益分派",
+    "利润分配",
+    "回购",
+    "增持",
+    "预增",
+    "扭亏",
+    "中标",
+)
+
+
+def classify_announcement_title(title: str) -> Dict[str, Any]:
+    """Tag an A-share announcement title with conservative risk/positive radar signals."""
+    t = str(title or "")
+    risk_hits = [kw for kw in ANN_RISK_KEYWORDS if kw in t]
+    if risk_hits:
+        return {"level": "risk", "tag": f"排雷警示({risk_hits[0]})", "keywords": risk_hits[:3]}
+    good_hits = [kw for kw in ANN_GOOD_KEYWORDS if kw in t]
+    if good_hits:
+        return {"level": "good", "tag": f"偏利好({good_hits[0]})", "keywords": good_hits[:2]}
+    return {"level": "info", "tag": "常规公告", "keywords": []}
+
+
+def parse_eastmoney_announcements(raw_text: str, *, bare_code: str = "") -> List[Dict[str, Any]]:
+    payload = json.loads(raw_text or "{}")
+    rows = ((payload.get("data") or {}).get("list")) or []
+    if not isinstance(rows, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for it in rows:
+        if not isinstance(it, dict):
+            continue
+        title = str(it.get("title") or "").strip()
+        if not title:
+            continue
+        # Clean redundant "贵州茅台:" prefix when repeated
+        if ":" in title and len(title.split(":", 1)[0]) <= 10:
+            title = title.split(":", 1)[1].strip()
+        date_s = str(it.get("notice_date") or "")[:10]
+        art_code = str(it.get("art_code") or "").strip()
+        cls = classify_announcement_title(title)
+        detail_url = (
+            f"https://data.eastmoney.com/notices/detail/{bare_code}/{art_code}.html"
+            if (bare_code and art_code)
+            else ""
+        )
+        out.append(
+            {
+                "date": date_s,
+                "title": title,
+                "level": cls["level"],
+                "tag": cls["tag"],
+                "keywords": cls["keywords"],
+                "url": detail_url,
+            }
+        )
+    return out
+
+
+def fetch_stock_announcements(
+    ts_code: str,
+    *,
+    limit: int = 5,
+    timeout: float = 5.0,
+    fetcher: Optional[Callable[[str, float], str]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch recent A-share official announcements with risk-keyword radar (silent empty fallback)."""
+    bare = (ts_code or "").split(".")[0].strip()
+    if len(bare) != 6 or not bare.isdigit():
+        return []
+    url = EASTMONEY_ANN_URL.format(limit=max(1, min(10, int(limit))), num=bare)
+    try:
+        if fetcher is not None:
+            raw = fetcher(url, timeout)
+        else:
+            raw = _default_direct_fetch(url, timeout, referer="https://data.eastmoney.com/", encoding="utf-8")
+        return parse_eastmoney_announcements(raw, bare_code=bare)
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Family Daily Closing Briefing Push (PushPlus / ServerChan / WeCom / Feishu)
+# ---------------------------------------------------------------------------
+
+
+def send_family_daily_push(
+    channel: str,
+    target: str,
+    title: str,
+    markdown_body: str,
+    *,
+    sender: Optional[Callable[[str, bytes, Dict[str, str]], Tuple[int, str]]] = None,
+) -> Dict[str, Any]:
+    """Send daily closing summary to parents' WeChat (PushPlus / ServerChan) or WeCom/Feishu."""
+    ch = (channel or "").strip().lower()
+    tgt = (target or "").strip()
+    if not ch or not tgt:
+        raise ValueError("未配置推送通道或 Token/Webhook。")
+
+    def _http_post(url: str, data: bytes, headers: Dict[str, str]) -> Tuple[int, str]:
+        if sender is not None:
+            return sender(url, data, headers)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with opener.open(req, timeout=12.0) as resp:
+            return int(resp.status), resp.read(512).decode("utf-8", errors="replace")
+
+    if ch == "pushplus":
+        url = "https://www.pushplus.plus/send"
+        body = json.dumps(
+            {"token": tgt, "title": title, "content": markdown_body, "template": "markdown"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        status, resp_txt = _http_post(url, body, {"Content-Type": "application/json; charset=utf-8"})
+        ok = 200 <= status < 300 and ('"code":200' in resp_txt.replace(" ", "") or status == 200)
+        return {"ok": ok, "channel": "pushplus", "http_status": status, "message": "PushPlus 微信推送已发送" if ok else resp_txt[:120]}
+
+    if ch == "serverchan":
+        if not tgt.startswith("SCT") and len(tgt) < 10:
+            raise ValueError("Server酱 SendKey 格式不正确。")
+        url = f"https://sctapi.ftqq.com/{tgt}.send"
+        body = json.dumps({"title": title, "desp": markdown_body}, ensure_ascii=False).encode("utf-8")
+        status, resp_txt = _http_post(url, body, {"Content-Type": "application/json; charset=utf-8"})
+        ok = 200 <= status < 300
+        return {"ok": ok, "channel": "serverchan", "http_status": status, "message": "Server酱 微信推送已发送" if ok else resp_txt[:120]}
+
+    if ch in ("wecom", "feishu", "dingtalk"):
+        from alphaforge.web.analytics import push_digest_webhook
+
+        return push_digest_webhook(tgt, title, markdown_body, channel=ch)
+
+    raise ValueError(f"不支持的推送通道：{channel}（支持 pushplus / serverchan / wecom / feishu）")
