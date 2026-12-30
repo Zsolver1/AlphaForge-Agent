@@ -18,13 +18,13 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple
 
 import anyio
 import numpy as np
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -104,6 +104,22 @@ from alphaforge.web.registry import (
     FactorValidationError,
     PoolSnapshot,
     RevisionConflictError,
+)
+from alphaforge.web.swing_desk import (
+    CURATED_SWING_ETFS,
+    ETF_BY_CODE,
+    SwingDeskStore,
+    build_desk_portfolio_summary,
+    build_desk_rebalance_diff,
+    build_panel_stock_bars,
+    check_pre_trade_risk_gate,
+    compute_risk_position_size,
+    compute_swing_technicals,
+    evaluate_swing_playbooks,
+    fetch_etf_daily_bars,
+    is_etf_code,
+    overlay_live_quote_on_bars,
+    search_desk_universe,
 )
 
 logger = logging.getLogger(__name__)
@@ -244,6 +260,80 @@ class AdminPushConfigRequest(BaseModel):
     enabled: bool = True
 
 
+class DeskSettingsPatchRequest(BaseModel):
+    execution_mode: Optional[str] = None
+    kill_switch: Optional[bool] = None
+    risk_per_trade_pct: Optional[float] = Field(default=None, ge=0.2, le=5.0)
+    max_single_pct: Optional[float] = Field(default=None, ge=5.0, le=50.0)
+    max_total_pct: Optional[float] = Field(default=None, ge=10.0, le=100.0)
+    max_daily_buy_pct: Optional[float] = Field(default=None, ge=5.0, le=100.0)
+    max_daily_orders: Optional[int] = Field(default=None, ge=1, le=100)
+    monthly_dd_limit_pct: Optional[float] = Field(default=None, ge=1.0, le=30.0)
+    notify_wechat: Optional[bool] = None
+
+
+class DeskResetRequest(BaseModel):
+    initial_cash: float = Field(default=200000.0, ge=10000.0, le=50000000.0)
+
+
+class DeskPlaybookRequest(BaseModel):
+    ts_code: str = Field(..., min_length=1, max_length=24)
+    name: str = Field(default="", max_length=64)
+    thesis: str = Field(default="", max_length=400)
+    invalidation: str = Field(default="", max_length=300)
+    active: bool = True
+    entry_mode: str = Field(default="pullback", max_length=16)
+    entry_low: float = Field(default=0.0, ge=0.0)
+    entry_high: float = Field(default=0.0, ge=0.0)
+    tranches: int = Field(default=2, ge=1, le=3)
+    planned_shares: int = Field(default=0, ge=0, le=10000000)
+    stop_loss: float = Field(default=0.0, ge=0.0)
+    confirm_close_stop: bool = True
+    tp1_price: float = Field(default=0.0, ge=0.0)
+    tp1_sell_pct: float = Field(default=50.0, ge=10.0, le=100.0)
+    tp2_price: float = Field(default=0.0, ge=0.0)
+    trailing_activate_pct: float = Field(default=10.0, ge=0.0, le=100.0)
+    trailing_pullback_pct: float = Field(default=4.0, ge=1.0, le=30.0)
+    reset_triggers: bool = False
+
+
+class DeskSizeCalcRequest(BaseModel):
+    entry_price: float = Field(..., gt=0.0)
+    stop_loss: float = Field(..., gt=0.0)
+    tp1_price: Optional[float] = Field(default=None, gt=0.0)
+    risk_pct: Optional[float] = Field(default=None, ge=0.2, le=5.0)
+    max_single_pct: Optional[float] = Field(default=None, ge=5.0, le=50.0)
+
+
+class DeskManualOrderRequest(BaseModel):
+    ts_code: str = Field(..., min_length=1, max_length=24)
+    side: str = Field(..., max_length=8)
+    shares: int = Field(..., ge=100, le=10000000)
+    limit_price: float = Field(default=0.0, ge=0.0)
+    note: str = Field(default="", max_length=200)
+
+
+class DeskJournalNoteRequest(BaseModel):
+    review_note: str = Field(default="", max_length=500)
+
+
+class DeskExecutorAckRequest(BaseModel):
+    order_id: str = Field(..., min_length=4, max_length=64)
+    status: str = Field(..., max_length=16)
+    filled_price: float = Field(default=0.0, ge=0.0)
+    broker_order_id: str = Field(default="", max_length=80)
+    broker_note: str = Field(default="", max_length=240)
+
+
+class DeskAICritiqueRequest(BaseModel):
+    ts_code: str = Field(..., min_length=1, max_length=24)
+    thesis: str = Field(default="", max_length=400)
+    invalidation: str = Field(default="", max_length=300)
+    entry_price: float = Field(default=0.0, ge=0.0)
+    stop_loss: float = Field(default=0.0, ge=0.0)
+    tp1_price: float = Field(default=0.0, ge=0.0)
+
+
 FAMILY_AI_SYSTEM_PROMPT = """你是一位耐心、温和、极端重视本金安全的家庭理财顾问，服务对象是偏向稳健保守的股票小白长辈。
 请严格遵守以下规则：
 1. 只能引用下方「已核验行情与体检事实」中出现的真实数字，绝对禁止编造任何价格、涨跌幅、市盈率、分红率或预测目标价。
@@ -328,6 +418,7 @@ class AppRuntimeState:
         self.registry = FactorRegistry(user_db)
         self.auth_store = AuthStore(user_db)
         self.auth_store.bootstrap_from_env()
+        self.swing_store = SwingDeskStore(self.data_dir / "swing_desk.db")
         self.skills = self._load_skills()
         self.cpu_sem = anyio.Semaphore(3)
         self.ai_sem = anyio.Semaphore(2)
@@ -550,6 +641,7 @@ def create_app(
     eastmoney_fetcher: Optional[Callable[[str, float], str]] = None,
     index_fetcher: Optional[Callable[[str, float], str]] = None,
     ann_fetcher: Optional[Callable[[str, float], str]] = None,
+    etf_kline_fetcher: Optional[Callable[[str, float], str]] = None,
     push_sender: Optional[Callable[[str, bytes, Dict[str, str]], Any]] = None,
     family_llm_factory: Optional[Callable[[Dict[str, str]], Any]] = None,
 ) -> FastAPI:
@@ -820,18 +912,138 @@ def create_app(
             if stop_auto_sync.wait(30.0):
                 break
 
+    def _desk_collect_quotes_and_meta(
+        codes: Sequence[str], *, force_live: bool = False
+    ) -> Tuple[Dict[str, float], Dict[str, Dict[str, Any]]]:
+        """Resolve latest prices + risk-gate metadata (ST, suspended, pct_chg, amount_wan, ex_div_ratio)."""
+        uniq = sorted({str(c).strip().upper() for c in codes if c})
+        if not uniq:
+            return {}, {}
+        prices: Dict[str, float] = {}
+        meta: Dict[str, Dict[str, Any]] = {}
+        d_idx = state.panel.n_days - 1
+        prev_idx = max(0, d_idx - 1)
+        sym_set = {str(s) for s in state.panel.symbols}
+        for c in uniq:
+            if c in sym_set:
+                si = state.panel.symbol_index(c)
+                v = safe_float(state.panel.fields["raw_close"][d_idx, si])
+                prev_raw = safe_float(state.panel.fields["raw_close"][prev_idx, si])
+                pre_c = safe_float(state.panel.fields["raw_pre_close"][d_idx, si])
+                amt_qian = safe_float(state.panel.fields["amount"][d_idx, si])
+                if v and v > 0:
+                    prices[c] = v
+                ex_r = (prev_raw / pre_c) if (prev_raw and pre_c and pre_c > 0) else 1.0
+                meta[c] = {
+                    "is_st": bool(state.panel.is_st[d_idx, si]),
+                    "is_suspended": bool(state.panel.is_suspended[d_idx, si]),
+                    "pct_chg": safe_float(state.panel.fields["pct_chg"][d_idx, si]),
+                    "daily_amount_wan": (amt_qian / 10.0) if amt_qian is not None else None,
+                    "ex_div_ratio": ex_r,
+                }
+        etf_codes = [c for c in uniq if is_etf_code(c)]
+        live_targets = uniq if (force_live or is_cn_trading_session(datetime.now(CN_TZ))) else etf_codes
+        if live_targets:
+            lq, _ = _get_live_quotes_cached(
+                live_targets, force=force_live or bool(etf_codes and not is_cn_trading_session(datetime.now(CN_TZ)))
+            )
+            for c, q in lq.items():
+                v = safe_float(q.get("raw_close"))
+                if v and v > 0:
+                    prices[c] = v
+                m = dict(meta.get(c) or {})
+                lq_pre = safe_float(q.get("raw_pre_close"))
+                if c in sym_set and lq_pre and lq_pre > 0:
+                    panel_last = safe_float(state.panel.fields["raw_close"][d_idx, state.panel.symbol_index(c)])
+                    if panel_last and panel_last > 0:
+                        m["ex_div_ratio"] = panel_last / lq_pre
+                if safe_float(q.get("pct_chg")) is not None:
+                    m["pct_chg"] = safe_float(q.get("pct_chg"))
+                if safe_float(q.get("amount")) is not None:
+                    m["daily_amount_wan"] = float(q["amount"]) / 10.0
+                nm = str(q.get("name") or "")
+                if "ST" in nm.upper():
+                    m["is_st"] = True
+                meta[c] = m
+        return prices, meta
+
+    def _desk_collect_prices(codes: Sequence[str], *, force_live: bool = False) -> Dict[str, float]:
+        prices, _ = _desk_collect_quotes_and_meta(codes, force_live=force_live)
+        return prices
+
+    def _desk_notify_triggered_orders(orders: List[Dict[str, Any]]) -> None:
+        if not orders:
+            return
+        d_cfg = state.swing_store.get_settings()
+        if not d_cfg["notify_wechat"]:
+            return
+        p_cfg = _resolve_push_config()
+        if not p_cfg["enabled"] or not p_cfg["channel"] or not p_cfg["target"]:
+            return
+        lines = ["### 📈 波段交易台条件触发提醒", ""]
+        for o in orders:
+            side_cn = "🟢 买入" if o["side"] == "BUY" else "🔴 卖出"
+            st_cn = "待你审批（点链接批准）" if o["status"] == "pending_approval" else (
+                "已入 MiniQMT 队列" if o["status"] == "queued_live" else "模拟盘已成交"
+            )
+            lines.append(
+                f"- **{side_cn} {o['name']}（{o['ts_code']}）** `{o['shares']}` 股 @ `{o['limit_price']}` · {st_cn}\n"
+                f"  触发原因：{o['reason_text']}"
+            )
+        lines.append("\n> 请打开管理员波段交易台 `/desk` 核对或一键审批。")
+        try:
+            send_family_daily_push(
+                p_cfg["channel"],
+                p_cfg["target"],
+                f"波段台触发 {len(orders)} 条条件单",
+                "\n".join(lines),
+                sender=push_sender,
+            )
+        except Exception as exc:
+            logger.warning("Desk WeChat trigger alert failed: %s", exc)
+
+    def _desk_monitor_worker() -> None:
+        """Lightweight 15s intraday monitor ONLY for the admin's active swing playbooks (5-20 codes)."""
+        if stop_auto_sync.wait(20.0):
+            return
+        while not stop_auto_sync.is_set():
+            try:
+                now_cn = datetime.now(CN_TZ)
+                if is_cn_trading_session(now_cn):
+                    cfg = state.swing_store.get_settings()
+                    pbs = [p for p in state.swing_store.list_playbooks() if p["active"]]
+                    if (not cfg["kill_switch"]) and pbs:
+                        codes = list({p["ts_code"] for p in pbs} | {pos["ts_code"] for pos in state.swing_store.list_positions()})
+                        pmap, qmeta = _desk_collect_quotes_and_meta(codes, force_live=False)
+                        td = now_cn.strftime("%Y%m%d")
+                        triggered = evaluate_swing_playbooks(
+                            state.swing_store, pmap, now_cn=now_cn, trade_date=td, quote_meta=qmeta
+                        )
+                        if triggered:
+                            logger.info("Swing desk triggered %d order(s)", len(triggered))
+                            _desk_notify_triggered_orders(triggered)
+            except Exception as exc:
+                logger.warning("Desk monitor tick skipped: %s", exc)
+            if stop_auto_sync.wait(15.0):
+                break
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         t: Optional[threading.Thread] = None
+        t_desk: Optional[threading.Thread] = None
         if enable_auto_sync:
             t = threading.Thread(target=_auto_sync_worker, name="af-daily-sync", daemon=True)
             t.start()
+            t_desk = threading.Thread(target=_desk_monitor_worker, name="af-desk-monitor", daemon=True)
+            t_desk.start()
         try:
             yield
         finally:
             stop_auto_sync.set()
             if t is not None and t.is_alive():
                 t.join(timeout=1.5)
+            if t_desk is not None and t_desk.is_alive():
+                t_desk.join(timeout=1.5)
 
     is_family_mode = resolved_mode == "family"
     app = FastAPI(
@@ -1903,6 +2115,364 @@ def create_app(
     if not is_family_mode:
         app.include_router(pro_router)
 
+    # ---------- Admin-Only Low-Frequency Discretionary Swing Desk APIs ----------
+    desk_router = APIRouter(prefix="/api/v1/desk", dependencies=[Depends(require_admin)])
+
+    def _resolve_desk_asset_meta(raw_code: str) -> Tuple[str, str, str, str]:
+        up = (raw_code or "").strip().upper()
+        if up in ETF_BY_CODE:
+            m = ETF_BY_CODE[up]
+            return m["ts_code"], m["name"], "etf", m["category"]
+        # Match bare 6-digit ETF code like 510300
+        for e in CURATED_SWING_ETFS:
+            if e["ts_code"].startswith(f"{up}."):
+                return e["ts_code"], e["name"], "etf", e["category"]
+        resolved = state.search_index.resolve_token(raw_code)
+        if resolved:
+            idx = state.panel.symbol_index(resolved)
+            return resolved, str(state.panel.names[idx]), "stock", str(state.panel.industries[idx])
+        raise HTTPException(status_code=404, detail=f"未在 A 股池或 30 只主流 ETF 中找到标的：{raw_code}")
+
+    @desk_router.get("/overview")
+    async def get_desk_overview() -> Dict[str, Any]:
+        td = str(state.panel.dates[-1])
+        pbs = state.swing_store.list_playbooks()
+        poss = state.swing_store.list_positions(td)
+        codes = list({p["ts_code"] for p in pbs} | {pos["ts_code"] for pos in poss})
+        pmap = await anyio.to_thread.run_sync(lambda: _desk_collect_prices(codes, force_live=False))
+        summary = build_desk_portfolio_summary(state.swing_store, pmap, trade_date=td)
+        pos_by_code = {p["ts_code"]: p for p in summary["positions"]}
+        enriched_pbs: List[Dict[str, Any]] = []
+        for pb in pbs:
+            c = pb["ts_code"]
+            px = pmap.get(c)
+            pos = pos_by_code.get(c)
+            enriched_pbs.append(
+                {
+                    **pb,
+                    "current_price": round(px, 3 if pb["asset_type"] == "etf" else 2) if px else None,
+                    "position": pos,
+                }
+            )
+        p_cfg = _resolve_push_config()
+        return sanitize_json(
+            {
+                **summary,
+                "playbooks": enriched_pbs,
+                "etf_catalog": list(CURATED_SWING_ETFS),
+                "as_of_date": fmt_date(td),
+                "is_trading_session": is_cn_trading_session(datetime.now(CN_TZ)),
+                "push_configured": bool(p_cfg["enabled"] and p_cfg["channel"] and p_cfg["target"]),
+            }
+        )
+
+    @desk_router.get("/search")
+    def get_desk_search(q: str = "", limit: int = Query(default=14, ge=1, le=40)) -> Dict[str, Any]:
+        td = str(state.panel.dates[-1])
+        items = search_desk_universe(q, state.panel, state.search_index, as_of_date=td, limit=limit)
+        return sanitize_json({"items": items})
+
+    @desk_router.get("/asset/{code}")
+    async def get_desk_asset(
+        code: str,
+        count: int = Query(default=140, ge=30, le=260),
+        refresh: int = Query(default=0, ge=0, le=1),
+    ) -> Dict[str, Any]:
+        ts_code, name, asset_type, category = _resolve_desk_asset_meta(code)
+        td = str(state.panel.dates[-1])
+        decimals = 3 if asset_type == "etf" else 2
+        if asset_type == "etf":
+            bars = await anyio.to_thread.run_sync(
+                lambda: fetch_etf_daily_bars(ts_code, count=count, fetcher=etf_kline_fetcher)
+            )
+        else:
+            bars = build_panel_stock_bars(state.panel, ts_code, as_of_date=td, count=count)
+
+        lq_map, live_src = await anyio.to_thread.run_sync(
+            lambda: _get_live_quotes_cached([ts_code], force=bool(refresh) or (asset_type == "etf" and not bars))
+        )
+        lq = lq_map.get(ts_code)
+        if lq:
+            bars = overlay_live_quote_on_bars(bars, lq, decimals=decimals)
+            fresh_nm = str(lq.get("name") or "").strip()
+            if fresh_nm:
+                name = fresh_nm
+
+        tech = compute_swing_technicals(bars, decimals=decimals)
+        pb = state.swing_store.get_playbook(ts_code)
+        pos = state.swing_store.get_position(ts_code, td)
+        sym_orders = [o for o in state.swing_store.list_orders(limit=100) if o["ts_code"] == ts_code][:20]
+        return sanitize_json(
+            {
+                "asset": {
+                    "ts_code": ts_code,
+                    "name": name,
+                    "asset_type": asset_type,
+                    "category": category,
+                    "is_t0": bool(ETF_BY_CODE.get(ts_code, {}).get("is_t0")),
+                    "is_live": bool(lq),
+                    "live_source": live_src,
+                    "quote_time": str((lq or {}).get("quote_time") or ""),
+                    "decimals": decimals,
+                },
+                "technicals": tech,
+                "playbook": pb,
+                "position": pos,
+                "orders": sym_orders,
+            }
+        )
+
+    @desk_router.post("/size-calc")
+    async def post_desk_size_calc(req: DeskSizeCalcRequest) -> Dict[str, Any]:
+        td = str(state.panel.dates[-1])
+        poss = state.swing_store.list_positions(td)
+        pmap = await anyio.to_thread.run_sync(
+            lambda: _desk_collect_prices([p["ts_code"] for p in poss], force_live=False)
+        )
+        summary = build_desk_portfolio_summary(state.swing_store, pmap, trade_date=td)
+        cfg = summary["settings"]
+        return compute_risk_position_size(
+            equity=float(summary["kpis"]["total_equity"]),
+            risk_pct=req.risk_pct if req.risk_pct is not None else float(cfg["risk_per_trade_pct"]),
+            entry_price=req.entry_price,
+            stop_loss=req.stop_loss,
+            tp1_price=req.tp1_price,
+            max_single_pct=req.max_single_pct if req.max_single_pct is not None else float(cfg["max_single_pct"]),
+            available_cash=float(cfg["cash"]),
+        )
+
+    @desk_router.patch("/settings")
+    def patch_desk_settings(req: DeskSettingsPatchRequest) -> Dict[str, Any]:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        try:
+            return sanitize_json({"ok": True, "settings": state.swing_store.update_settings(patch)})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @desk_router.post("/reset")
+    def post_desk_reset(req: DeskResetRequest) -> Dict[str, Any]:
+        return sanitize_json({"ok": True, "settings": state.swing_store.reset_paper_account(req.initial_cash)})
+
+    @desk_router.post("/playbooks")
+    def post_desk_playbook(req: DeskPlaybookRequest) -> Dict[str, Any]:
+        ts_code, name, asset_type, category = _resolve_desk_asset_meta(req.ts_code)
+        payload = req.model_dump()
+        payload["ts_code"] = ts_code
+        payload["name"] = req.name.strip() or name
+        payload["asset_type"] = asset_type
+        payload["category"] = category
+        pb = state.swing_store.upsert_playbook(payload)
+        return sanitize_json({"ok": True, "playbook": pb})
+
+    @desk_router.delete("/playbooks/{code}")
+    def delete_desk_playbook(code: str) -> Dict[str, Any]:
+        deleted = state.swing_store.delete_playbook(code)
+        return sanitize_json({"ok": True, "deleted": deleted})
+
+    @desk_router.post("/evaluate")
+    async def post_desk_evaluate(use_live: int = Query(default=1, ge=0, le=1)) -> Dict[str, Any]:
+        pbs = [p for p in state.swing_store.list_playbooks() if p["active"]]
+        poss = state.swing_store.list_positions()
+        codes = list({p["ts_code"] for p in pbs} | {pos["ts_code"] for pos in poss})
+        pmap, qmeta = await anyio.to_thread.run_sync(
+            lambda: _desk_collect_quotes_and_meta(codes, force_live=bool(use_live))
+        )
+        now_cn = datetime.now(CN_TZ)
+        td = str(state.panel.dates[-1])
+        triggered = evaluate_swing_playbooks(
+            state.swing_store, pmap, now_cn=now_cn, trade_date=td, quote_meta=qmeta
+        )
+        if triggered:
+            await anyio.to_thread.run_sync(lambda: _desk_notify_triggered_orders(triggered))
+        return sanitize_json({"ok": True, "scanned": len(pbs), "triggered_count": len(triggered), "triggered": triggered})
+
+    @desk_router.get("/rebalance-preview")
+    async def get_desk_rebalance_preview() -> Dict[str, Any]:
+        td = str(state.panel.dates[-1])
+        poss = state.swing_store.list_positions(td)
+        pmap = await anyio.to_thread.run_sync(
+            lambda: _desk_collect_prices([p["ts_code"] for p in poss], force_live=False)
+        )
+        return build_desk_rebalance_diff(state.swing_store, state.panel, pmap, as_of_date=td)
+
+    @desk_router.post("/orders/manual")
+    async def post_desk_manual_order(req: DeskManualOrderRequest) -> Dict[str, Any]:
+        ts_code, name, asset_type, _ = _resolve_desk_asset_meta(req.ts_code)
+        cfg = state.swing_store.get_settings()
+        side_u = req.side.strip().upper()
+        td = str(state.panel.dates[-1])
+        all_pos = state.swing_store.list_positions(td)
+        codes_need = list({ts_code} | {p["ts_code"] for p in all_pos})
+        pmap, qmeta_map = await anyio.to_thread.run_sync(
+            lambda: _desk_collect_quotes_and_meta(codes_need, force_live=True)
+        )
+        ref_px = safe_float(pmap.get(ts_code))
+        px = req.limit_price if req.limit_price > 0 else float(ref_px or 0.0)
+        if px <= 0:
+            raise HTTPException(status_code=400, detail="未获取到有效价格，请手动填入委托限价。")
+        mv_tot = sum(p["shares"] * float(pmap.get(p["ts_code"]) or p["avg_cost"]) for p in all_pos)
+        cur_pos = next((p for p in all_pos if p["ts_code"] == ts_code), None)
+        cur_mv = (cur_pos["shares"] * float(ref_px or px)) if cur_pos else 0.0
+        qm = qmeta_map.get(ts_code) or {}
+        gate_err = check_pre_trade_risk_gate(
+            state.swing_store,
+            ts_code=ts_code,
+            name=name,
+            asset_type=asset_type,
+            side=side_u,
+            shares=req.shares,
+            limit_price=px,
+            ref_price=ref_px,
+            trade_date=td,
+            total_equity=float(cfg["cash"]) + mv_tot,
+            current_pos_mv=cur_mv,
+            is_st=bool(qm.get("is_st", False)),
+            is_suspended=bool(qm.get("is_suspended", False)),
+            pct_chg=safe_float(qm.get("pct_chg")),
+            daily_amount_wan=safe_float(qm.get("daily_amount_wan")),
+        )
+        if gate_err is not None:
+            raise HTTPException(status_code=400, detail=gate_err)
+
+        exec_mode = "miniqmt" if cfg["execution_mode"] == "miniqmt" else "paper"
+        try:
+            order = state.swing_store.create_order(
+                ts_code=ts_code,
+                name=name,
+                asset_type=asset_type,
+                side=side_u,
+                shares=req.shares,
+                limit_price=px,
+                trigger_price=px,
+                reason_code="MANUAL",
+                reason_text=req.note.strip() or ("主观手动买入" if side_u == "BUY" else "主观手动卖出"),
+                execution_mode=exec_mode,
+                trade_date=td,
+            )
+            return sanitize_json({"ok": True, "order": order})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @desk_router.post("/orders/{order_id}/approve")
+    async def post_desk_approve_order(order_id: str) -> Dict[str, Any]:
+        existing = state.swing_store.get_order(order_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="未找到该订单。")
+        pmap = await anyio.to_thread.run_sync(lambda: _desk_collect_prices([existing["ts_code"]], force_live=True))
+        td = str(state.panel.dates[-1])
+        try:
+            updated = state.swing_store.approve_order(
+                order_id,
+                live_price=pmap.get(existing["ts_code"]),
+                trade_date=td,
+            )
+            return sanitize_json({"ok": True, "order": updated})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @desk_router.post("/orders/{order_id}/reject")
+    def post_desk_reject_order(order_id: str) -> Dict[str, Any]:
+        try:
+            updated = state.swing_store.reject_order(order_id)
+            return sanitize_json({"ok": True, "order": updated})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @desk_router.patch("/journal/{journal_id}")
+    def patch_desk_journal_note(journal_id: int, req: DeskJournalNoteRequest) -> Dict[str, Any]:
+        ok = state.swing_store.update_journal_note(journal_id, req.review_note)
+        if not ok:
+            raise HTTPException(status_code=404, detail="未找到对应复盘记录。")
+        return {"ok": True}
+
+    @desk_router.post("/ai/critique")
+    async def post_desk_ai_critique(req: DeskAICritiqueRequest) -> Dict[str, Any]:
+        """Advisory-only devil's advocate review of the user's swing thesis (NEVER triggers orders)."""
+        cfg = _resolve_server_deepseek_config()
+        if not cfg:
+            raise HTTPException(status_code=503, detail="服务端未配置 DeepSeek API 密钥。")
+        ts_code, name, asset_type, category = _resolve_desk_asset_meta(req.ts_code)
+        td = str(state.panel.dates[-1])
+        bars = (
+            await anyio.to_thread.run_sync(lambda: fetch_etf_daily_bars(ts_code, count=120, fetcher=etf_kline_fetcher))
+            if asset_type == "etf"
+            else build_panel_stock_bars(state.panel, ts_code, as_of_date=td, count=120)
+        )
+        tech = compute_swing_technicals(bars, decimals=3 if asset_type == "etf" else 2)
+        facts = (
+            f"标的：{name}（{ts_code}，{category}，{'ETF' if asset_type == 'etf' else 'A股'}）\n"
+            f"最新价：{tech.get('latest_price')}，趋势：{tech.get('trend_tag')}，MA20：{tech.get('ma20')}，MA60：{tech.get('ma60')}\n"
+            f"ATR14：{tech.get('atr14')}（{tech.get('atr14_pct')}%），RSI14：{tech.get('rsi14')}，20日支撑/压力：{tech.get('support_20')}/{tech.get('resistance_20')}\n"
+            f"用户计划买点：{req.entry_price or '未填'}，硬止损：{req.stop_loss or '未填'}，止盈目标1：{req.tp1_price or '未填'}\n"
+            f"用户主观逻辑：{req.thesis or '未填写'}\n"
+            f"用户失效条件：{req.invalidation or '未填写'}"
+        )
+        sys_p = (
+            "你是一位严格、客观的量化风控审稿人（只负责反方挑刺，绝不替用户下达买卖指令）。"
+            "请基于给定真实行情与用户的波段剧本，用简洁 3 点（共 220 字以内）指出：\n"
+            "1. 逻辑盲点：这套主观判断最容易被市场证伪的 1-2 个地方；\n"
+            "2. 剧本结构体检：止损是否离 ATR 波动太近容易被洗出，或盈亏比是否划算；\n"
+            "3. 纪律建议：一句话提醒执行时最该防备的情绪坑（如追高、扛单、重仓）。"
+        )
+
+        def _call() -> str:
+            if family_llm_factory is not None:
+                client = family_llm_factory(cfg)
+            else:
+                client = OpenAICompatBackend(
+                    base_url=cfg["base_url"],
+                    api_key=cfg["api_key"],
+                    model=cfg["model"],
+                    api_mode="chat",
+                    timeout=35.0,
+                )
+            resp = client.chat(
+                [
+                    {"role": "system", "content": sys_p},
+                    {"role": "user", "content": f"【标的数据与剧本】\n{facts}\n\n请做反方风控挑刺。"},
+                ],
+                temperature=0.2,
+                max_tokens=500,
+            )
+            return str(resp.get("content") or "").strip()
+
+        try:
+            async with state.ai_sem:
+                with anyio.fail_after(40.0):
+                    answer = await anyio.to_thread.run_sync(_call)
+            return sanitize_json({"answer": answer or "暂无建议。", "provider": cfg["provider"]})
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="风控挑刺响应超时，请稍后再试。") from exc
+        except Exception as exc:
+            safe_msg = str(exc).replace(cfg["api_key"], "***")
+            raise HTTPException(status_code=502, detail=f"AI 调用失败：{safe_msg}") from exc
+
+    @desk_router.get("/executor/pending")
+    def get_desk_executor_pending() -> Dict[str, Any]:
+        """MiniQMT Windows executor polls this endpoint for approved/queued live orders."""
+        cfg = state.swing_store.get_settings()
+        if cfg["kill_switch"]:
+            return sanitize_json({"kill_switch": True, "orders": []})
+        return sanitize_json({"kill_switch": False, "orders": state.swing_store.list_orders(status="queued_live", limit=30)})
+
+    @desk_router.post("/executor/ack")
+    def post_desk_executor_ack(req: DeskExecutorAckRequest) -> Dict[str, Any]:
+        """MiniQMT Windows executor reports fill/failure status back to the ledger."""
+        try:
+            order = state.swing_store.ack_live_executor_order(
+                order_id=req.order_id,
+                status=req.status,
+                filled_price=req.filled_price,
+                broker_order_id=req.broker_order_id,
+                broker_note=req.broker_note,
+                trade_date=str(state.panel.dates[-1]),
+            )
+            return sanitize_json({"ok": True, "order": order})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    app.include_router(desk_router)
+
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -1922,5 +2492,15 @@ def create_app(
     @app.get("/family/")
     def serve_family() -> FileResponse:
         return FileResponse(STATIC_DIR / "family.html", headers=_no_cache_headers)
+
+    @app.get("/desk", response_model=None)
+    @app.get("/desk/", response_model=None)
+    def serve_swing_desk(request: Request) -> Response:
+        user = get_current_user(request)
+        if not user:
+            return RedirectResponse(url="/", status_code=302, headers=_no_cache_headers)
+        if user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="仅限管理员访问低频主观波段交易台。")
+        return FileResponse(STATIC_DIR / "desk.html", headers=_no_cache_headers)
 
     return app

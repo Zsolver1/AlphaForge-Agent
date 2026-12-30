@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0F172A" />
+  <title>AlphaForge · 低频主观波段交易台（管理员）</title>
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=2" />
+  <link rel="stylesheet" href="/static/desk.css?v=1" />
+  <script defer src="/static/vendor/lightweight-charts.js"></script>
+  <script defer src="/static/desk.js?v=1"></script>
+</head>
+<body>
+  <div class="desk-shell">
+    <!-- Top Institutional Bar -->
+    <header class="d-topbar">
+      <div class="d-brand-wrap">
+        <a class="d-back-link" href="/" title="返回父母版家享诊股">← 家享诊股</a>
+        <div class="d-brand">
+          <span class="d-logo">📈</span>
+          <div>
+            <div class="d-title">主观波段交易台 <span class="d-admin-tag">管理员专属</span></div>
+            <div class="d-sub" id="d-status-sub">加载行情底座中…</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="d-top-controls">
+        <div class="mode-seg" id="d-mode-seg" title="切换指令执行通道">
+          <button class="mode-btn" data-mode="approval">🔔 半自动审批</button>
+          <button class="mode-btn" data-mode="paper">🧪 模拟自动</button>
+          <button class="mode-btn" data-mode="miniqmt">⚡ MiniQMT队列</button>
+        </div>
+        <button class="d-btn d-btn-outline" id="btn-d-eval" title="立即按最新价扫描全部活跃剧本">⚡ 扫描触发</button>
+        <button class="d-btn d-btn-outline" id="btn-d-rebal" title="核查组合分散度、行业≤25%红线与60分缓冲区再平衡">⚖️ 调仓体检</button>
+        <button class="d-btn d-btn-kill" id="btn-d-kill" title="全局急停总闸：开启后冻结全部新买入与自动触发">🛡️ 急停：关</button>
+        <button class="d-btn d-btn-outline" id="btn-d-settings">⚙️ 风控</button>
+      </div>
+    </header>
+
+    <!-- Kill-Switch / Drawdown Warning Banner -->
+    <div class="d-alert-banner hidden" id="d-risk-banner"></div>
+
+    <!-- Pending Approval Action Bar (1-Tap Mobile & PC Approval) -->
+    <section class="d-pending-strip hidden" id="d-pending-strip">
+      <div class="d-pending-head">
+        <span>🔔 待你人工审批的触发指令（<b id="d-pending-cnt">0</b> 条）</span>
+        <span class="d-muted">核对价格与理由后一键批准或忽略</span>
+      </div>
+      <div class="d-pending-list" id="d-pending-list"></div>
+    </section>
+
+    <!-- KPI Ribbon -->
+    <section class="d-kpi-grid">
+      <div class="kpi-tile">
+        <div class="kpi-lbl">账户总权益</div>
+        <div class="kpi-val" id="kpi-equity">--</div>
+        <div class="kpi-sub" id="kpi-ret">累计收益 --</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-lbl">总仓位 / 可用现金</div>
+        <div class="kpi-val" id="kpi-pos-pct">--</div>
+        <div class="kpi-sub" id="kpi-cash">现金 --</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-lbl">持仓浮盈 / 已实现</div>
+        <div class="kpi-val" id="kpi-unrl">--</div>
+        <div class="kpi-sub" id="kpi-real">已实现 --</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-lbl">当前回撤水位</div>
+        <div class="kpi-val" id="kpi-dd">--</div>
+        <div class="kpi-sub" id="kpi-dd-lim">熔断线 --</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-lbl">波段胜率 / 盈亏比</div>
+        <div class="kpi-val" id="kpi-win">--</div>
+        <div class="kpi-sub" id="kpi-trades">已平仓 0 笔</div>
+      </div>
+    </section>
+
+    <!-- Mobile Quick Pane Switcher (Visible on <= 1024px) -->
+    <nav class="d-mobile-tabs" id="d-mobile-tabs">
+      <button class="dm-tab active" data-pane="chart">📊 K线与账本</button>
+      <button class="dm-tab" data-pane="pool">🎯 波段池</button>
+      <button class="dm-tab" data-pane="editor">🧭 剧本定仓</button>
+    </nav>
+
+    <!-- Main 3-Column Responsive Workspace -->
+    <main class="d-workspace" data-active-pane="chart">
+      <!-- LEFT: Subjective Swing Watchlist & Universe Search (5,502 A-shares + 30 ETFs) -->
+      <aside class="d-col d-col-left" data-pane-col="pool">
+        <div class="d-card">
+          <div class="d-card-head">
+            <h2>🎯 主观波段池</h2>
+            <span class="d-badge" id="d-pb-count">0 个剧本</span>
+          </div>
+
+          <div class="d-search-wrap">
+            <input type="text" id="d-search-input" class="d-input" placeholder="搜 A 股或 ETF（如 沪深300 / 512890 / 茅台）" autocomplete="off" />
+            <div class="d-search-drop hidden" id="d-search-drop"></div>
+          </div>
+
+          <div class="etf-chip-bar" id="d-etf-quick">
+            <button class="d-chip" data-quick-code="510300.SH">沪深300ETF</button>
+            <button class="d-chip" data-quick-code="512890.SH">红利低波ETF</button>
+            <button class="d-chip" data-quick-code="518880.SH">黄金ETF</button>
+            <button class="d-chip" data-quick-code="512480.SH">半导体ETF</button>
+            <button class="d-chip" data-quick-code="513180.SH">恒生科技T+0</button>
+            <button class="d-chip" data-quick-etf="1">全部30只ETF ▾</button>
+          </div>
+
+          <div class="d-etf-drawer hidden" id="d-etf-drawer"></div>
+
+          <div class="d-pb-list" id="d-pb-list">
+            <div class="d-empty">暂无波段剧本，搜索任意股票或点上方 ETF 即可建立</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- CENTER: Visual Playbook K-Line + Ledger Tabs -->
+      <section class="d-col d-col-center" data-pane-col="chart">
+        <article class="d-card">
+          <div class="asset-head">
+            <div>
+              <div class="asset-title-row">
+                <span class="asset-name" id="a-name">请选择标的</span>
+                <span class="d-badge" id="a-type-badge">--</span>
+                <span class="d-badge d-badge-blue hidden" id="a-t0-badge">T+0</span>
+              </div>
+              <div class="asset-meta" id="a-meta">--</div>
+            </div>
+            <div class="asset-right">
+              <div class="asset-price-box">
+                <span class="asset-price" id="a-price">--</span>
+                <span class="asset-pct" id="a-pct">--</span>
+              </div>
+              <div class="asset-btns">
+                <button class="d-mini-btn" id="btn-a-refresh">↻ 刷新</button>
+                <button class="d-mini-btn d-mini-buy" id="btn-a-buy">手动买</button>
+                <button class="d-mini-btn d-mini-sell" id="btn-a-sell">手动卖</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="tech-strip" id="a-tech-strip">
+            <div class="ts-item"><span>趋势</span><b id="t-trend">--</b></div>
+            <div class="ts-item"><span>MA20 / MA60</span><b id="t-mas">--</b></div>
+            <div class="ts-item"><span>ATR14 波动</span><b id="t-atr">--</b></div>
+            <div class="ts-item"><span>RSI14</span><b id="t-rsi">--</b></div>
+            <div class="ts-item"><span>20日支撑 / 压力</span><b id="t-box">--</b></div>
+            <div class="ts-item"><span>5日量比</span><b id="t-volr">--</b></div>
+          </div>
+
+          <div class="kline-legend">
+            <span class="leg"><i style="background:#F59E0B"></i>MA5</span>
+            <span class="leg"><i style="background:#2563EB"></i>MA20</span>
+            <span class="leg"><i style="background:#7C3AED"></i>MA60</span>
+            <span class="leg"><i style="background:#0284C7"></i>买点区间</span>
+            <span class="leg"><i style="background:#EA580C"></i>硬止损</span>
+            <span class="leg"><i style="background:#DC2626"></i>止盈目标</span>
+          </div>
+
+          <div class="d-kline-box" id="d-kline-chart"></div>
+        </article>
+
+        <!-- Bottom Tabbed Ledger (Positions / Orders / Journal & Equity Curve) -->
+        <article class="d-card">
+          <div class="d-subtabs" id="d-ledger-tabs">
+            <button class="d-subtab active" data-ltab="positions">💼 模拟持仓 (<span id="cnt-pos">0</span>)</button>
+            <button class="d-subtab" data-ltab="orders">📋 委托与队列 (<span id="cnt-ord">0</span>)</button>
+            <button class="d-subtab" data-ltab="journal">📓 复盘与净值 (<span id="cnt-jrn">0</span>)</button>
+          </div>
+
+          <div class="ltab-pane" id="ltab-positions">
+            <div class="d-table-wrap" id="d-pos-table"></div>
+          </div>
+
+          <div class="ltab-pane hidden" id="ltab-orders">
+            <div class="d-table-wrap" id="d-ord-table"></div>
+          </div>
+
+          <div class="ltab-pane hidden" id="ltab-journal">
+            <div class="d-eq-chart" id="d-eq-chart"></div>
+            <div class="d-jrn-list" id="d-jrn-list"></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- RIGHT: Swing Playbook Editor + R-Multiple Sizer + DeepSeek Devil's Advocate -->
+      <aside class="d-col d-col-right" data-pane-col="editor">
+        <div class="d-card">
+          <div class="d-card-head">
+            <h2>🧭 波段剧本 &amp; 条件单</h2>
+            <button class="d-mini-btn" id="btn-fill-suggest" title="按 ATR14 与 20 日箱体自动填充参考价位">✨ 参考线</button>
+          </div>
+
+          <div class="pb-form">
+            <label class="f-lbl">主观交易逻辑（为什么做这波？）</label>
+            <textarea id="pb-thesis" class="d-textarea" rows="2" placeholder="例：红利低波回踩20日线缩量企稳，吃估值修复+分红波段"></textarea>
+
+            <label class="f-lbl">逻辑失效条件（什么情况认错离场？）</label>
+            <input type="text" id="pb-invalid" class="d-input" placeholder="例：放量有效跌破60日线或业绩预减" />
+
+            <div class="f-grid-2">
+              <div>
+                <label class="f-lbl">建仓方式</label>
+                <select id="pb-entry-mode" class="d-input">
+                  <option value="pullback">回踩区间低吸</option>
+                  <option value="breakout">放量右侧突破</option>
+                </select>
+              </div>
+              <div>
+                <label class="f-lbl">分批建仓（防梭哈）</label>
+                <select id="pb-tranches" class="d-input">
+                  <option value="1">1 批完成</option>
+                  <option value="2" selected>分 2 批建仓</option>
+                  <option value="3">分 3 批建仓</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="f-grid-2">
+              <div>
+                <label class="f-lbl">买入下限价</label>
+                <input type="number" step="0.001" id="pb-entry-low" class="d-input" placeholder="低吸下沿" />
+              </div>
+              <div>
+                <label class="f-lbl">买入上限 / 突破价</label>
+                <input type="number" step="0.001" id="pb-entry-high" class="d-input" placeholder="低吸上沿/突破价" />
+              </div>
+            </div>
+
+            <div class="f-grid-2">
+              <div>
+                <label class="f-lbl">硬止损价 🟠</label>
+                <input type="number" step="0.001" id="pb-stop-loss" class="d-input" placeholder="必填以算仓位" />
+              </div>
+              <div>
+                <label class="f-lbl">计划总股数（100整数倍）</label>
+                <input type="number" step="100" min="0" id="pb-shares" class="d-input" placeholder="可由下方自动算" />
+              </div>
+            </div>
+
+            <label class="f-check">
+              <input type="checkbox" id="pb-confirm-close" checked />
+              <span>尾盘 14:50 确认止损（防 A 股盘中假跌破洗盘）</span>
+            </label>
+
+            <div class="f-grid-2">
+              <div>
+                <label class="f-lbl">第一止盈目标 TP1</label>
+                <input type="number" step="0.001" id="pb-tp1" class="d-input" placeholder="目标价 1" />
+              </div>
+              <div>
+                <label class="f-lbl">TP1 卖出比例 (%)</label>
+                <input type="number" step="5" min="10" max="100" id="pb-tp1-pct" class="d-input" value="50" />
+              </div>
+            </div>
+
+            <div class="f-grid-2">
+              <div>
+                <label class="f-lbl">第二目标 TP2（清仓）</label>
+                <input type="number" step="0.001" id="pb-tp2" class="d-input" placeholder="目标价 2" />
+              </div>
+              <div>
+                <label class="f-lbl">移动止盈：浮盈% / 回撤%</label>
+                <div class="f-pair">
+                  <input type="number" step="1" id="pb-tr-act" class="d-input" value="10" title="盈利达此百分比后激活" />
+                  <input type="number" step="0.5" id="pb-tr-pb" class="d-input" value="4" title="从高点回撤此百分比止盈" />
+                </div>
+              </div>
+            </div>
+
+            <!-- R-Multiple Position Sizer Box -->
+            <div class="sizer-box" id="d-sizer-box">
+              <div class="sizer-head">
+                <span>⚖️ 以损定仓测算</span>
+                <button class="d-mini-btn" id="btn-calc-size">重算并填入股数</button>
+              </div>
+              <div class="sizer-body" id="d-sizer-out">填好买点与硬止损后自动按风控比例算股数</div>
+            </div>
+
+            <label class="f-check">
+              <input type="checkbox" id="pb-active" checked />
+              <span>启用后台自动盯盘触发（每 15 秒扫描）</span>
+            </label>
+
+            <div class="pb-actions">
+              <button class="d-btn d-btn-primary" id="btn-pb-save" style="flex:1;">💾 保存波段剧本</button>
+              <button class="d-btn d-btn-outline" id="btn-pb-del">删除</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Advisory-Only AI Devil's Advocate Card -->
+        <div class="d-card">
+          <div class="d-card-head">
+            <h2>🤖 AI 逻辑反方挑刺</h2>
+            <span class="d-badge">仅风控审稿 · 不下单</span>
+          </div>
+          <p class="d-muted" style="margin:0 0 8px;">基于真实 ATR/均线与你的逻辑卡，专门找盲点与止损坑。</p>
+          <button class="d-btn d-btn-outline" id="btn-ai-critique" style="width:100%;">🔍 请 DeepSeek 给我的剧本挑刺</button>
+          <div class="ai-box hidden" id="d-ai-critique-out"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Modal Backdrop -->
+  <div class="d-backdrop hidden" id="d-backdrop"></div>
+
+  <!-- Risk & MiniQMT Settings Modal -->
+  <div class="d-modal hidden" id="modal-settings">
+    <div class="d-modal-head">
+      <h3>⚙️ 波段交易台风控参数 &amp; MiniQMT 对接</h3>
+      <button class="d-close" data-close-modal>✕</button>
+    </div>
+    <div class="d-modal-body">
+      <div class="f-grid-2">
+        <div>
+          <label class="f-lbl">单笔最大风险占比 (%)</label>
+          <input type="number" step="0.1" min="0.2" max="5" id="set-risk-pct" class="d-input" />
+        </div>
+        <div>
+          <label class="f-lbl">单票最大仓位上限 (%)</label>
+          <input type="number" step="1" min="5" max="50" id="set-max-single" class="d-input" />
+        </div>
+      </div>
+      <div class="f-grid-2" style="margin-top:10px;">
+        <div>
+          <label class="f-lbl">账户总仓位上限 (%)</label>
+          <input type="number" step="5" min="10" max="100" id="set-max-total" class="d-input" />
+        </div>
+        <div>
+          <label class="f-lbl">月度回撤熔断线 (%)</label>
+          <input type="number" step="0.5" min="1" max="30" id="set-dd-lim" class="d-input" />
+        </div>
+      </div>
+      <div class="f-grid-2" style="margin-top:10px;">
+        <div>
+          <label class="f-lbl">单日累计买入上限 (%)</label>
+          <input type="number" step="5" min="5" max="100" id="set-max-day-buy" class="d-input" />
+        </div>
+        <div>
+          <label class="f-lbl">单日最多委托笔数（防刷单）</label>
+          <input type="number" step="1" min="1" max="100" id="set-max-day-ord" class="d-input" />
+        </div>
+      </div>
+      <label class="f-check" style="margin-top:12px;">
+        <input type="checkbox" id="set-notify-wx" checked />
+        <span>条件单触发时自动推送微信提醒（复用管理员控制台配置的 PushPlus/企微/飞书）</span>
+      </label>
+      <div class="d-modal-actions">
+        <button class="d-btn d-btn-primary" id="btn-set-save" style="flex:1;">保存风控参数</button>
+      </div>
+
+      <hr class="d-hr" />
+      <div class="d-sub-sec">
+        <div class="f-lbl" style="font-weight:700;color:#0F172A;">🧪 重置模拟资金账本</div>
+        <div class="f-pair" style="margin-top:6px;">
+          <input type="number" step="10000" min="10000" id="set-reset-cash" class="d-input" value="200000" />
+          <button class="d-btn d-btn-outline" id="btn-set-reset">重置模拟盘</button>
+        </div>
+      </div>
+
+      <hr class="d-hr" />
+      <div class="d-sub-sec">
+        <div class="f-lbl" style="font-weight:700;color:#0F172A;">⚡ MiniQMT 实盘拉单接口说明</div>
+        <div class="d-code-note">
+          拉单：<code>GET /api/v1/desk/executor/pending</code><br />
+          回报：<code>POST /api/v1/desk/executor/ack</code><br />
+          仓库已附带 Windows 端 6 重硬熔断执行器脚本：<code>scripts/miniqmt_executor_template.py</code>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rebalance Diff Modal -->
+  <div class="d-modal hidden" id="modal-rebal">
+    <div class="d-modal-head">
+      <h3>⚖️ 组合缓冲区与行业集中度调仓体检</h3>
+      <button class="d-close" data-close-modal>✕</button>
+    </div>
+    <div class="d-modal-body" id="rebal-body">
+      <div class="d-empty">正在扫描组合集中度与 60 分缓冲区…</div>
+    </div>
+  </div>
+
+  <!-- Manual Order Modal -->
+  <div class="d-modal hidden" id="modal-manual">
+    <div class="d-modal-head">
+      <h3 id="man-title">手动下单</h3>
+      <button class="d-close" data-close-modal>✕</button>
+    </div>
+    <div class="d-modal-body">
+      <div class="d-muted" id="man-sub" style="margin-bottom:10px;">--</div>
+      <div class="f-grid-2">
+        <div>
+          <label class="f-lbl">方向</label>
+          <select id="man-side" class="d-input">
+            <option value="BUY">买入 (BUY)</option>
+            <option value="SELL">卖出 (SELL)</option>
+          </select>
+        </div>
+        <div>
+          <label class="f-lbl">委托股数（100整数倍）</label>
+          <input type="number" step="100" min="100" id="man-shares" class="d-input" value="500" />
+        </div>
+      </div>
+      <div class="f-grid-2" style="margin-top:10px;">
+        <div>
+          <label class="f-lbl">委托限价（留空用现价）</label>
+          <input type="number" step="0.001" id="man-price" class="d-input" />
+        </div>
+        <div>
+          <label class="f-lbl">备注理由</label>
+          <input type="text" id="man-note" class="d-input" placeholder="如：回调企稳建首仓" />
+        </div>
+      </div>
+      <div class="d-modal-actions">
+        <button class="d-btn d-btn-primary" id="btn-man-submit" style="flex:1;">确认提交订单</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="d-toast hidden" id="d-toast"></div>
+</body>
+</html>

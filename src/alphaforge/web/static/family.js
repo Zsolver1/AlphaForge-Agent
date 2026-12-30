@@ -141,6 +141,8 @@
       btnAuth.classList.remove("pill-primary");
       btnAuth.classList.add("active");
       btnAdmin.classList.toggle("hidden", u.role !== "admin");
+      const btnDesk = $("#btn-desk-open");
+      if (btnDesk) btnDesk.classList.toggle("hidden", u.role !== "admin");
 
       const rem = Number(u.ai_remaining_today ?? 0);
       const lim = Number(u.daily_ai_limit ?? 0);
@@ -158,6 +160,8 @@
       btnAuth.classList.remove("active");
       btnAuth.classList.add("pill-primary");
       btnAdmin.classList.add("hidden");
+      const btnDesk = $("#btn-desk-open");
+      if (btnDesk) btnDesk.classList.add("hidden");
 
       aiBadge.textContent = "登录后可用";
       aiBadge.className = "badge badge-slate";
