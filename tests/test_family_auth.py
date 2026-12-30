@@ -604,34 +604,70 @@ def test_dual_lane_failover_pk_holdings_announcements_and_push(
         fetch_resilient_batch_quotes,
     )
 
-    # 1. Dual-lane scheduler: intraday 5-min memory sync, 11:32 lunch persist, 15:08 close persist, night silent, backoff
+    # 1. Dual-lane scheduler: 2-min active-viewer memory sync, idle sleep when no viewer, 11:32/15:08 persist, backoff
     t_mid = datetime(2026, 12, 30, 10, 15, tzinfo=CN_TZ)
-    act, _ = decide_dual_lane_sync_action(t_mid, "20261229", 0.0, "", 0.0, intraday_interval_min=5)
+    act, _ = decide_dual_lane_sync_action(t_mid, "20261229", 0.0, "", 0.0, intraday_interval_min=2)
     assert act == "memory_sync"
-    # Within 5 min of last sync -> none
-    act_cool, _ = decide_dual_lane_sync_action(t_mid, "20261229", t_mid.timestamp() - 120.0, "", 0.0, intraday_interval_min=5)
+    # Active-viewer gate: no viewer in last 10 min -> idle_no_viewer (0 requests!)
+    act_idle, slot_idle = decide_dual_lane_sync_action(
+        t_mid,
+        "20261229",
+        0.0,
+        "",
+        0.0,
+        intraday_interval_min=2,
+        last_user_activity_ts=t_mid.timestamp() - 900.0,
+        active_user_window_sec=600.0,
+    )
+    assert act_idle == "none" and slot_idle == "idle_no_viewer"
+    # Active viewer 3 min ago -> wakes up memory_sync immediately
+    act_wake, _ = decide_dual_lane_sync_action(
+        t_mid,
+        "20261229",
+        0.0,
+        "",
+        0.0,
+        intraday_interval_min=2,
+        last_user_activity_ts=t_mid.timestamp() - 180.0,
+        active_user_window_sec=600.0,
+    )
+    assert act_wake == "memory_sync"
+    # Within 2 min of last sync -> none
+    act_cool, _ = decide_dual_lane_sync_action(t_mid, "20261229", t_mid.timestamp() - 60.0, "", 0.0, intraday_interval_min=2)
     assert act_cool == "none"
     # During 30-min error backoff -> none
-    act_bo, _ = decide_dual_lane_sync_action(t_mid, "20261229", 0.0, "", t_mid.timestamp() - 60.0, intraday_interval_min=5)
+    act_bo, _ = decide_dual_lane_sync_action(t_mid, "20261229", 0.0, "", t_mid.timestamp() - 60.0, intraday_interval_min=2)
     assert act_bo == "none"
-    # 11:35 lunch -> persist_sync once
+    # 11:35 lunch -> persist_sync once (even when no active viewer!)
     t_lunch = datetime(2026, 12, 30, 11, 35, tzinfo=CN_TZ)
-    act_l, slot_l = decide_dual_lane_sync_action(t_lunch, "20261229", 0.0, "", 0.0)
+    act_l, slot_l = decide_dual_lane_sync_action(
+        t_lunch, "20261229", 0.0, "", 0.0, last_user_activity_ts=0.0, active_user_window_sec=600.0
+    )
     assert act_l == "persist_sync" and slot_l == "20261230_lunch"
-    # 15:10 close -> persist_sync once, then night silent
+    # 15:10 close -> persist_sync once (even when no active viewer!), then night silent
     t_cls = datetime(2026, 12, 30, 15, 10, tzinfo=CN_TZ)
-    act_c, slot_c = decide_dual_lane_sync_action(t_cls, "20261230", 0.0, "", 0.0)
+    act_c, slot_c = decide_dual_lane_sync_action(
+        t_cls, "20261230", 0.0, "", 0.0, last_user_activity_ts=0.0, active_user_window_sec=600.0
+    )
     assert act_c == "persist_sync" and slot_c == "20261230_close"
     act_night, _ = decide_dual_lane_sync_action(t_cls, "20261230", t_cls.timestamp(), "20261230_close", 0.0)
     assert act_night == "none"
 
-    # 2. 3-source failover: Tencent fails -> falls back to Sina cleanly!
+    # 2. 3-source failover + round-robin preferred_source rotation
     def _broken_tencent(_u: str, _t: float) -> str:
         raise RuntimeError("simulated tencent 403")
 
     def _ok_sina(_u: str, _t: float) -> str:
         cols = ["测试股", "10.0", "10.0", "10.5", "10.6", "9.9", "10.5", "10.5", "500000", "5200000"] + ["0"] * 20 + ["2026-12-30", "14:55:00", "00"]
         return 'var hq_str_sh600519="' + ",".join(cols) + '";'
+
+    def _ok_em(_u: str, _t: float) -> str:
+        return json.dumps({
+            "data": {
+                "total": 1,
+                "diff": [{"f12": "600519", "f14": "贵州茅台", "f2": 10.8, "f3": 2.0, "f5": 1000, "f6": 1080000, "f8": 0.5, "f9": 20.0, "f15": 11.0, "f16": 10.4, "f17": 10.5, "f18": 10.6, "f20": 1e11, "f21": 1e11, "f23": 5.0}],
+            }
+        })
 
     q_map, src_lbl = fetch_resilient_batch_quotes(
         ["600519.SH"],
@@ -641,6 +677,16 @@ def test_dual_lane_failover_pk_holdings_announcements_and_push(
     )
     assert src_lbl == "新浪行情"
     assert abs(q_map["600519.SH"]["raw_close"] - 10.5) < 1e-6
+
+    q_em_rot, src_em = fetch_resilient_batch_quotes(
+        ["600519.SH"],
+        preferred_source="eastmoney",
+        tencent_fetcher=_broken_tencent,
+        eastmoney_fetcher=_ok_em,
+        sina_fetcher=_ok_sina,
+    )
+    assert src_em == "东方财富"
+    assert abs(q_em_rot["600519.SH"]["raw_close"] - 10.8) < 1e-6
 
     # 3. Announcement keyword radar
     assert classify_announcement_title("关于控股股东减持股份的预披露公告")["level"] == "risk"

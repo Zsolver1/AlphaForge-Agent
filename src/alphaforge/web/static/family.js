@@ -252,6 +252,7 @@
       await loadAuth();
       syncLoginGate();
       await initData();
+      startForegroundFastPoll();
       toast(`欢迎回来，${state.auth.user.display_name}`);
     } catch (err) {
       errEl.textContent = err.message;
@@ -513,21 +514,27 @@
   }
 
   /* ---------------- Stock Health Detail & Signal Cards ---------------- */
-  async function selectStock(code, forceRefresh = false) {
+  async function selectStock(code, forceRefresh = false, silent = false) {
     if (!code) return;
+    const isSame = code === state.selectedCode;
     state.selectedCode = code;
-    renderQuickChips();
-    syncStarButton();
-    $("#f-ai-reply").classList.add("hidden");
+    if (!silent) {
+      renderQuickChips();
+      syncStarButton();
+      $("#f-ai-reply").classList.add("hidden");
+    }
     try {
       const detail = await api(
         `/api/v1/family/stocks/${encodeURIComponent(code)}?as_of=${encodeURIComponent(state.asOf)}&lookback=${state.lookback}${forceRefresh ? "&refresh=1" : ""}`
       );
+      if (state.selectedCode !== code) return;
       state.lastDetail = detail;
-      renderDetail(detail);
-      loadAnnouncements(detail.quote.ts_code);
+      renderDetail(detail, silent && isSame);
+      if (!silent) {
+        loadAnnouncements(detail.quote.ts_code);
+      }
     } catch (err) {
-      toast(err.message);
+      if (!silent) toast(err.message);
     }
   }
 
@@ -642,14 +649,14 @@
     }
   }
 
-  function renderDetail(detail) {
+  function renderDetail(detail, silentUpdate = false) {
     const q = detail.quote;
     const h = detail.health;
     const items = detail.rules || [];
 
     $("#f-name").textContent = q.name;
     const statusLabel = q.is_live
-      ? `<span class="live-pill">🟢 盘中实时 ${esc(q.quote_time || "")}</span>`
+      ? `<span class="live-pill">🟢 盘中实时 ${esc(q.quote_time || "")} · 10秒自动刷</span>`
       : `截至 ${esc(q.as_of_formatted)} 收盘`;
     $("#f-code").innerHTML = `${esc(q.ts_code)} · ${statusLabel}`;
     $("#f-industry").textContent = q.industry;
@@ -765,7 +772,12 @@
       ? neg.map((c) => `<div class="plain-line">• <b>${esc(c.title)}</b>：${esc(c.note)}</div>`).join("")
       : `<div class="plain-line">未发现明显硬伤，但仍需留意大盘整体波动，不建议单股重仓。</div>`;
 
-    renderKline(detail.bars || []);
+    if (!silentUpdate || !state.chart) {
+      renderKline(detail.bars || []);
+    } else if (detail.bars && detail.bars.length) {
+      const last = detail.bars[detail.bars.length - 1];
+      $("#f-kline-readout").textContent = `${last.time} 收 ${fmtNum(last.close)} · 5日均 ${fmtNum(last.ma5)} · 20日均 ${fmtNum(last.ma20)}`;
+    }
   }
 
   function renderKline(bars) {
@@ -1033,7 +1045,9 @@
       if (badge) {
         const iv = Number(sync.intraday_interval_min || 0);
         badge.textContent = sync.auto_sync_enabled
-          ? (iv > 0 ? `盘中 ${iv} 分钟热更 · 收盘落盘` : "每日 15:08 自动更新")
+          ? (sync.idle_sleep
+              ? `盘中 ${iv} 分钟轮换（无人休眠中）`
+              : (iv > 0 ? `三源轮换每 ${iv} 分钟 · 收盘落盘` : "每日 15:08 自动更新"))
           : "手动更新模式";
         badge.className = `badge ${sync.auto_sync_enabled ? "badge-blue" : "badge-slate"}`;
       }
@@ -1041,7 +1055,7 @@
       if (infoEl) {
         const lastSyncLine = sync.last_sync_at
           ? `最近联网同步：${esc(sync.last_sync_at)}（${esc(sync.last_source || "腾讯行情")} · ${esc(sync.last_mode || "同步")}，更新 ${sync.last_matched || 0} 只）`
-          : "尚未在本次运行中触发联网同步（交易时段将自动每 5 分钟内存热更、11:32/15:08 落盘）";
+          : `尚未在本次运行中触发全市场同步（有人看盘时每 ${Number(sync.intraday_interval_min || 2)} 分钟三源轮换热更，10分钟无人自动休眠）`;
         const staleTag = res.is_stale ? ` <span class="up">（落后于 ${esc(res.expected_trade_date || "")}）</span>` : ` <span style="color:var(--down);">（已最新）</span>`;
         const storeLine = res.storage_label ? `<br/><b>数据存储：</b>${esc(res.storage_label)}` : "";
         const errLine = sync.last_error ? `<br/><span class="up">上次异常：${esc(sync.last_error)}</span>` : "";
@@ -1358,12 +1372,79 @@
     if (state.selectedCode) await selectStock(state.selectedCode);
   }
 
+  /* ---------------- 10s Foreground Auto-Poll (Pauses Automatically on Lock / Background / Off-Hours) ---------------- */
+  let fastPollTimer = null;
+  let fastPollBusy = false;
+
+  function isCnTradingWindowClient() {
+    // Convert current UTC time to Beijing Time (UTC+8)
+    const now = new Date();
+    const utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+    const cn = new Date(utcMs + 8 * 3600000);
+    const day = cn.getDay(); // 0=Sun, 6=Sat
+    if (day === 0 || day === 6) return false;
+    const hm = cn.getHours() * 100 + cn.getMinutes();
+    return (hm >= 925 && hm <= 1132) || (hm >= 1258 && hm <= 1506);
+  }
+
+  function hasBlockingSheetOpen() {
+    return Array.from($$(".sheet")).some((el) => !el.classList.contains("hidden"));
+  }
+
+  async function runForegroundFastTick() {
+    if (fastPollBusy) return;
+    if (document.visibilityState !== "visible") return;
+    if (!state.asOf || syncLoginGate() || hasBlockingSheetOpen()) return;
+    if (!isCnTradingWindowClient()) return;
+
+    fastPollBusy = true;
+    try {
+      const activeBtn = document.querySelector(".bnav-btn.active");
+      const tab = activeBtn ? activeBtn.dataset.mtab : "check";
+      if (tab === "check" && state.selectedCode) {
+        await selectStock(state.selectedCode, false, true);
+      } else if (tab === "watchlist") {
+        await loadWatchlist();
+        await loadHoldingsHealth();
+      } else if (tab === "review") {
+        await loadDailyReview();
+      }
+    } catch {
+      /* silent background tick; never spam parents with transient toasts */
+    } finally {
+      fastPollBusy = false;
+    }
+  }
+
+  function startForegroundFastPoll() {
+    stopForegroundFastPoll();
+    const intervalMs = Math.max(8000, Number((state.boot && state.boot.fast_poll_sec) || 10) * 1000);
+    fastPollTimer = setInterval(runForegroundFastTick, intervalMs);
+  }
+
+  function stopForegroundFastPoll() {
+    if (fastPollTimer) {
+      clearInterval(fastPollTimer);
+      fastPollTimer = null;
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      startForegroundFastPoll();
+      runForegroundFastTick();
+    } else {
+      stopForegroundFastPoll();
+    }
+  });
+
   async function init() {
     applyFontMode();
     bindEvents();
     await loadAuth();
     if (!syncLoginGate()) {
       await initData();
+      startForegroundFastPoll();
     }
   }
 

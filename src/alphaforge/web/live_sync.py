@@ -385,49 +385,67 @@ def fetch_eastmoney_all_quotes(
     return merged
 
 
+INTRADAY_SOURCE_ROTATION: Tuple[str, ...] = ("tencent", "eastmoney", "sina")
+
+
 def fetch_resilient_batch_quotes(
     symbols: Sequence[str],
     *,
     max_workers: int = 4,
     timeout: float = 8.0,
+    preferred_source: str = "tencent",
     tencent_fetcher: Optional[Callable[[str, float], str]] = None,
     sina_fetcher: Optional[Callable[[str, float], str]] = None,
     eastmoney_fetcher: Optional[Callable[[str, float], str]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], str]:
-    """3-source automatic failover batch quote fetcher: Tencent -> EastMoney -> Sina."""
+    """3-source round-robin & automatic failover batch quote fetcher (Tencent / EastMoney / Sina)."""
     n = len(symbols)
     min_ok = max(1, min(3, n)) if n < 50 else max(10, int(n * 0.15))
     errs: List[str] = []
 
-    # 1. Primary: Tencent Finance (complete fields + official trade timestamp)
-    try:
-        q = fetch_tencent_batch_quotes(symbols, max_workers=max_workers, timeout=timeout, fetcher=tencent_fetcher)
-        if len(q) >= min_ok:
-            return q, "腾讯行情"
-        errs.append(f"腾讯返回数量不足({len(q)}/{n})")
-    except Exception as exc:
-        errs.append(f"腾讯:{exc}")
+    pref = (preferred_source or "tencent").strip().lower()
+    if pref == "eastmoney":
+        order = ("eastmoney", "tencent", "sina")
+    elif pref == "sina":
+        order = ("sina", "tencent", "eastmoney")
+    else:
+        order = ("tencent", "eastmoney", "sina")
 
-    # 2. Secondary (full-market): EastMoney push2 (complete PE/PB/MV/turnover)
-    if n >= 50 or eastmoney_fetcher is not None:
-        try:
-            q_em = fetch_eastmoney_all_quotes(max_workers=max_workers, timeout=timeout, fetcher=eastmoney_fetcher)
-            sym_set = {str(s) for s in symbols}
-            matched_em = {k: v for k, v in q_em.items() if k in sym_set}
-            if len(matched_em) >= min_ok:
-                return matched_em, "东方财富"
-            errs.append(f"东财匹配不足({len(matched_em)}/{n})")
-        except Exception as exc:
-            errs.append(f"东财:{exc}")
-
-    # 3. Tertiary (ultra-fast OHLCV): Sina Finance
-    try:
-        q_sina = fetch_sina_batch_quotes(symbols, max_workers=max_workers, timeout=timeout, fetcher=sina_fetcher)
-        if len(q_sina) >= min_ok:
-            return q_sina, "新浪行情"
-        errs.append(f"新浪返回不足({len(q_sina)}/{n})")
-    except Exception as exc:
-        errs.append(f"新浪:{exc}")
+    sym_set = {str(s) for s in symbols}
+    for src in order:
+        if src == "tencent":
+            try:
+                q = fetch_tencent_batch_quotes(
+                    symbols, max_workers=max_workers, timeout=timeout, fetcher=tencent_fetcher
+                )
+                if len(q) >= min_ok:
+                    return q, "腾讯行情"
+                errs.append(f"腾讯返回数量不足({len(q)}/{n})")
+            except Exception as exc:
+                errs.append(f"腾讯:{exc}")
+        elif src == "eastmoney":
+            if n < 50 and eastmoney_fetcher is None:
+                continue
+            try:
+                q_em = fetch_eastmoney_all_quotes(
+                    max_workers=max_workers, timeout=timeout, fetcher=eastmoney_fetcher
+                )
+                matched_em = {k: v for k, v in q_em.items() if k in sym_set}
+                if len(matched_em) >= min_ok:
+                    return matched_em, "东方财富"
+                errs.append(f"东财匹配不足({len(matched_em)}/{n})")
+            except Exception as exc:
+                errs.append(f"东财:{exc}")
+        elif src == "sina":
+            try:
+                q_sina = fetch_sina_batch_quotes(
+                    symbols, max_workers=max_workers, timeout=timeout, fetcher=sina_fetcher
+                )
+                if len(q_sina) >= min_ok:
+                    return q_sina, "新浪行情"
+                errs.append(f"新浪返回不足({len(q_sina)}/{n})")
+            except Exception as exc:
+                errs.append(f"新浪:{exc}")
 
     raise RuntimeError("三源行情接口均暂不可用：" + "；".join(errs))
 
@@ -754,15 +772,17 @@ def decide_dual_lane_sync_action(
     last_persist_slot: str,
     last_error_ts: float,
     *,
-    intraday_interval_min: int = 5,
+    intraday_interval_min: int = 2,
     error_backoff_sec: float = 1800.0,
+    last_user_activity_ts: Optional[float] = None,
+    active_user_window_sec: float = 600.0,
 ) -> Tuple[str, str]:
     """Dual-lane background scheduler decision (strictly Beijing Time).
 
     Returns `(action, slot_key)` where `action` is:
       - `"persist_sync"`: write compact panel to SSD (at 11:32 lunch close, 15:08 close, or catch-up)
-      - `"memory_sync"`: zero-disk in-memory hot refresh every `intraday_interval_min` min in session
-      - `"none"`: idle / outside trading hours / in error backoff
+      - `"memory_sync"`: zero-disk in-memory hot refresh every `intraday_interval_min` min when active viewers exist
+      - `"none"`: idle / outside trading hours / no active viewer (`slot == "idle_no_viewer"`) / error backoff
     """
     dt = now_cn.astimezone(CN_TZ)
     now_ts = dt.timestamp()
@@ -782,7 +802,7 @@ def decide_dual_lane_sync_action(
     if dt.weekday() >= 5:
         return "none", ""
 
-    # 2. Scheduled persistent checkpoints: 11:32 lunch close & 15:08 official daily close
+    # 2. Scheduled persistent checkpoints: 11:32 lunch close & 15:08 official daily close (always run!)
     if hm >= (15, 8):
         slot = f"{today}_close"
         if last_persist_slot != slot:
@@ -795,9 +815,13 @@ def decide_dual_lane_sync_action(
             return "persist_sync", slot
         return "none", ""
 
-    # 3. Intraday pure-memory hot refresh (zero SSD wear!) every `intraday_interval_min` minutes
+    # 3. Intraday pure-memory hot refresh (zero SSD wear!) every `intraday_interval_min` minutes,
+    #    ONLY while at least one family member actively viewed the app within `active_user_window_sec`.
     in_active_window = ((9, 30) <= hm < (11, 32)) or ((13, 0) <= hm < (15, 8))
     if intraday_interval_min > 0 and in_active_window:
+        if last_user_activity_ts is not None and active_user_window_sec > 0:
+            if last_user_activity_ts <= 0 or (now_ts - last_user_activity_ts) > active_user_window_sec:
+                return "none", "idle_no_viewer"
         if last_sync_ts <= 0 or (now_ts - last_sync_ts) >= (intraday_interval_min * 60.0):
             return "memory_sync", f"{today}_intraday"
 

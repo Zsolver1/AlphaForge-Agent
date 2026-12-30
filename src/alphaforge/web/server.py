@@ -85,6 +85,7 @@ from alphaforge.web.auth import (
 )
 from alphaforge.web.live_sync import (
     CN_TZ,
+    INTRADAY_SOURCE_ROTATION,
     build_updated_panel_from_quotes,
     decide_dual_lane_sync_action,
     expected_latest_trading_weekday,
@@ -302,7 +303,10 @@ class AppRuntimeState:
         self.sync_status: Dict[str, Any] = {
             "in_progress": False,
             "auto_sync_enabled": False,
-            "intraday_interval_min": 5,
+            "intraday_interval_min": 2,
+            "rotation_idx": 0,
+            "idle_sleep": False,
+            "last_user_activity_ts": 0.0,
             "last_sync_at": "",
             "last_trade_date": fmt_date(str(self.panel.dates[-1])),
             "last_matched": 0,
@@ -367,14 +371,15 @@ class AppRuntimeState:
         *,
         persist: bool = True,
         max_workers: int = 4,
+        preferred_source: str = "tencent",
         fetcher: Optional[Callable[[str, float], str]] = None,
         sina_fetcher: Optional[Callable[[str, float], str]] = None,
         eastmoney_fetcher: Optional[Callable[[str, float], str]] = None,
         max_days: int = 320,
     ) -> Dict[str, Any]:
-        """3-source resilient A-share sync (Tencent -> EastMoney -> Sina).
+        """3-source round-robin & failover A-share sync (Tencent / EastMoney / Sina).
 
-        Supports zero-disk in-memory hot refresh (`persist=False`) during intraday 5-min ticks
+        Supports zero-disk in-memory hot refresh (`persist=False`) during intraday 2-min ticks
         and durable versioned SSD persistence (`persist=True`) at lunch/close checkpoints.
         """
         if not self._sync_lock.acquire(blocking=False):
@@ -388,6 +393,7 @@ class AppRuntimeState:
             quotes, source_label = fetch_resilient_batch_quotes(
                 cur_panel.symbols,
                 max_workers=max_workers,
+                preferred_source=preferred_source,
                 tencent_fetcher=fetcher,
                 sina_fetcher=sina_fetcher,
                 eastmoney_fetcher=eastmoney_fetcher,
@@ -572,7 +578,8 @@ def create_app(
     else:
         enable_auto_sync = (resolved_mode == "family") and not in_pytest
     state.sync_status["auto_sync_enabled"] = enable_auto_sync
-    intraday_min = max(0, min(60, int(os.getenv("ALPHAFORGE_INTRADAY_SYNC_MIN", "5"))))
+    intraday_min = max(0, min(60, int(os.getenv("ALPHAFORGE_INTRADAY_SYNC_MIN", "2"))))
+    active_viewer_sec = max(60.0, float(os.getenv("ALPHAFORGE_ACTIVE_VIEWER_SEC", "600")))
     state.sync_status["intraday_interval_min"] = intraday_min
     secret = resolve_session_secret(state.data_dir, explicit=session_secret)
     global_ai_cap = (
@@ -709,7 +716,7 @@ def create_app(
         return send_family_daily_push(cfg["channel"], cfg["target"], title, md, sender=push_sender)
 
     def _get_live_quotes_cached(codes: List[str], *, force: bool = False) -> Tuple[Dict[str, Dict[str, Any]], str]:
-        """Fast-lane 30s cached single/watchlist live quote lookup (Tencent 0.06s -> Sina 0.03s)."""
+        """Fast-lane 8s cached single/watchlist live quote lookup (Tencent 0.06s -> Sina 0.03s)."""
         if not codes:
             return {}, ""
         can_network = (quote_fetcher is not None) or (sina_fetcher is not None) or (not in_pytest)
@@ -720,7 +727,7 @@ def create_app(
             return {}, ""
 
         now_ts = time.time()
-        ttl = 5.0 if force else 30.0
+        ttl = 3.0 if force else 8.0
         out: Dict[str, Dict[str, Any]] = {}
         missing: List[str] = []
         src_used = ""
@@ -763,12 +770,22 @@ def create_app(
                     float(state.sync_status.get("last_error_ts") or 0.0),
                     intraday_interval_min=intraday_min,
                     error_backoff_sec=1800.0,
+                    last_user_activity_ts=float(state.sync_status.get("last_user_activity_ts") or 0.0),
+                    active_user_window_sec=active_viewer_sec,
                 )
+                state.sync_status["idle_sleep"] = slot == "idle_no_viewer"
                 if action in ("memory_sync", "persist_sync"):
                     is_persist = action == "persist_sync"
+                    if is_persist:
+                        pref_src = "tencent"
+                    else:
+                        rot_i = int(state.sync_status.get("rotation_idx") or 0)
+                        pref_src = INTRADAY_SOURCE_ROTATION[rot_i % len(INTRADAY_SOURCE_ROTATION)]
+                        state.sync_status["rotation_idx"] = rot_i + 1
                     res = state.sync_live_market(
                         persist=is_persist,
                         max_workers=4,
+                        preferred_source=pref_src,
                         fetcher=quote_fetcher,
                         sina_fetcher=sina_fetcher,
                         eastmoney_fetcher=eastmoney_fetcher,
@@ -776,9 +793,10 @@ def create_app(
                     if is_persist and slot:
                         state.sync_status["last_persist_slot"] = slot
                     logger.info(
-                        "Dual-lane auto-sync [%s via %s]: %s (%s/%s stocks, %.2fs)",
+                        "Dual-lane auto-sync [%s via %s (pref=%s)]: %s (%s/%s stocks, %.2fs)",
                         res.get("mode_label"),
                         res.get("last_source", res.get("source")),
+                        pref_src,
                         res.get("date_max"),
                         res.get("matched"),
                         res.get("n_stocks"),
@@ -798,8 +816,8 @@ def create_app(
                                     logger.warning("Daily closing push failed: %s", p_exc)
             except Exception as exc:
                 logger.warning("Auto-sync attempt skipped/failed (30-min backoff): %s", exc)
-            # Check every 60s so 5-min intraday ticks and 11:32 / 15:08 checkpoints stay punctual
-            if stop_auto_sync.wait(60.0):
+            # Check every 30s so 2-min active-viewer ticks and 11:32 / 15:08 checkpoints stay punctual
+            if stop_auto_sync.wait(30.0):
                 break
 
     @asynccontextmanager
@@ -834,6 +852,14 @@ def create_app(
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
+
+    @app.middleware("http")
+    async def track_active_viewer(request: Request, call_next: Callable[..., Any]) -> Any:
+        path = request.url.path
+        if path.startswith("/api/v1/") and path not in ("/api/v1/auth/me", "/api/v1/auth/login", "/api/v1/auth/logout"):
+            state.sync_status["last_user_activity_ts"] = time.time()
+            state.sync_status["idle_sleep"] = False
+        return await call_next(request)
 
     if enforce_login:
         public_api_paths = {"/api/v1/auth/me", "/api/v1/auth/login", "/api/v1/auth/logout"}
@@ -950,6 +976,8 @@ def create_app(
                 "n_stocks": int(state.panel.n_stocks),
                 "is_stale": stale["is_stale"],
                 "expected_trade_date": stale["expected_trade_date"],
+                "is_trading_session": is_cn_trading_session(datetime.now(CN_TZ)),
+                "fast_poll_sec": 10,
                 "storage_persistent": stor["storage_persistent"],
                 "storage_label": stor["storage_label"],
                 "sync_status": dict(state.sync_status),
@@ -1081,6 +1109,8 @@ def create_app(
                 "date_max": fmt_date(dates[-1]),
                 "is_stale": stale["is_stale"],
                 "expected_trade_date": stale["expected_trade_date"],
+                "is_trading_session": is_cn_trading_session(datetime.now(CN_TZ)),
+                "fast_poll_sec": 10,
                 "dates": list(reversed(dates)),
                 "default_as_of": default_as_of,
                 "default_reveal_h": 10,
@@ -1346,7 +1376,8 @@ def create_app(
         should_fetch_idx = (index_fetcher is not None) or (not in_pytest)
         if should_fetch_idx:
             now_ts = time.time()
-            if now_ts - float(indices_cache["ts"]) > 600.0 or not indices_cache["data"]:
+            idx_ttl = 10.0 if is_cn_trading_session(datetime.now(CN_TZ)) else 600.0
+            if now_ts - float(indices_cache["ts"]) > idx_ttl or not indices_cache["data"]:
                 fetched = await anyio.to_thread.run_sync(lambda: fetch_major_indices(fetcher=index_fetcher))
                 if fetched:
                     indices_cache["ts"] = now_ts
