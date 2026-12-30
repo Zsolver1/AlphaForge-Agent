@@ -1875,15 +1875,21 @@ def create_app(
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    _no_cache_headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+
     @app.get("/")
     def serve_index() -> FileResponse:
         if resolved_mode == "family" and (STATIC_DIR / "family.html").exists():
-            return FileResponse(STATIC_DIR / "family.html")
-        return FileResponse(STATIC_DIR / "index.html")
+            return FileResponse(STATIC_DIR / "family.html", headers=_no_cache_headers)
+        return FileResponse(STATIC_DIR / "index.html", headers=_no_cache_headers)
 
     @app.get("/family")
     @app.get("/family/")
     def serve_family() -> FileResponse:
-        return FileResponse(STATIC_DIR / "family.html")
+        return FileResponse(STATIC_DIR / "family.html", headers=_no_cache_headers)
 
     return app
