@@ -150,6 +150,7 @@
       headers.Authorization = `Bearer ${state.authToken}`;
     }
     const res = await fetch(url, {
+      credentials: "same-origin",
       ...opts,
       headers,
     });
@@ -1792,12 +1793,77 @@
     $("#select-replay-case").addEventListener("change", (e) => renderReplayCase(Number(e.target.value)));
   }
 
-  /* ---------------- Bootstrap ---------------- */
-  async function init() {
-    applyTheme(state.theme);
-    saveLlmConfig();
-    bindEvents();
+  /* ---------------- Pro Cookie Auth Gate & Bootstrap ---------------- */
+  async function syncProAuthUi() {
+    let auth = { authenticated: false, require_login: false, user: null };
+    try {
+      auth = await api("/api/v1/auth/me");
+    } catch {
+      /* fallback when auth endpoint unavailable */
+    }
+    state.auth = auth;
+    const locked = Boolean(auth.require_login && !auth.authenticated);
+    const gate = $("#pro-login-gate");
+    if (gate) gate.classList.toggle("hidden", !locked);
+    const btnDesk = $("#btn-pro-desk");
+    if (btnDesk) {
+      const isAdmin = Boolean(auth.user && auth.user.role === "admin");
+      btnDesk.classList.toggle("hidden", !isAdmin);
+    }
+    const btnLogout = $("#btn-pro-logout");
+    if (btnLogout) {
+      if (auth.authenticated && auth.user) {
+        btnLogout.textContent = `${auth.user.display_name || auth.user.username} · 退出`;
+        btnLogout.classList.remove("hidden");
+      } else {
+        btnLogout.classList.add("hidden");
+      }
+    }
+    return locked;
+  }
 
+  async function doProLogin() {
+    const errEl = $("#pro-login-err");
+    errEl.classList.add("hidden");
+    const username = ($("#pro-login-user").value || "").trim();
+    const password = $("#pro-login-pass").value || "";
+    if (!username || !password) {
+      errEl.textContent = "请输入账号和密码。";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    const btn = $("#btn-pro-do-login");
+    btn.disabled = true;
+    btn.textContent = "验证登录中…";
+    try {
+      await api("/api/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password, remember_days: 30 }),
+      });
+      $("#pro-login-pass").value = "";
+      const locked = await syncProAuthUi();
+      if (!locked) {
+        await loadProWorkspace();
+        showToast("登录成功，欢迎进入量化回测开发台");
+      }
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "登录进入工作台";
+    }
+  }
+
+  async function doProLogout() {
+    try {
+      await api("/api/v1/auth/logout", { method: "POST" });
+    } catch { /* ignore */ }
+    await syncProAuthUi();
+    showToast("已安全退出");
+  }
+
+  async function loadProWorkspace() {
     const boot = await api("/api/v1/bootstrap");
     state.bootstrap = boot;
     state.asOf = boot.default_as_of;
@@ -1812,7 +1878,7 @@
       <b>当前数据源：</b><code>${esc(boot.data_path)}</code><br>
       <b>覆盖范围：</b>${esc(boot.date_min)} ~ ${esc(boot.date_max)}（${boot.n_days} 交易日 · ${boot.n_stocks} 只标的）<br>
       <b>活跃策略池：</b>v${boot.pool_revision}（${boot.n_builtin_active} 基础 + ${boot.n_custom_active} 自定义）<br>
-      <b>服务端接口鉴权：</b>${boot.auth_required ? "已开启 (需填写 Bearer Token)" : "本机免密模式"}<br>
+      <b>服务端接口鉴权：</b>${boot.auth_required ? "已开启 (需填写 Bearer Token)" : "Cookie 会话鉴权 / 本机模式"}<br>
       <b>经验库版本：</b>v${boot.skills_version}（${boot.skills_count} 条规则）
     `;
 
@@ -1845,6 +1911,26 @@
     // Load live workspace data in parallel
     await Promise.all([loadMarketOverview(), loadWatchlist()]);
     await Promise.all([selectStock(state.selectedCode), loadRecommendations()]);
+  }
+
+  async function init() {
+    applyTheme(state.theme);
+    saveLlmConfig();
+    bindEvents();
+    const btnProLogin = $("#btn-pro-do-login");
+    if (btnProLogin) btnProLogin.addEventListener("click", doProLogin);
+    const passIn = $("#pro-login-pass");
+    if (passIn) passIn.addEventListener("keydown", (e) => { if (e.key === "Enter") doProLogin(); });
+    const btnLogout = $("#btn-pro-logout");
+    if (btnLogout) btnLogout.addEventListener("click", doProLogout);
+
+    const locked = await syncProAuthUi();
+    if (locked) {
+      const uIn = $("#pro-login-user");
+      if (uIn) uIn.focus();
+      return;
+    }
+    await loadProWorkspace();
   }
 
   document.addEventListener("DOMContentLoaded", () => {

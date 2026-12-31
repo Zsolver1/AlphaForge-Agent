@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>智选量化 · A股诊股、智能选股与策略回测工作台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
   <script defer src="/static/vendor/lightweight-charts.js"></script>
-  <script defer src="/static/app.js?v=6"></script>
+  <script defer src="/static/app.js?v=7"></script>
 </head>
 <body>
   <!-- Sticky 52px App Topbar -->
@@ -70,10 +70,16 @@
         <svg id="icon-moon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
       </button>
 
+      <a class="hdr-btn hidden" id="btn-pro-desk" href="/desk" style="text-decoration:none;" title="打开低频主观波段交易台">
+        <span>📈 波段台</span>
+      </a>
+
       <button class="hdr-btn" id="btn-open-settings" title="AI 大模型连接与系统设置">
         <span class="status-dot off" id="ai-status-dot"></span>
         <span>设置</span>
       </button>
+
+      <button class="hdr-btn hidden" id="btn-pro-logout" title="退出当前登录账号"></button>
 
       <button class="hdr-btn mobile-only" id="btn-toggle-right-rail">
         <span>智选榜</span>
@@ -594,5 +600,24 @@
   </div>
 
   <div class="toast hidden" id="toast"></div>
+
+  <!-- Full-Screen Cookie Login Gate (shown when ALPHAFORGE_REQUIRE_LOGIN=1 and unauthenticated) -->
+  <div class="pro-login-gate hidden" id="pro-login-gate">
+    <div class="pro-login-card">
+      <div class="pro-login-head">
+        <div class="brand-mark" style="width:38px;height:38px;font-size:18px;">📈</div>
+        <div>
+          <div style="font-size:17px;font-weight:800;">智选量化 Pro · 量化回测开发台</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">请使用管理员账号登录，登录后可无缝进入 Pro 工作台与 /desk 波段台</div>
+        </div>
+      </div>
+      <label class="field-lbl" for="pro-login-user" style="margin-top:14px;">账号名称</label>
+      <input type="text" id="pro-login-user" class="input-ctrl" placeholder="例如：admin" autocomplete="username" />
+      <label class="field-lbl" for="pro-login-pass" style="margin-top:10px;">密码</label>
+      <input type="password" id="pro-login-pass" class="input-ctrl" placeholder="请输入登录密码" autocomplete="current-password" />
+      <div class="pro-login-err hidden" id="pro-login-err"></div>
+      <button class="btn btn-primary btn-full" id="btn-pro-do-login" style="margin-top:14px;height:38px;">登录进入工作台</button>
+    </div>
+  </div>
 </body>
 </html>
