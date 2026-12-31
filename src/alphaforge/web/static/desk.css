@@ -366,3 +366,52 @@ html, body {
   .d-kline-box { height: 270px; }
   .tech-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* 7-Year Backtest & DeepSeek Q&A Panel */
+.bt-mode-bar {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.bt-cfg-box {
+  background: #F8FAFC; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+}
+.bt-grid-4 {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+}
+.bt-fee-bar {
+  margin-top: 8px; padding: 7px 10px; background: #FFFBEB; border: 1px solid #FDE68A;
+  border-radius: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px;
+}
+.bt-fee-bar label { display: inline-flex; align-items: center; gap: 3px; font-weight: 600; color: #78350F; }
+.bt-fee-bar input {
+  width: 48px; padding: 2px 5px; border: 1px solid #FCD34D; border-radius: 5px; font-size: 12px; background: #FFFFFF;
+}
+.bt-fee-note {
+  font-size: 12px; color: #1E40AF; background: #EFF6FF; border: 1px solid #BFDBFE;
+  border-radius: 8px; padding: 7px 10px; margin-bottom: 8px;
+}
+.bt-kpi-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 8px;
+}
+.bt-kpi {
+  background: #FFFFFF; border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px;
+}
+.bt-kpi .k-l { font-size: 11px; color: var(--muted); }
+.bt-kpi .k-v { font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; margin: 2px 0; }
+.bt-kpi .k-s { font-size: 11px; color: var(--muted); }
+.bt-fee-breakdown {
+  display: flex; flex-wrap: wrap; gap: 10px; padding: 7px 10px;
+  background: #F8FAFC; border: 1px solid var(--border); border-radius: 8px; font-size: 12px;
+}
+.bt-ai-card {
+  margin-top: 12px; padding: 11px 12px; background: #F8FAFF;
+  border: 1px solid #BFDBFE; border-radius: 10px;
+}
+.bt-basket-inp {
+  width: 58px; padding: 3px 5px; border: 1px solid #CBD5E1; border-radius: 5px; font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  .bt-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bt-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

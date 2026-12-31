@@ -75,6 +75,90 @@ ETF_KLINE_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/
 
 _etf_bar_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 _etf_cache_lock = threading.Lock()
+_etf_disk_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None
+_etf_disk_mtime: float = 0.0
+
+
+def calculate_ashare_trade_costs(
+    *,
+    asset_type: str,
+    side: str,
+    price: float,
+    shares: int,
+    apply_slippage: bool = True,
+    commission_stock_bps: float = 1.5,
+    commission_stock_min: float = 5.0,
+    commission_etf_bps: float = 0.5,
+    commission_etf_min: float = 0.5,
+    transfer_fee_bps: float = 0.1,
+    stamp_duty_sell_bps: float = 5.0,
+    slippage_stock_bps: float = 8.0,
+    slippage_etf_bps: float = 5.0,
+) -> Dict[str, float]:
+    """Exact 2025-2026 China A-share statutory trade cost breakdown.
+
+    - A-share stocks:
+      * Broker commission (both sides): default 0.015% (万1.5), minimum ¥5.00 per order
+      * CSDC transfer fee (过户费, both sides): 0.001% (万0.1)
+      * Stamp duty (印花税, SELL ONLY): 0.05% (千0.5)
+      * Realistic slippage rounded to ¥0.01 tick
+    - On-exchange ETFs:
+      * Broker commission (both sides): default 0.005% (万0.5), minimum ¥0.50
+      * Transfer fee: ¥0 (exempt)
+      * Stamp duty: ¥0 (exempt)
+      * Realistic slippage rounded to ¥0.001 tick
+    """
+    is_etf = asset_type == "etf"
+    side_u = side.upper()
+    dec = 3 if is_etf else 2
+    tick = 0.001 if is_etf else 0.01
+
+    slip_bps = (slippage_etf_bps if is_etf else slippage_stock_bps) if apply_slippage else 0.0
+    raw_exec = price * (1.0 + slip_bps / 10000.0 if side_u == "BUY" else 1.0 - slip_bps / 10000.0)
+    exec_price = max(tick, round(round(raw_exec / tick) * tick, dec))
+    notional = exec_price * shares
+    slippage_rmb = round(abs(exec_price - price) * shares, 2)
+
+    if is_etf:
+        commission = round(max(commission_etf_min, notional * (commission_etf_bps / 10000.0)), 2)
+        transfer_fee = 0.0
+        stamp_duty = 0.0
+    else:
+        commission = round(max(commission_stock_min, notional * (commission_stock_bps / 10000.0)), 2)
+        transfer_fee = round(notional * (transfer_fee_bps / 10000.0), 2)
+        stamp_duty = round(notional * (stamp_duty_sell_bps / 10000.0), 2) if side_u == "SELL" else 0.0
+
+    total_fees = round(commission + transfer_fee + stamp_duty, 2)
+    return {
+        "exec_price": exec_price,
+        "notional": round(notional, 2),
+        "commission": commission,
+        "transfer_fee": transfer_fee,
+        "stamp_duty": stamp_duty,
+        "slippage": slippage_rmb,
+        "total_fees": total_fees,
+    }
+
+
+def _load_etf_disk_cache(cache_path: Optional[Path] = None) -> Dict[str, List[Dict[str, Any]]]:
+    global _etf_disk_cache, _etf_disk_mtime
+    cands = [cache_path] if cache_path else [
+        Path(__file__).resolve().parents[3] / "data" / "processed" / "etf_kline_7y.json",
+    ]
+    for p in cands:
+        if p and p.is_file():
+            mt = p.stat().st_mtime
+            if _etf_disk_cache is not None and mt == _etf_disk_mtime:
+                return _etf_disk_cache
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    _etf_disk_cache = loaded
+                    _etf_disk_mtime = mt
+                    return loaded
+            except Exception:
+                return {}
+    return {}
 
 
 def is_etf_code(ts_code: str) -> bool:
@@ -143,27 +227,43 @@ def fetch_etf_daily_bars(
     timeout: float = 8.0,
     ttl_sec: float = 600.0,
     fetcher: Optional[Callable[[str, float], str]] = None,
+    etf_cache_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Fetch qfq daily K-line history for an ETF with thread-safe in-memory caching."""
+    """Fetch qfq daily K-line history for an ETF (disk 7Y cache -> memory cache -> Tencent multi-window)."""
     code = (ts_code or "").strip().upper()
     qcode = ts_code_to_tencent(code)
     if not qcode:
         return []
-    now_ts = time.time()
     if fetcher is None:
+        disk_map = _load_etf_disk_cache(etf_cache_path)
+        if code in disk_map and len(disk_map[code]) >= min(count, 60):
+            return [dict(b) for b in disk_map[code][-count:]]
+        now_ts = time.time()
         with _etf_cache_lock:
             cached = _etf_bar_cache.get(code)
             if cached and (now_ts - cached[0]) < ttl_sec and len(cached[1]) >= min(count, 60):
                 return [dict(b) for b in cached[1][-count:]]
     fn = fetcher or _direct_get_utf8
-    url = ETF_KLINE_URL.format(qcode=qcode, count=max(count, 160))
-    raw = fn(url, timeout)
-    bars = parse_tencent_fqkline(raw, qcode)
+    if count > 640 and fetcher is None:
+        # Stitch multi-year windows (2020..today) when full 7Y disk cache not yet built
+        by_dt: Dict[str, Dict[str, Any]] = {}
+        end_iso = datetime.now(CN_TZ).strftime("%Y-%m-%d")
+        for ws, we in [("2020-01-01", "2021-12-31"), ("2022-01-01", "2023-12-31"), ("2024-01-01", end_iso)]:
+            u = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={qcode},day,{ws},{we},640,qfq"
+            try:
+                for b in parse_tencent_fqkline(fn(u, timeout), qcode):
+                    by_dt[b["time"]] = b
+            except Exception:
+                continue
+        bars = [by_dt[k] for k in sorted(by_dt)]
+    else:
+        url = ETF_KLINE_URL.format(qcode=qcode, count=min(640, max(count, 160)))
+        bars = parse_tencent_fqkline(fn(url, timeout), qcode)
     if bars and fetcher is None:
         with _etf_cache_lock:
             if len(_etf_bar_cache) > 80:
                 _etf_bar_cache.clear()
-            _etf_bar_cache[code] = (now_ts, bars)
+            _etf_bar_cache[code] = (time.time(), bars)
     return [dict(b) for b in bars[-count:]]
 
 
@@ -174,24 +274,34 @@ def build_panel_stock_bars(
     as_of_date: str,
     count: int = 160,
 ) -> List[Dict[str, Any]]:
-    """Extract OHLCV daily bars from MarketPanel up to `as_of_date`."""
+    """Extract OHLCV daily bars (qfq adjusted when `adjusted=True`) from MarketPanel up to `as_of_date`."""
     d_idx = panel.date_index(as_of_date)
     s_idx = panel.symbol_index(ts_code)
     start = max(0, d_idx - count + 1)
+    af_a = panel.fields["adj_factor"][start : d_idx + 1, s_idx]
+    af_end = safe_float(af_a[-1]) if len(af_a) else 1.0
+    if not af_end or af_end <= 0:
+        af_end = 1.0
     op_a = panel.fields["raw_open"][start : d_idx + 1, s_idx]
     hi_a = panel.fields["raw_high"][start : d_idx + 1, s_idx]
     lo_a = panel.fields["raw_low"][start : d_idx + 1, s_idx]
     cl_a = panel.fields["raw_close"][start : d_idx + 1, s_idx]
     vol_a = panel.fields["volume"][start : d_idx + 1, s_idx]
+    lim_up_a = panel.is_limit_up[start : d_idx + 1, s_idx]
+    lim_dn_a = panel.is_limit_down[start : d_idx + 1, s_idx]
+    susp_a = panel.is_suspended[start : d_idx + 1, s_idx]
     dates_a = panel.dates[start : d_idx + 1]
     bars: List[Dict[str, Any]] = []
     for i in range(len(dates_a)):
         cl = safe_float(cl_a[i])
         if cl is None or cl <= 0:
             continue
-        op = safe_float(op_a[i]) or cl
-        hi = safe_float(hi_a[i]) or max(op, cl)
-        lo = safe_float(lo_a[i]) or min(op, cl)
+        af_i = safe_float(af_a[i]) or af_end
+        qfq = (af_i / af_end) if (af_i > 0 and af_end > 0) else 1.0
+        op = (safe_float(op_a[i]) or cl) * qfq
+        hi = (safe_float(hi_a[i]) or max(op / qfq, cl)) * qfq
+        lo = (safe_float(lo_a[i]) or min(op / qfq, cl)) * qfq
+        cl_q = cl * qfq
         vol = safe_float(vol_a[i]) or 0.0
         bars.append(
             {
@@ -199,8 +309,11 @@ def build_panel_stock_bars(
                 "open": round(op, 2),
                 "high": round(hi, 2),
                 "low": round(lo, 2),
-                "close": round(cl, 2),
+                "close": round(cl_q, 2),
                 "volume": float(vol),
+                "is_limit_up": bool(lim_up_a[i]),
+                "is_limit_down": bool(lim_dn_a[i]),
+                "is_suspended": bool(susp_a[i]),
             }
         )
     return bars
@@ -608,6 +721,7 @@ class SwingDeskStore:
                     status TEXT NOT NULL,
                     filled_price REAL NOT NULL DEFAULT 0.0,
                     commission REAL NOT NULL DEFAULT 0.0,
+                    transfer_fee REAL NOT NULL DEFAULT 0.0,
                     stamp_duty REAL NOT NULL DEFAULT 0.0,
                     realized_pnl REAL NOT NULL DEFAULT 0.0,
                     realized_pnl_pct REAL NOT NULL DEFAULT 0.0,
@@ -654,6 +768,9 @@ class SwingDeskStore:
                 conn.execute("ALTER TABLE desk_settings ADD COLUMN max_daily_buy_pct REAL NOT NULL DEFAULT 25.0")
             if "max_daily_orders" not in cols:
                 conn.execute("ALTER TABLE desk_settings ADD COLUMN max_daily_orders INTEGER NOT NULL DEFAULT 15")
+            ord_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(desk_orders)").fetchall()}
+            if "transfer_fee" not in ord_cols:
+                conn.execute("ALTER TABLE desk_orders ADD COLUMN transfer_fee REAL NOT NULL DEFAULT 0.0")
             conn.commit()
 
     # ---------- Settings & Risk Switch ----------
@@ -1081,16 +1198,18 @@ class SwingDeskStore:
             now_s = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
             self.unlock_t1_positions(trade_date)
 
-            slip = 0.001 if apply_slippage else 0.0
-            exec_px = round(fill_price * (1.0 + slip if side == "BUY" else 1.0 - slip), 3 if is_etf else 2)
-            notional = exec_px * shares
-            # Realistic A-share fees: Stock 0.015% (min ¥5) + sell stamp 0.05%; ETF 0.005% (min ¥0.5), 0 stamp
-            if is_etf:
-                comm = round(max(0.5, notional * 0.00005), 2)
-                stamp = 0.0
-            else:
-                comm = round(max(5.0, notional * 0.00015), 2)
-                stamp = round(notional * 0.0005, 2) if side == "SELL" else 0.0
+            costs = calculate_ashare_trade_costs(
+                asset_type="etf" if is_etf else "stock",
+                side=side,
+                price=fill_price,
+                shares=shares,
+                apply_slippage=apply_slippage,
+            )
+            exec_px = costs["exec_price"]
+            notional = costs["notional"]
+            comm = costs["commission"]
+            transfer_fee = costs["transfer_fee"]
+            stamp = costs["stamp_duty"]
 
             cfg_row = conn.execute("SELECT cash FROM desk_settings WHERE id = 1").fetchone()
             cash = float(cfg_row["cash"])
@@ -1102,7 +1221,7 @@ class SwingDeskStore:
             realized_pnl_pct = 0.0
 
             if side == "BUY":
-                total_cost = notional + comm
+                total_cost = notional + comm + transfer_fee
                 if total_cost > cash + 1e-6:
                     conn.execute(
                         "UPDATE desk_orders SET status='failed', broker_note=?, updated_at=? WHERE order_id=?",
@@ -1177,7 +1296,7 @@ class SwingDeskStore:
                 old_sh = int(pos_row["shares"])
                 avg_cost = float(pos_row["avg_cost"])
                 peak_p = max(float(pos_row["peak_price"]), exec_px)
-                proceeds = notional - comm - stamp
+                proceeds = notional - comm - transfer_fee - stamp
                 realized_pnl = round(proceeds - (avg_cost * shares), 2)
                 realized_pnl_pct = round((realized_pnl / (avg_cost * shares)) * 100.0, 2) if avg_cost > 0 else 0.0
                 mfe_pct = round(((peak_p / avg_cost) - 1.0) * 100.0, 2) if avg_cost > 0 else 0.0
@@ -1233,13 +1352,14 @@ class SwingDeskStore:
             conn.execute(
                 """
                 UPDATE desk_orders
-                SET status='filled', filled_price=?, commission=?, stamp_duty=?,
+                SET status='filled', filled_price=?, commission=?, transfer_fee=?, stamp_duty=?,
                     realized_pnl=?, realized_pnl_pct=?, broker_order_id=?, broker_note=?, updated_at=?
                 WHERE order_id=?
                 """,
                 (
                     exec_px,
                     comm,
+                    transfer_fee,
                     stamp,
                     realized_pnl,
                     realized_pnl_pct,
@@ -1830,3 +1950,812 @@ def build_desk_portfolio_summary(
             "equity_curve": store.get_equity_curve(limit=120),
         }
     )
+
+
+# ---------- 7-Year Strict A-Share Channel / Swing Historical Backtester (Single & Complementary Basket) ----------
+
+DEFAULT_COMPLEMENTARY_BASKET: Tuple[Dict[str, Any], ...] = (
+    {"ts_code": "512890.SH", "ma_window": 20, "band_mode": "pct", "lower_val": 2.5, "upper_val": 3.0, "stop_loss_pct": 8.0, "max_weight_pct": 20.0},
+    {"ts_code": "518880.SH", "ma_window": 20, "band_mode": "pct", "lower_val": 3.0, "upper_val": 4.0, "stop_loss_pct": 8.0, "max_weight_pct": 18.0},
+    {"ts_code": "510300.SH", "ma_window": 20, "band_mode": "pct", "lower_val": 3.5, "upper_val": 4.0, "stop_loss_pct": 9.0, "max_weight_pct": 18.0},
+    {"ts_code": "159611.SZ", "ma_window": 20, "band_mode": "pct", "lower_val": 3.0, "upper_val": 3.5, "stop_loss_pct": 8.0, "max_weight_pct": 15.0},
+    {"ts_code": "512800.SH", "ma_window": 20, "band_mode": "pct", "lower_val": 2.5, "upper_val": 3.5, "stop_loss_pct": 8.0, "max_weight_pct": 15.0},
+    {"ts_code": "513100.SH", "ma_window": 30, "band_mode": "pct", "lower_val": 4.0, "upper_val": 5.0, "stop_loss_pct": 10.0, "max_weight_pct": 14.0},
+)
+
+
+def _infer_bar_limit_flags(bars: List[Dict[str, Any]], ts_code: str, asset_type: str) -> List[Dict[str, Any]]:
+    """Fill `is_limit_up`, `is_limit_down`, `is_suspended` when bars come from raw/qfq K-line feeds."""
+    code = ts_code.upper()
+    lim = 0.198 if (code.startswith(("300", "301", "688", "689")) or asset_type == "etf" and code.startswith(("588", "159915"))) else (
+        0.298 if code.endswith(".BJ") else 0.098
+    )
+    out: List[Dict[str, Any]] = []
+    prev_c = 0.0
+    for b in bars:
+        nb = dict(b)
+        cl = float(nb["close"])
+        op = float(nb["open"])
+        hi = float(nb["high"])
+        lo = float(nb["low"])
+        vol = float(nb.get("volume") or 0.0)
+        if "is_suspended" not in nb:
+            nb["is_suspended"] = (vol <= 0.0) or (cl <= 0.0)
+        if "is_limit_up" not in nb:
+            one_word_up = prev_c > 0 and (op / prev_c - 1.0) >= lim and abs(hi - lo) <= max(1e-6, cl * 0.002)
+            nb["is_limit_up"] = bool(one_word_up)
+        if "is_limit_down" not in nb:
+            one_word_dn = prev_c > 0 and (op / prev_c - 1.0) <= -lim and abs(hi - lo) <= max(1e-6, cl * 0.002)
+            nb["is_limit_down"] = bool(one_word_dn)
+        out.append(nb)
+        if cl > 0:
+            prev_c = cl
+    return out
+
+
+def _filter_bars_by_period(bars: List[Dict[str, Any]], period: str) -> List[Dict[str, Any]]:
+    p = (period or "all").strip().lower()
+    if p == "1y":
+        return bars[-250:]
+    if p == "3y":
+        return bars[-750:]
+    if p == "5y":
+        return bars[-1250:]
+    return bars
+
+
+def _compute_channel_arrays(
+    closes: np.ndarray,
+    *,
+    ma_window: int,
+    band_mode: str,
+    lower_val: float,
+    upper_val: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = len(closes)
+    w = max(5, min(120, int(ma_window)))
+    mid = np.full(n, np.nan, dtype=np.float64)
+    lower = np.full(n, np.nan, dtype=np.float64)
+    upper = np.full(n, np.nan, dtype=np.float64)
+    if n < w:
+        return mid, lower, upper
+    for i in range(w - 1, n):
+        win = closes[i - w + 1 : i + 1]
+        m = float(np.mean(win))
+        mid[i] = m
+        if band_mode == "boll":
+            sd = float(np.std(win, ddof=0))
+            lower[i] = m - lower_val * sd
+            upper[i] = m + upper_val * sd
+        else:
+            lower[i] = m * (1.0 - lower_val / 100.0)
+            upper[i] = m * (1.0 + upper_val / 100.0)
+    return mid, lower, upper
+
+
+def _compute_equity_metrics(
+    initial_cash: float,
+    eq_series: np.ndarray,
+    trades: List[Dict[str, Any]],
+    n_days: int,
+) -> Dict[str, Any]:
+    if eq_series.size == 0 or initial_cash <= 0:
+        return {
+            "final_equity": initial_cash,
+            "net_return_pct": 0.0,
+            "ann_return_pct": 0.0,
+            "max_drawdown_pct": 0.0,
+            "sharpe": 0.0,
+            "win_rate_pct": None,
+            "profit_loss_ratio": None,
+            "trades_per_week": 0.0,
+            "avg_hold_days": 0.0,
+        }
+    final_eq = float(eq_series[-1])
+    net_ret = (final_eq / initial_cash - 1.0) * 100.0
+    years = max(n_days / 242.0, 0.1)
+    ann_ret = ((final_eq / initial_cash) ** (1.0 / years) - 1.0) * 100.0 if final_eq > 0 else -100.0
+    peaks = np.maximum.accumulate(eq_series)
+    dds = np.where(peaks > 0, (peaks - eq_series) / peaks * 100.0, 0.0)
+    max_dd = float(np.max(dds)) if dds.size else 0.0
+
+    daily_ret = np.diff(eq_series) / np.where(eq_series[:-1] > 0, eq_series[:-1], 1.0) if eq_series.size > 1 else np.array([])
+    sd = float(np.std(daily_ret, ddof=1)) if daily_ret.size > 2 else 0.0
+    sharpe = float(np.mean(daily_ret) / sd * math.sqrt(242.0)) if sd > 1e-12 else 0.0
+
+    closed = [t for t in trades if t.get("side") == "SELL"]
+    wins = [t for t in closed if float(t.get("net_pnl", 0.0)) > 0]
+    losses = [t for t in closed if float(t.get("net_pnl", 0.0)) < 0]
+    win_rate = round(len(wins) / len(closed) * 100.0, 1) if closed else None
+    avg_w = float(np.mean([float(t["net_pnl"]) for t in wins])) if wins else 0.0
+    avg_l = abs(float(np.mean([float(t["net_pnl"]) for t in losses]))) if losses else 0.0
+    plr = round(avg_w / avg_l, 2) if (avg_w > 0 and avg_l > 0) else None
+    weeks = max(n_days / 5.0, 1.0)
+    tpw = round(len(trades) / weeks, 2)
+    avg_hold = round(float(np.mean([int(t.get("hold_days", 0)) for t in closed])), 1) if closed else 0.0
+
+    return {
+        "final_equity": round(final_eq, 2),
+        "net_return_pct": round(net_ret, 2),
+        "ann_return_pct": round(ann_ret, 2),
+        "max_drawdown_pct": round(max_dd, 2),
+        "sharpe": round(sharpe, 2),
+        "win_rate_pct": win_rate,
+        "profit_loss_ratio": plr,
+        "trades_per_week": tpw,
+        "avg_hold_days": avg_hold,
+    }
+
+
+def run_single_swing_backtest(
+    bars: List[Dict[str, Any]],
+    *,
+    ts_code: str,
+    name: str,
+    asset_type: str = "etf",
+    is_t0: bool = False,
+    period: str = "all",
+    initial_cash: float = 200000.0,
+    rule_type: str = "ma_channel",
+    ma_window: int = 20,
+    band_mode: str = "pct",
+    lower_val: float = 3.0,
+    upper_val: float = 3.5,
+    tranches: int = 2,
+    stop_loss_pct: float = 8.0,
+    min_hold_days: int = 2,
+    trend_filter_ma120: bool = False,
+    commission_stock_bps: float = 1.5,
+    commission_stock_min: float = 5.0,
+    commission_etf_bps: float = 0.5,
+    commission_etf_min: float = 0.5,
+    slippage_bps: float = 8.0,
+) -> Dict[str, Any]:
+    """Strict real-trading A-share / ETF single-asset swing backtester (zero lookahead).
+
+    Signal evaluated strictly at bar `t` close -> order executed at bar `t+1` open.
+    Enforces T+1 lock (except T+0 Gold/QDII ETFs), 100-share board lots, limit-up/down & suspension
+    blocks, and exact 2025-2026 statutory fees (commission w/ ¥5 min, transfer fee, sell stamp duty, slippage).
+    """
+    all_bars = _infer_bar_limit_flags(bars, ts_code, asset_type)
+    if len(all_bars) < max(30, ma_window + 5):
+        raise ValueError(f"历史 K 线不足（当前 {len(all_bars)} 根），无法完成回测。")
+
+    # Keep warmup bars prior to requested period so MA20/MA120 are valid on day 0 of period!
+    sub = _filter_bars_by_period(all_bars, period)
+    start_time = sub[0]["time"]
+    start_idx = next((i for i, b in enumerate(all_bars) if b["time"] == start_time), 0)
+    dec = 3 if asset_type == "etf" else 2
+
+    closes = np.array([float(b["close"]) for b in all_bars], dtype=np.float64)
+    highs = np.array([float(b["high"]) for b in all_bars], dtype=np.float64)
+    vols = np.array([float(b.get("volume") or 0.0) for b in all_bars], dtype=np.float64)
+    mid_a, low_a, up_a = _compute_channel_arrays(
+        closes, ma_window=ma_window, band_mode=band_mode, lower_val=lower_val, upper_val=upper_val
+    )
+    ma120_a = np.full(len(closes), np.nan, dtype=np.float64)
+    if len(closes) >= 120:
+        cs = np.cumsum(np.insert(closes, 0, 0.0))
+        ma120_a[119:] = (cs[120:] - cs[:-120]) / 120.0
+
+    # Precompute RSI-14 for rsi_oversold option
+    rsi_a = np.full(len(closes), np.nan, dtype=np.float64)
+    if len(closes) >= 16:
+        diffs = np.diff(closes)
+        for i in range(14, len(closes)):
+            seg = diffs[i - 14 : i]
+            ag = float(np.mean(np.where(seg > 0, seg, 0.0)))
+            al = float(np.mean(np.where(seg < 0, -seg, 0.0)))
+            rsi_a[i] = 100.0 if al <= 1e-12 else (100.0 - 100.0 / (1.0 + ag / al))
+
+    def _sim(with_costs: bool) -> Dict[str, Any]:
+        cash = float(initial_cash)
+        shares = 0
+        avg_cost = 0.0
+        tranches_used = 0
+        buy_bar_idx = -999
+        blocked_buys = 0
+        blocked_sells = 0
+        tot_comm = 0.0
+        tot_trans = 0.0
+        tot_stamp = 0.0
+        tot_slip = 0.0
+        trades: List[Dict[str, Any]] = []
+        eq_pts: List[Dict[str, Any]] = []
+
+        pending_action: Optional[Tuple[str, str]] = None  # ("BUY"|"SELL", reason)
+        bh_start_px = float(all_bars[start_idx]["open"]) or float(all_bars[start_idx]["close"])
+        eq_arr_list: List[float] = []
+        peak_eq = float(initial_cash)
+
+        for i in range(start_idx, len(all_bars)):
+            b = all_bars[i]
+            dt = b["time"]
+            op = float(b["open"])
+            cl = float(b["close"])
+            is_susp = bool(b.get("is_suspended"))
+            is_lu = bool(b.get("is_limit_up"))
+            is_ld = bool(b.get("is_limit_down"))
+
+            # 1. Execute signal generated at yesterday's close strictly at TODAY's open!
+            if pending_action is not None:
+                act_side, act_reason = pending_action
+                pending_action = None
+                if act_side == "BUY":
+                    if is_susp or is_lu or op <= 0:
+                        blocked_buys += 1
+                    else:
+                        rem_tr = max(1, tranches - tranches_used)
+                        alloc_cash = cash / rem_tr
+                        est_sh = round_lot_shares((alloc_cash * 0.995) / op)
+                        if est_sh >= 100:
+                            c_info = (
+                                calculate_ashare_trade_costs(
+                                    asset_type=asset_type,
+                                    side="BUY",
+                                    price=op,
+                                    shares=est_sh,
+                                    apply_slippage=True,
+                                    commission_stock_bps=commission_stock_bps,
+                                    commission_stock_min=commission_stock_min,
+                                    commission_etf_bps=commission_etf_bps,
+                                    commission_etf_min=commission_etf_min,
+                                    slippage_stock_bps=slippage_bps,
+                                    slippage_etf_bps=min(slippage_bps, 5.0),
+                                )
+                                if with_costs
+                                else {
+                                    "exec_price": op,
+                                    "notional": op * est_sh,
+                                    "commission": 0.0,
+                                    "transfer_fee": 0.0,
+                                    "stamp_duty": 0.0,
+                                    "slippage": 0.0,
+                                    "total_fees": 0.0,
+                                }
+                            )
+                            need = c_info["notional"] + c_info["total_fees"]
+                            if need <= cash + 1e-6:
+                                cash -= need
+                                new_sh = shares + est_sh
+                                avg_cost = ((shares * avg_cost) + need) / new_sh
+                                shares = new_sh
+                                tranches_used += 1
+                                buy_bar_idx = i
+                                tot_comm += c_info["commission"]
+                                tot_trans += c_info["transfer_fee"]
+                                tot_slip += c_info["slippage"]
+                                trades.append(
+                                    {
+                                        "date": dt,
+                                        "side": "BUY",
+                                        "shares": est_sh,
+                                        "price": c_info["exec_price"],
+                                        "commission": c_info["commission"],
+                                        "transfer_fee": c_info["transfer_fee"],
+                                        "stamp_duty": 0.0,
+                                        "slippage": c_info["slippage"],
+                                        "net_pnl": 0.0,
+                                        "net_pnl_pct": 0.0,
+                                        "hold_days": 0,
+                                        "reason": act_reason,
+                                    }
+                                )
+                elif act_side == "SELL" and shares > 0:
+                    can_sell_t1 = is_t0 or (i > buy_bar_idx)
+                    if is_susp or is_ld or op <= 0 or not can_sell_t1:
+                        blocked_sells += 1
+                        pending_action = (act_side, act_reason)  # Retry next tradable bar!
+                    else:
+                        c_info = (
+                            calculate_ashare_trade_costs(
+                                asset_type=asset_type,
+                                side="SELL",
+                                price=op,
+                                shares=shares,
+                                apply_slippage=True,
+                                commission_stock_bps=commission_stock_bps,
+                                commission_stock_min=commission_stock_min,
+                                commission_etf_bps=commission_etf_bps,
+                                commission_etf_min=commission_etf_min,
+                                slippage_stock_bps=slippage_bps,
+                                slippage_etf_bps=min(slippage_bps, 5.0),
+                            )
+                            if with_costs
+                            else {
+                                "exec_price": op,
+                                "notional": op * shares,
+                                "commission": 0.0,
+                                "transfer_fee": 0.0,
+                                "stamp_duty": 0.0,
+                                "slippage": 0.0,
+                                "total_fees": 0.0,
+                            }
+                        )
+                        proceeds = c_info["notional"] - c_info["total_fees"]
+                        pnl = round(proceeds - avg_cost * shares, 2)
+                        pnl_pct = round(pnl / (avg_cost * shares) * 100.0, 2) if avg_cost > 0 else 0.0
+                        cash += proceeds
+                        tot_comm += c_info["commission"]
+                        tot_trans += c_info["transfer_fee"]
+                        tot_stamp += c_info["stamp_duty"]
+                        tot_slip += c_info["slippage"]
+                        trades.append(
+                            {
+                                "date": dt,
+                                "side": "SELL",
+                                "shares": shares,
+                                "price": c_info["exec_price"],
+                                "commission": c_info["commission"],
+                                "transfer_fee": c_info["transfer_fee"],
+                                "stamp_duty": c_info["stamp_duty"],
+                                "slippage": c_info["slippage"],
+                                "net_pnl": pnl,
+                                "net_pnl_pct": pnl_pct,
+                                "hold_days": max(1, i - buy_bar_idx),
+                                "reason": act_reason,
+                            }
+                        )
+                        shares = 0
+                        avg_cost = 0.0
+                        tranches_used = 0
+
+            # 2. Mark-to-market equity at today's close
+            cur_eq = cash + shares * cl
+            peak_eq = max(peak_eq, cur_eq)
+            dd_now = ((peak_eq - cur_eq) / peak_eq * 100.0) if peak_eq > 0 else 0.0
+            bh_eq = initial_cash * (cl / bh_start_px) if bh_start_px > 0 else initial_cash
+            eq_arr_list.append(cur_eq)
+            eq_pts.append(
+                {
+                    "time": dt,
+                    "net_equity": round(cur_eq, 2),
+                    "buy_hold_equity": round(bh_eq, 2),
+                    "drawdown_pct": round(dd_now, 2),
+                }
+            )
+
+            # 3. Evaluate rule at TODAY's close -> schedules execution for TOMORROW's open (zero lookahead!)
+            if i >= len(all_bars) - 1 or pending_action is not None:
+                continue
+            mid_v, lo_v, up_v = mid_a[i], low_a[i], up_a[i]
+            held_days = i - buy_bar_idx
+            trend_ok = (not trend_filter_ma120) or (not np.isfinite(ma120_a[i])) or (cl >= ma120_a[i] * 0.98)
+
+            # Exit signals first
+            if shares > 0:
+                if stop_loss_pct > 0 and avg_cost > 0 and cl <= avg_cost * (1.0 - stop_loss_pct / 100.0):
+                    pending_action = ("SELL", f"收盘跌破硬止损 -{stop_loss_pct:.1f}%")
+                elif held_days >= max(1, min_hold_days):
+                    if rule_type == "ma_channel" and np.isfinite(up_v) and cl >= up_v:
+                        pending_action = ("SELL", f"超涨突破上限线 {round(float(up_v), dec)}")
+                    elif rule_type == "rsi_oversold" and np.isfinite(rsi_a[i]) and rsi_a[i] >= 68.0:
+                        pending_action = ("SELL", f"RSI14={rsi_a[i]:.1f} 超买落袋")
+                    elif rule_type == "box_breakout" and np.isfinite(mid_v) and cl < mid_v * 0.985:
+                        pending_action = ("SELL", f"跌破 MA{ma_window} 趋势离场")
+
+            # Entry signals (staged up to `tranches`)
+            if pending_action is None and tranches_used < tranches and trend_ok and (i - buy_bar_idx) >= 2:
+                if rule_type == "ma_channel" and np.isfinite(lo_v) and cl <= lo_v:
+                    pending_action = ("BUY", f"超跌穿破下限线 {round(float(lo_v), dec)}（第{tranches_used + 1}/{tranches}批）")
+                elif rule_type == "box_breakout" and i >= 21:
+                    prev_hi20 = float(np.max(highs[i - 20 : i]))
+                    avg_v5 = float(np.mean(vols[i - 5 : i])) if i >= 5 else 0.0
+                    if cl > prev_hi20 and (avg_v5 <= 0 or vols[i] >= avg_v5 * 1.15):
+                        pending_action = ("BUY", f"放量突破20日箱体 {round(prev_hi20, dec)}")
+                elif rule_type == "rsi_oversold" and np.isfinite(rsi_a[i]) and rsi_a[i] <= 32.0:
+                    pending_action = ("BUY", f"RSI14={rsi_a[i]:.1f} 超跌低吸")
+
+        return {
+            "eq_arr": np.array(eq_arr_list, dtype=np.float64),
+            "eq_pts": eq_pts,
+            "trades": trades,
+            "blocked_buys": blocked_buys,
+            "blocked_sells": blocked_sells,
+            "fees": {
+                "commission": round(tot_comm, 2),
+                "transfer_fee": round(tot_trans, 2),
+                "stamp_duty": round(tot_stamp, 2),
+                "slippage": round(tot_slip, 2),
+                "total_fees": round(tot_comm + tot_trans + tot_stamp + tot_slip, 2),
+            },
+        }
+
+    net_res = _sim(with_costs=True)
+    gross_res = _sim(with_costs=False)
+    n_eval = len(net_res["eq_pts"])
+    metrics = _compute_equity_metrics(initial_cash, net_res["eq_arr"], net_res["trades"], n_eval)
+    gross_final = float(gross_res["eq_arr"][-1]) if gross_res["eq_arr"].size else initial_cash
+    gross_ret = round((gross_final / initial_cash - 1.0) * 100.0, 2)
+    bh_final = float(net_res["eq_pts"][-1]["buy_hold_equity"]) if net_res["eq_pts"] else initial_cash
+    bh_ret = round((bh_final / initial_cash - 1.0) * 100.0, 2)
+    fee_drag = round(gross_ret - metrics["net_return_pct"], 2)
+
+    # Channel overlay aligned to displayed period (for plotting Red/Blue/Green envelope right on K-line!)
+    channel_overlay: List[Dict[str, Any]] = []
+    for i in range(start_idx, len(all_bars)):
+        channel_overlay.append(
+            {
+                "time": all_bars[i]["time"],
+                "open": all_bars[i]["open"],
+                "high": all_bars[i]["high"],
+                "low": all_bars[i]["low"],
+                "close": all_bars[i]["close"],
+                "mid": round(float(mid_a[i]), dec) if np.isfinite(mid_a[i]) else None,
+                "lower": round(float(low_a[i]), dec) if np.isfinite(low_a[i]) else None,
+                "upper": round(float(up_a[i]), dec) if np.isfinite(up_a[i]) else None,
+            }
+        )
+
+    fee_desc = (
+        f"ETF实盘标准：双边佣金万{commission_etf_bps:g}(最低¥{commission_etf_min:g}) + 免印花税 + 免过户费 + 滑点{min(slippage_bps, 5.0)/100:.2f}% + {'T+0' if is_t0 else 'T+1'} + 100股整手 + 涨跌停拦截"
+        if asset_type == "etf"
+        else f"A股实盘标准：双边佣金万{commission_stock_bps:g}(最低¥{commission_stock_min:g}) + 双边过户费万0.1 + 卖出印花税千0.5 + 滑点{slippage_bps/100:.2f}% + T+1 + 100股整手 + 涨跌停拦截"
+    )
+
+    return sanitize_json(
+        {
+            "mode": "single",
+            "ts_code": ts_code,
+            "name": name,
+            "asset_type": asset_type,
+            "is_t0": is_t0,
+            "decimals": dec,
+            "period_start": all_bars[start_idx]["time"],
+            "period_end": all_bars[-1]["time"],
+            "n_bars": n_eval,
+            "rule_summary": f"{rule_type} · MA{ma_window} ({'布林±σ' if band_mode == 'boll' else '均线±%'}) 下限-{lower_val:g} / 上限+{upper_val:g} · 分{tranches}批 · 硬止损{stop_loss_pct:g}%",
+            "fee_schedule_text": fee_desc,
+            "summary": {
+                **metrics,
+                "initial_cash": round(initial_cash, 2),
+                "gross_return_pct": gross_ret,
+                "buy_hold_return_pct": bh_ret,
+                "fee_drag_pct": fee_drag,
+                "trade_count": len(net_res["trades"]),
+                "blocked_buys": net_res["blocked_buys"],
+                "blocked_sells": net_res["blocked_sells"],
+            },
+            "fee_breakdown": {**net_res["fees"], "fee_drag_pct": fee_drag},
+            "equity_curve": net_res["eq_pts"],
+            "channel_overlay": channel_overlay[-360:],  # Last ~1.5Y dense candles for fast mobile rendering
+            "trades": net_res["trades"][-120:],
+        }
+    )
+
+
+def run_basket_swing_backtest(
+    asset_specs: List[Dict[str, Any]],
+    bars_by_code: Dict[str, List[Dict[str, Any]]],
+    *,
+    period: str = "all",
+    initial_cash: float = 200000.0,
+    commission_stock_bps: float = 1.5,
+    commission_stock_min: float = 5.0,
+    commission_etf_bps: float = 0.5,
+    commission_etf_min: float = 0.5,
+    slippage_bps: float = 8.0,
+) -> Dict[str, Any]:
+    """Multi-asset complementary pool ('一票一策') strict A-share shared-capital 7-year backtester."""
+    valid_specs = [s for s in asset_specs if len(bars_by_code.get(s["ts_code"], [])) >= 40]
+    if not valid_specs:
+        raise ValueError("票池中没有足够历史 K 线的标的，无法执行组合回测。")
+
+    # Prepare per-asset date-indexed maps + precomputed channel levels
+    all_dates_set = set()
+    prepared: Dict[str, Dict[str, Any]] = {}
+    for sp in valid_specs:
+        code = sp["ts_code"]
+        atype = sp.get("asset_type", "etf" if is_etf_code(code) else "stock")
+        inferred = _infer_bar_limit_flags(bars_by_code[code], code, atype)
+        closes = np.array([float(b["close"]) for b in inferred], dtype=np.float64)
+        ma_w = int(sp.get("ma_window", 20))
+        b_mode = str(sp.get("band_mode", "pct"))
+        lo_v = float(sp.get("lower_val", 3.0))
+        up_v = float(sp.get("upper_val", 3.5))
+        mid_a, low_a, up_a = _compute_channel_arrays(closes, ma_window=ma_w, band_mode=b_mode, lower_val=lo_v, upper_val=up_v)
+        by_dt: Dict[str, Dict[str, Any]] = {}
+        for idx, b in enumerate(inferred):
+            dt = b["time"]
+            all_dates_set.add(dt)
+            by_dt[dt] = {
+                **b,
+                "mid": float(mid_a[idx]) if np.isfinite(mid_a[idx]) else None,
+                "lower": float(low_a[idx]) if np.isfinite(low_a[idx]) else None,
+                "upper": float(up_a[idx]) if np.isfinite(up_a[idx]) else None,
+            }
+        prepared[code] = {
+            **sp,
+            "asset_type": atype,
+            "is_t0": is_t0_asset(code),
+            "by_dt": by_dt,
+            "max_weight_pct": float(sp.get("max_weight_pct", min(25.0, 100.0 / max(1, len(valid_specs)) * 1.2))),
+            "stop_loss_pct": float(sp.get("stop_loss_pct", 8.0)),
+            "tranches": max(1, min(3, int(sp.get("tranches", 2)))),
+        }
+
+    full_dates = sorted(all_dates_set)
+    period_dates = _filter_bars_by_period([{"time": d} for d in full_dates], period)
+    eval_dates = [x["time"] for x in period_dates]
+    if len(eval_dates) < 20:
+        raise ValueError("回测有效交易日不足 20 天。")
+
+    def _sim_basket(with_costs: bool) -> Dict[str, Any]:
+        cash = float(initial_cash)
+        pos: Dict[str, Dict[str, Any]] = {}
+        pending: Dict[str, Tuple[str, str]] = {}
+        last_px: Dict[str, float] = {}
+        per_stats: Dict[str, Dict[str, Any]] = {
+            c: {"trades": 0, "wins": 0, "sells": 0, "realized_pnl": 0.0, "fees": 0.0, "hold_days": []}
+            for c in prepared
+        }
+        tot_comm = tot_trans = tot_stamp = tot_slip = 0.0
+        blocked_buys = blocked_sells = 0
+        trades: List[Dict[str, Any]] = []
+        eq_pts: List[Dict[str, Any]] = []
+        eq_vals: List[float] = []
+        peak_eq = float(initial_cash)
+
+        # Equal-weight Buy & Hold benchmark reference
+        bh_base: Dict[str, float] = {}
+        for c, info in prepared.items():
+            for d in eval_dates:
+                if d in info["by_dt"]:
+                    bh_base[c] = float(info["by_dt"][d]["close"])
+                    break
+
+        for day_i, dt in enumerate(eval_dates):
+            # 1. Execute queued signals strictly at today's open (sells first to free cash!)
+            for side_phase in ("SELL", "BUY"):
+                for code, (act_side, act_reason) in list(pending.items()):
+                    if act_side != side_phase:
+                        continue
+                    info = prepared[code]
+                    bar = info["by_dt"].get(dt)
+                    if not bar:
+                        continue
+                    op = float(bar["open"])
+                    is_susp = bool(bar.get("is_suspended"))
+                    del pending[code]
+
+                    if act_side == "SELL":
+                        p_st = pos.get(code)
+                        if not p_st or p_st["shares"] <= 0:
+                            continue
+                        can_sell = info["is_t0"] or (day_i > p_st["buy_day_i"])
+                        if is_susp or bool(bar.get("is_limit_down")) or op <= 0 or not can_sell:
+                            blocked_sells += 1
+                            pending[code] = (act_side, act_reason)
+                            continue
+                        sh = p_st["shares"]
+                        c_info = (
+                            calculate_ashare_trade_costs(
+                                asset_type=info["asset_type"],
+                                side="SELL",
+                                price=op,
+                                shares=sh,
+                                apply_slippage=True,
+                                commission_stock_bps=commission_stock_bps,
+                                commission_stock_min=commission_stock_min,
+                                commission_etf_bps=commission_etf_bps,
+                                commission_etf_min=commission_etf_min,
+                                slippage_stock_bps=slippage_bps,
+                                slippage_etf_bps=min(slippage_bps, 5.0),
+                            )
+                            if with_costs
+                            else {"exec_price": op, "notional": op * sh, "commission": 0.0, "transfer_fee": 0.0, "stamp_duty": 0.0, "slippage": 0.0, "total_fees": 0.0}
+                        )
+                        proceeds = c_info["notional"] - c_info["total_fees"]
+                        pnl = round(proceeds - p_st["avg_cost"] * sh, 2)
+                        pnl_pct = round(pnl / (p_st["avg_cost"] * sh) * 100.0, 2) if p_st["avg_cost"] > 0 else 0.0
+                        hd = max(1, day_i - p_st["buy_day_i"])
+                        cash += proceeds
+                        tot_comm += c_info["commission"]
+                        tot_trans += c_info["transfer_fee"]
+                        tot_stamp += c_info["stamp_duty"]
+                        tot_slip += c_info["slippage"]
+                        ps = per_stats[code]
+                        ps["trades"] += 1
+                        ps["sells"] += 1
+                        if pnl > 0:
+                            ps["wins"] += 1
+                        ps["realized_pnl"] += pnl
+                        ps["fees"] += c_info["total_fees"] + c_info["slippage"]
+                        ps["hold_days"].append(hd)
+                        trades.append(
+                            {
+                                "date": dt,
+                                "ts_code": code,
+                                "name": info.get("name", code),
+                                "side": "SELL",
+                                "shares": sh,
+                                "price": c_info["exec_price"],
+                                "commission": c_info["commission"],
+                                "transfer_fee": c_info["transfer_fee"],
+                                "stamp_duty": c_info["stamp_duty"],
+                                "slippage": c_info["slippage"],
+                                "net_pnl": pnl,
+                                "net_pnl_pct": pnl_pct,
+                                "hold_days": hd,
+                                "reason": act_reason,
+                            }
+                        )
+                        del pos[code]
+                    else:
+                        if is_susp or bool(bar.get("is_limit_up")) or op <= 0:
+                            blocked_buys += 1
+                            continue
+                        cur_eq = cash + sum(v["shares"] * last_px.get(k, v["avg_cost"]) for k, v in pos.items())
+                        cur_mv = (pos[code]["shares"] * op) if code in pos else 0.0
+                        tr_used = pos[code]["tranches_used"] if code in pos else 0
+                        rem_tr = max(1, info["tranches"] - tr_used)
+                        max_budget = max(0.0, cur_eq * (info["max_weight_pct"] / 100.0) - cur_mv)
+                        tranche_cash = min(cash * 0.995, max_budget / rem_tr)
+                        buy_sh = round_lot_shares(tranche_cash / op)
+                        if buy_sh < 100:
+                            continue
+                        c_info = (
+                            calculate_ashare_trade_costs(
+                                asset_type=info["asset_type"],
+                                side="BUY",
+                                price=op,
+                                shares=buy_sh,
+                                apply_slippage=True,
+                                commission_stock_bps=commission_stock_bps,
+                                commission_stock_min=commission_stock_min,
+                                commission_etf_bps=commission_etf_bps,
+                                commission_etf_min=commission_etf_min,
+                                slippage_stock_bps=slippage_bps,
+                                slippage_etf_bps=min(slippage_bps, 5.0),
+                            )
+                            if with_costs
+                            else {"exec_price": op, "notional": op * buy_sh, "commission": 0.0, "transfer_fee": 0.0, "stamp_duty": 0.0, "slippage": 0.0, "total_fees": 0.0}
+                        )
+                        need = c_info["notional"] + c_info["total_fees"]
+                        if need > cash + 1e-6:
+                            continue
+                        cash -= need
+                        if code in pos:
+                            old_sh = pos[code]["shares"]
+                            new_sh = old_sh + buy_sh
+                            pos[code]["avg_cost"] = ((old_sh * pos[code]["avg_cost"]) + need) / new_sh
+                            pos[code]["shares"] = new_sh
+                            pos[code]["tranches_used"] += 1
+                            pos[code]["buy_day_i"] = day_i
+                        else:
+                            pos[code] = {"shares": buy_sh, "avg_cost": need / buy_sh, "tranches_used": 1, "buy_day_i": day_i}
+                        tot_comm += c_info["commission"]
+                        tot_trans += c_info["transfer_fee"]
+                        tot_slip += c_info["slippage"]
+                        per_stats[code]["trades"] += 1
+                        per_stats[code]["fees"] += c_info["total_fees"] + c_info["slippage"]
+                        trades.append(
+                            {
+                                "date": dt,
+                                "ts_code": code,
+                                "name": info.get("name", code),
+                                "side": "BUY",
+                                "shares": buy_sh,
+                                "price": c_info["exec_price"],
+                                "commission": c_info["commission"],
+                                "transfer_fee": c_info["transfer_fee"],
+                                "stamp_duty": 0.0,
+                                "slippage": c_info["slippage"],
+                                "net_pnl": 0.0,
+                                "net_pnl_pct": 0.0,
+                                "hold_days": 0,
+                                "reason": act_reason,
+                            }
+                        )
+
+            # 2. Mark-to-market & evaluate close signals for tomorrow
+            for code, info in prepared.items():
+                bar = info["by_dt"].get(dt)
+                if bar:
+                    last_px[code] = float(bar["close"])
+            mv = sum(v["shares"] * last_px.get(k, v["avg_cost"]) for k, v in pos.items())
+            eq = cash + mv
+            peak_eq = max(peak_eq, eq)
+            dd = ((peak_eq - eq) / peak_eq * 100.0) if peak_eq > 0 else 0.0
+            bh_ratios = [last_px[c] / bh_base[c] for c in bh_base if c in last_px and bh_base[c] > 0]
+            bh_eq = initial_cash * (float(np.mean(bh_ratios)) if bh_ratios else 1.0)
+            eq_vals.append(eq)
+            eq_pts.append({"time": dt, "net_equity": round(eq, 2), "buy_hold_equity": round(bh_eq, 2), "drawdown_pct": round(dd, 2)})
+
+            if day_i >= len(eval_dates) - 1:
+                continue
+            for code, info in prepared.items():
+                if code in pending:
+                    continue
+                bar = info["by_dt"].get(dt)
+                if not bar:
+                    continue
+                cl = float(bar["close"])
+                lo_v = bar.get("lower")
+                up_v = bar.get("upper")
+                p_st = pos.get(code)
+                if p_st and p_st["shares"] > 0:
+                    sl_p = info["stop_loss_pct"]
+                    if sl_p > 0 and cl <= p_st["avg_cost"] * (1.0 - sl_p / 100.0):
+                        pending[code] = ("SELL", f"收盘跌破止损 -{sl_p:.1f}%")
+                    elif up_v is not None and (day_i - p_st["buy_day_i"]) >= 2 and cl >= up_v:
+                        pending[code] = ("SELL", f"超涨破上限 {up_v:.3g}")
+                if code not in pending and lo_v is not None and cl <= lo_v:
+                    tr_used = p_st["tranches_used"] if p_st else 0
+                    last_bi = p_st["buy_day_i"] if p_st else -999
+                    if tr_used < info["tranches"] and (day_i - last_bi) >= 3:
+                        pending[code] = ("BUY", f"超跌破下限 {lo_v:.3g}（第{tr_used + 1}/{info['tranches']}批）")
+
+        return {
+            "eq_arr": np.array(eq_vals, dtype=np.float64),
+            "eq_pts": eq_pts,
+            "trades": trades,
+            "per_stats": per_stats,
+            "blocked_buys": blocked_buys,
+            "blocked_sells": blocked_sells,
+            "fees": {
+                "commission": round(tot_comm, 2),
+                "transfer_fee": round(tot_trans, 2),
+                "stamp_duty": round(tot_stamp, 2),
+                "slippage": round(tot_slip, 2),
+                "total_fees": round(tot_comm + tot_trans + tot_stamp + tot_slip, 2),
+            },
+        }
+
+    net_res = _sim_basket(with_costs=True)
+    gross_res = _sim_basket(with_costs=False)
+    n_eval = len(net_res["eq_pts"])
+    metrics = _compute_equity_metrics(initial_cash, net_res["eq_arr"], net_res["trades"], n_eval)
+    gross_final = float(gross_res["eq_arr"][-1]) if gross_res["eq_arr"].size else initial_cash
+    gross_ret = round((gross_final / initial_cash - 1.0) * 100.0, 2)
+    bh_final = float(net_res["eq_pts"][-1]["buy_hold_equity"]) if net_res["eq_pts"] else initial_cash
+    bh_ret = round((bh_final / initial_cash - 1.0) * 100.0, 2)
+    fee_drag = round(gross_ret - metrics["net_return_pct"], 2)
+
+    per_asset_rows: List[Dict[str, Any]] = []
+    for code, info in prepared.items():
+        st = net_res["per_stats"][code]
+        wr = round(st["wins"] / st["sells"] * 100.0, 1) if st["sells"] > 0 else None
+        ah = round(float(np.mean(st["hold_days"])), 1) if st["hold_days"] else 0.0
+        per_asset_rows.append(
+            {
+                "ts_code": code,
+                "name": info.get("name", code),
+                "asset_type": info["asset_type"],
+                "rule_text": f"MA{info.get('ma_window', 20)} (-{info.get('lower_val', 3.0):g} / +{info.get('upper_val', 3.5):g})",
+                "trade_count": st["trades"],
+                "win_rate_pct": wr,
+                "realized_pnl": round(st["realized_pnl"], 2),
+                "fees_paid": round(st["fees"], 2),
+                "avg_hold_days": ah,
+            }
+        )
+
+    return sanitize_json(
+        {
+            "mode": "basket",
+            "n_assets": len(prepared),
+            "period_start": eval_dates[0],
+            "period_end": eval_dates[-1],
+            "n_bars": n_eval,
+            "fee_schedule_text": (
+                f"组合严格实盘扣费：股票双边佣金万{commission_stock_bps:g}(最低¥{commission_stock_min:g})+双边过户费万0.1+卖出印花税千0.5；"
+                f"ETF双边佣金万{commission_etf_bps:g}(最低¥{commission_etf_min:g})免印花税免过户费；含滑点、T+1、100股整手与涨跌停拦截"
+            ),
+            "summary": {
+                **metrics,
+                "initial_cash": round(initial_cash, 2),
+                "gross_return_pct": gross_ret,
+                "buy_hold_return_pct": bh_ret,
+                "fee_drag_pct": fee_drag,
+                "trade_count": len(net_res["trades"]),
+                "blocked_buys": net_res["blocked_buys"],
+                "blocked_sells": net_res["blocked_sells"],
+            },
+            "fee_breakdown": {**net_res["fees"], "fee_drag_pct": fee_drag},
+            "per_asset": per_asset_rows,
+            "equity_curve": net_res["eq_pts"],
+            "trades": net_res["trades"][-120:],
+        }
+    )
+

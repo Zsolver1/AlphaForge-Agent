@@ -107,6 +107,7 @@ from alphaforge.web.registry import (
 )
 from alphaforge.web.swing_desk import (
     CURATED_SWING_ETFS,
+    DEFAULT_COMPLEMENTARY_BASKET,
     ETF_BY_CODE,
     SwingDeskStore,
     build_desk_portfolio_summary,
@@ -118,7 +119,10 @@ from alphaforge.web.swing_desk import (
     evaluate_swing_playbooks,
     fetch_etf_daily_bars,
     is_etf_code,
+    is_t0_asset,
     overlay_live_quote_on_bars,
+    run_basket_swing_backtest,
+    run_single_swing_backtest,
     search_desk_universe,
 )
 
@@ -334,6 +338,44 @@ class DeskAICritiqueRequest(BaseModel):
     tp1_price: float = Field(default=0.0, ge=0.0)
 
 
+class DeskBasketItemSpec(BaseModel):
+    ts_code: str = Field(..., min_length=1, max_length=24)
+    ma_window: int = Field(default=20, ge=5, le=120)
+    band_mode: str = Field(default="pct", max_length=12)
+    lower_val: float = Field(default=3.0, ge=0.3, le=30.0)
+    upper_val: float = Field(default=3.5, ge=0.3, le=40.0)
+    stop_loss_pct: float = Field(default=8.0, ge=0.0, le=35.0)
+    tranches: int = Field(default=2, ge=1, le=3)
+    max_weight_pct: float = Field(default=20.0, ge=5.0, le=100.0)
+
+
+class DeskBacktestRequest(BaseModel):
+    mode: str = Field(default="single", max_length=16)  # single | basket
+    ts_code: str = Field(default="512890.SH", max_length=24)
+    period: str = Field(default="all", max_length=12)  # 1y | 3y | 5y | all
+    initial_cash: float = Field(default=200000.0, ge=10000.0, le=50000000.0)
+    rule_type: str = Field(default="ma_channel", max_length=24)  # ma_channel | box_breakout | rsi_oversold
+    ma_window: int = Field(default=20, ge=5, le=120)
+    band_mode: str = Field(default="pct", max_length=12)  # pct | boll
+    lower_val: float = Field(default=3.0, ge=0.3, le=30.0)
+    upper_val: float = Field(default=3.5, ge=0.3, le=40.0)
+    tranches: int = Field(default=2, ge=1, le=3)
+    stop_loss_pct: float = Field(default=8.0, ge=0.0, le=35.0)
+    min_hold_days: int = Field(default=2, ge=1, le=30)
+    trend_filter_ma120: bool = False
+    commission_stock_bps: float = Field(default=1.5, ge=0.1, le=30.0)
+    commission_stock_min: float = Field(default=5.0, ge=0.0, le=20.0)
+    commission_etf_bps: float = Field(default=0.5, ge=0.05, le=20.0)
+    commission_etf_min: float = Field(default=0.5, ge=0.0, le=10.0)
+    slippage_bps: float = Field(default=8.0, ge=0.0, le=50.0)
+    basket: List[DeskBasketItemSpec] = Field(default_factory=list)
+
+
+class DeskBacktestQARequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=320)
+    backtest_context: Dict[str, Any] = Field(default_factory=dict)
+
+
 FAMILY_AI_SYSTEM_PROMPT = """你是一位耐心、温和、极端重视本金安全的家庭理财顾问，服务对象是偏向稳健保守的股票小白长辈。
 请严格遵守以下规则：
 1. 只能引用下方「已核验行情与体检事实」中出现的真实数字，绝对禁止编造任何价格、涨跌幅、市盈率、分红率或预测目标价。
@@ -494,7 +536,8 @@ class AppRuntimeState:
             updated, info = build_updated_panel_from_quotes(cur_panel, quotes, source_name=source_label)
             if info["action"] != "up_to_date":
                 if persist:
-                    saved_dir = persist_synced_panel(updated, self.panels_dir, max_days=max_days)
+                    keep_days = max(int(os.getenv("ALPHAFORGE_PANEL_MAX_DAYS", str(max_days))), cur_panel.n_days + 5)
+                    saved_dir = persist_synced_panel(updated, self.panels_dir, max_days=keep_days)
                     reloaded = load_panel_compact(saved_dir)
                     new_index = StockSearchIndex(reloaded)
                     with self._panel_lock:
@@ -2054,12 +2097,17 @@ def create_app(
         env_base = os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1").strip()
         env_model = os.getenv("ALPHAFORGE_MODEL", "Qwen/Qwen3.5-4B").strip()
 
-        # Security invariant: when using server-side OPENAI_API_KEY, NEVER allow client to redirect base_url!
+        # Security invariant: when using server-side OPENAI_API_KEY / DEEPSEEK_API_KEY, NEVER allow client to redirect base_url!
         if not client_key:
+            ds_fallback = _resolve_server_deepseek_config()
+            if not env_key and ds_fallback:
+                env_key = ds_fallback["api_key"]
+                env_base = ds_fallback["base_url"]
+                env_model = ds_fallback["model"]
             if not env_key:
                 raise HTTPException(
                     status_code=400,
-                    detail="未提供 API Key 且服务端未配置 OPENAI_API_KEY，请在设置面板填入密钥或配置环境变量。",
+                    detail="未提供 API Key 且服务端未配置 OPENAI_API_KEY / DEEPSEEK_API_KEY，请在设置面板填入密钥或配置环境变量。",
                 )
             if req.base_url.strip() and req.base_url.strip().rstrip("/") != env_base.rstrip("/"):
                 raise HTTPException(
@@ -2160,9 +2208,13 @@ def create_app(
                 **summary,
                 "playbooks": enriched_pbs,
                 "etf_catalog": list(CURATED_SWING_ETFS),
+                "default_basket": list(DEFAULT_COMPLEMENTARY_BASKET),
                 "as_of_date": fmt_date(td),
+                "panel_date_min": fmt_date(str(state.panel.dates[0])),
+                "panel_n_days": int(state.panel.n_days),
                 "is_trading_session": is_cn_trading_session(datetime.now(CN_TZ)),
                 "push_configured": bool(p_cfg["enabled"] and p_cfg["channel"] and p_cfg["target"]),
+                "ai_configured": _resolve_server_deepseek_config() is not None,
             }
         )
 
@@ -2384,6 +2436,157 @@ def create_app(
         if not ok:
             raise HTTPException(status_code=404, detail="未找到对应复盘记录。")
         return {"ok": True}
+
+    @desk_router.post("/backtest")
+    async def post_desk_backtest(req: DeskBacktestRequest) -> Dict[str, Any]:
+        """Strict real-trading A-share / ETF 7-year swing backtest (single asset OR complementary basket)."""
+        td = str(state.panel.dates[-1])
+        mode = (req.mode or "single").strip().lower()
+        etf_cache_p = state.repo_root / "data" / "processed" / "etf_kline_7y.json"
+
+        def _load_bars_for_code(raw_code: str) -> Tuple[str, str, str, List[Dict[str, Any]]]:
+            tc, nm, atype, _ = _resolve_desk_asset_meta(raw_code)
+            if atype == "etf":
+                b = fetch_etf_daily_bars(tc, count=2000, fetcher=etf_kline_fetcher, etf_cache_path=etf_cache_p)
+            else:
+                b = build_panel_stock_bars(state.panel, tc, as_of_date=td, count=2000)
+            return tc, nm, atype, b
+
+        if mode == "basket":
+            raw_specs = [s.model_dump() for s in req.basket] if req.basket else list(DEFAULT_COMPLEMENTARY_BASKET)
+            if len(raw_specs) > 15:
+                raise HTTPException(status_code=400, detail="单次组合回测最多支持 15 只标的。")
+
+            def _run_basket() -> Dict[str, Any]:
+                resolved_specs: List[Dict[str, Any]] = []
+                bars_map: Dict[str, List[Dict[str, Any]]] = {}
+                for sp in raw_specs:
+                    try:
+                        tc, nm, atype, b = _load_bars_for_code(str(sp["ts_code"]))
+                        if len(b) >= 40:
+                            resolved_specs.append({**sp, "ts_code": tc, "name": nm, "asset_type": atype})
+                            bars_map[tc] = b
+                    except Exception:
+                        continue
+                return run_basket_swing_backtest(
+                    resolved_specs,
+                    bars_map,
+                    period=req.period,
+                    initial_cash=req.initial_cash,
+                    commission_stock_bps=req.commission_stock_bps,
+                    commission_stock_min=req.commission_stock_min,
+                    commission_etf_bps=req.commission_etf_bps,
+                    commission_etf_min=req.commission_etf_min,
+                    slippage_bps=req.slippage_bps,
+                )
+
+            try:
+                async with state.cpu_sem:
+                    with anyio.fail_after(35.0):
+                        return await anyio.to_thread.run_sync(_run_basket)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        def _run_single() -> Dict[str, Any]:
+            tc, nm, atype, b = _load_bars_for_code(req.ts_code)
+            return run_single_swing_backtest(
+                b,
+                ts_code=tc,
+                name=nm,
+                asset_type=atype,
+                is_t0=is_t0_asset(tc),
+                period=req.period,
+                initial_cash=req.initial_cash,
+                rule_type=req.rule_type,
+                ma_window=req.ma_window,
+                band_mode=req.band_mode,
+                lower_val=req.lower_val,
+                upper_val=req.upper_val,
+                tranches=req.tranches,
+                stop_loss_pct=req.stop_loss_pct,
+                min_hold_days=req.min_hold_days,
+                trend_filter_ma120=req.trend_filter_ma120,
+                commission_stock_bps=req.commission_stock_bps,
+                commission_stock_min=req.commission_stock_min,
+                commission_etf_bps=req.commission_etf_bps,
+                commission_etf_min=req.commission_etf_min,
+                slippage_bps=req.slippage_bps,
+            )
+
+        try:
+            async with state.cpu_sem:
+                with anyio.fail_after(25.0):
+                    return await anyio.to_thread.run_sync(_run_single)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @desk_router.post("/ai/backtest-qa")
+    async def post_desk_ai_backtest_qa(req: DeskBacktestQARequest) -> Dict[str, Any]:
+        """DeepSeek grounded Q&A explaining backtest results, fee drag, drawdowns & tuning ideas."""
+        cfg = _resolve_server_deepseek_config()
+        if not cfg:
+            raise HTTPException(status_code=503, detail="服务端尚未配置 DeepSeek API 密钥。")
+        ctx_obj = dict(req.backtest_context or {})
+        # Keep prompt concise and 100% factual (summary + fee_breakdown + per_asset + worst 5 trades)
+        trades = ctx_obj.get("trades") or []
+        sells = [t for t in trades if isinstance(t, dict) and t.get("side") == "SELL"]
+        worst_5 = sorted(sells, key=lambda x: float(x.get("net_pnl", 0.0)))[:5]
+        best_3 = sorted(sells, key=lambda x: float(x.get("net_pnl", 0.0)), reverse=True)[:3]
+        compact_ctx = {
+            "mode": ctx_obj.get("mode"),
+            "ts_code": ctx_obj.get("ts_code"),
+            "name": ctx_obj.get("name"),
+            "period": f"{ctx_obj.get('period_start')} ~ {ctx_obj.get('period_end')} ({ctx_obj.get('n_bars')} bars)",
+            "rule_summary": ctx_obj.get("rule_summary"),
+            "fee_schedule": ctx_obj.get("fee_schedule_text"),
+            "summary": ctx_obj.get("summary"),
+            "fee_breakdown": ctx_obj.get("fee_breakdown"),
+            "per_asset": (ctx_obj.get("per_asset") or [])[:12],
+            "worst_5_closed_trades": worst_5,
+            "best_3_closed_trades": best_3,
+        }
+        sys_p = (
+            "你是一位资深、严谨、说大白话的 A 股波段量化研究员（只做归因分析与规则调优建议，绝不替用户下单）。\n"
+            "严格要求：\n"
+            "1. 只能引用下方回测真实统计、费用明细和成交记录中的数字，禁止编造任何未出现的数据；\n"
+            "2. 重点对比「严扣费净收益 vs 毛收益 vs 一直拿着不动(Buy&Hold)」，坦诚指出这套上下轨规则合不合理、是不是被手续费/滑点或趋势单边行情吃掉了收益；\n"
+            "3. 给出 2-3 条具体可落地的参数调整或选池建议（如调中轨周期、上下限宽窄、加趋势过滤或换低相关互补 ETF），控制在 350 字以内，条理清晰。"
+        )
+
+        def _call() -> str:
+            if family_llm_factory is not None:
+                client = family_llm_factory(cfg)
+            else:
+                client = OpenAICompatBackend(
+                    base_url=cfg["base_url"],
+                    api_key=cfg["api_key"],
+                    model=cfg["model"],
+                    api_mode="chat",
+                    timeout=40.0,
+                )
+            resp = client.chat(
+                [
+                    {"role": "system", "content": sys_p},
+                    {
+                        "role": "user",
+                        "content": f"【真实回测结果】\n{json.dumps(compact_ctx, ensure_ascii=False)}\n\n【我的问题】\n{req.question}",
+                    },
+                ],
+                temperature=0.25,
+                max_tokens=700,
+            )
+            return str(resp.get("content") or "").strip()
+
+        try:
+            async with state.ai_sem:
+                with anyio.fail_after(45.0):
+                    ans = await anyio.to_thread.run_sync(_call)
+            return sanitize_json({"answer": ans or "暂无回复。", "provider": cfg["provider"]})
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="DeepSeek 响应超时，请稍后再试。") from exc
+        except Exception as exc:
+            safe_msg = str(exc).replace(cfg["api_key"], "***")
+            raise HTTPException(status_code=502, detail=f"DeepSeek 调用失败：{safe_msg}") from exc
 
     @desk_router.post("/ai/critique")
     async def post_desk_ai_critique(req: DeskAICritiqueRequest) -> Dict[str, Any]:

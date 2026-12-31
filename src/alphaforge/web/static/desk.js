@@ -14,6 +14,13 @@
     klineRo: null,
     eqChart: null,
     eqRo: null,
+    btMode: "single",
+    btBasket: [],
+    lastBtResult: null,
+    btChanChart: null,
+    btChanRo: null,
+    btEqChart: null,
+    btEqRo: null,
     pollTimer: null,
   };
 
@@ -84,6 +91,10 @@
     renderPositionsTable(d.positions || []);
     renderOrdersTable(d.recent_orders || []);
     renderJournalAndEquity(d.journal || [], d.equity_curve || []);
+    if (!state.btBasket.length && d.default_basket && d.default_basket.length) {
+      state.btBasket = d.default_basket.map((x) => ({ ...x }));
+      renderBasketRows();
+    }
     if (!state.selectedCode) {
       const firstCode = (d.playbooks && d.playbooks.length && d.playbooks[0].ts_code)
         || (d.positions && d.positions.length && d.positions[0].ts_code)
@@ -97,7 +108,7 @@
     const k = d.kpis;
     const sessTxt = d.is_trading_session ? "🟢 盘中15秒自动盯盘中" : "⏸ 非交易时段（收盘后可手动扫描/演练）";
     const wxTxt = d.push_configured ? "微信推送已接通" : "微信推送未配置（可在家享诊股管理页配）";
-    $("#d-status-sub").textContent = `基准日 ${d.as_of_date} · ${sessTxt} · ${wxTxt}`;
+    $("#d-status-sub").textContent = `历史 ${d.panel_date_min || ""} ~ ${d.as_of_date} (${d.panel_n_days || 0}日) · ${sessTxt} · ${wxTxt}`;
 
     $$("#d-mode-seg .mode-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.mode === cfg.execution_mode);
@@ -650,6 +661,259 @@
     }
   }
 
+  /* ---------------- 7-Year Strict A-Share Swing Backtest & DeepSeek Q&A ---------------- */
+  function renderBasketRows() {
+    const tbody = $("#bt-basket-tbody");
+    if (!tbody) return;
+    if (!state.btBasket.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="d-empty">票池为空，点上方「✨ 载入6只低波互补ETF示范池」或「＋ 加入当前选中标的」</td></tr>`;
+      return;
+    }
+    const etfNames = {};
+    ((state.overview && state.overview.etf_catalog) || []).forEach((e) => { etfNames[e.ts_code] = e.name; });
+    ((state.overview && state.overview.playbooks) || []).forEach((p) => { etfNames[p.ts_code] = p.name; });
+    tbody.innerHTML = state.btBasket
+      .map((item, idx) => `
+        <tr>
+          <td><b>${esc(item.name || etfNames[item.ts_code] || item.ts_code)}</b><br/><span class="d-muted">${esc(item.ts_code)}</span></td>
+          <td><input class="bt-basket-inp" type="number" data-bi="${idx}" data-bk="ma_window" value="${item.ma_window || 20}" /></td>
+          <td><input class="bt-basket-inp" type="number" step="0.2" data-bi="${idx}" data-bk="lower_val" value="${item.lower_val || 3.0}" /></td>
+          <td><input class="bt-basket-inp" type="number" step="0.2" data-bi="${idx}" data-bk="upper_val" value="${item.upper_val || 3.5}" /></td>
+          <td><input class="bt-basket-inp" type="number" step="1" data-bi="${idx}" data-bk="stop_loss_pct" value="${item.stop_loss_pct ?? 8.0}" /></td>
+          <td><input class="bt-basket-inp" type="number" step="1" data-bi="${idx}" data-bk="max_weight_pct" value="${item.max_weight_pct || 18}" /></td>
+          <td><button class="d-mini-btn" data-bdel="${idx}">✕</button></td>
+        </tr>
+      `)
+      .join("");
+    tbody.querySelectorAll("[data-bi]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const i = Number(inp.dataset.bi);
+        const k = inp.dataset.bk;
+        if (state.btBasket[i]) state.btBasket[i][k] = Number(inp.value);
+      });
+    });
+    tbody.querySelectorAll("[data-bdel]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.btBasket.splice(Number(b.dataset.bdel), 1);
+        renderBasketRows();
+      });
+    });
+  }
+
+  async function runSwingBacktest() {
+    const btn = $("#btn-run-swing-bt");
+    btn.disabled = true;
+    btn.textContent = "⏳ 正在按真实 A 股费率逐日回测…";
+    $("#bt-ai-reply").classList.add("hidden");
+    try {
+      const payload = {
+        mode: state.btMode,
+        ts_code: state.selectedCode || "512890.SH",
+        period: $("#bt-period").value,
+        initial_cash: Number($("#bt-init-cash").value || 200000),
+        rule_type: $("#bt-rule").value,
+        ma_window: Number($("#bt-ma").value || 20),
+        band_mode: $("#bt-band-mode").value,
+        lower_val: Number($("#bt-lower").value || 2.5),
+        upper_val: Number($("#bt-upper").value || 3.0),
+        tranches: Number($("#bt-tranches").value || 2),
+        stop_loss_pct: Number($("#bt-stop").value || 0),
+        min_hold_days: Number($("#bt-min-hold").value || 2),
+        trend_filter_ma120: $("#bt-ma120-filter").checked,
+        commission_stock_bps: Number($("#bt-comm-stk").value || 1.5),
+        commission_stock_min: Number($("#bt-comm-stk-min").value || 5.0),
+        commission_etf_bps: Number($("#bt-comm-etf").value || 0.5),
+        slippage_bps: Number($("#bt-slip-bps").value || 8.0),
+        basket: state.btMode === "basket" ? state.btBasket : [],
+      };
+      const res = await api("/api/v1/desk/backtest", { method: "POST", body: JSON.stringify(payload) });
+      state.lastBtResult = res;
+      renderBacktestOutput(res);
+      toast(`回测完成：${res.period_start} ~ ${res.period_end}（${res.n_bars} 个交易日）`);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "▶ 运行严格 A 股实盘历史回测";
+    }
+  }
+
+  function renderBacktestOutput(res) {
+    $("#bt-output").classList.remove("hidden");
+    const s = res.summary;
+    const f = res.fee_breakdown;
+    const titlePrefix = res.mode === "basket" ? `组合回测 (${res.n_assets} 只互补标的)` : `${res.name} (${res.ts_code})`;
+    $("#bt-out-meta").innerHTML = `<b>${esc(titlePrefix)}</b> · 区间 <b>${esc(res.period_start)} ~ ${esc(res.period_end)}</b>（${res.n_bars} 交易日）<br/>${esc(res.fee_schedule_text)}`;
+
+    $("#bt-out-kpis").innerHTML = `
+      <div class="bt-kpi"><div class="k-l">严扣费净收益</div><div class="k-v ${pctCls(s.net_return_pct)}">${fmtPct(s.net_return_pct)}</div><div class="k-s">期末 ${fmtMoney(s.final_equity)}</div></div>
+      <div class="bt-kpi"><div class="k-l">扣费前毛收益 / 一直拿着</div><div class="k-v">${fmtPct(s.gross_return_pct)} / <span class="${pctCls(s.buy_hold_return_pct)}">${fmtPct(s.buy_hold_return_pct)}</span></div><div class="k-s">费用+滑点拖累 ${fmtPct(-s.fee_drag_pct)}</div></div>
+      <div class="bt-kpi"><div class="k-l">年化收益 / 夏普</div><div class="k-v ${pctCls(s.ann_return_pct)}">${fmtPct(s.ann_return_pct)} / ${s.sharpe}</div><div class="k-s">最大回撤 -${s.max_drawdown_pct}%</div></div>
+      <div class="bt-kpi"><div class="k-l">胜率 / 盈亏比</div><div class="k-v">${s.win_rate_pct !== null ? s.win_rate_pct + "%" : "--"} / ${s.profit_loss_ratio || "--"}:1</div><div class="k-s">平均持仓 ${s.avg_hold_days} 天</div></div>
+      <div class="bt-kpi"><div class="k-l">交易频率（低频检查）</div><div class="k-v">${s.trades_per_week} 次/周</div><div class="k-s">累计成交 ${s.trade_count} 笔</div></div>
+      <div class="bt-kpi"><div class="k-l">A股涨跌停/T+1 拦截</div><div class="k-v">${s.blocked_buys} 买 / ${s.blocked_sells} 卖</div><div class="k-s">严格按次日开盘撮合</div></div>
+    `;
+
+    $("#bt-out-fees").innerHTML = `
+      <span><b>累计总成本：${fmtMoney(f.total_fees)}</b></span>
+      <span>佣金：${fmtMoney(f.commission)}</span>
+      <span>过户费：${fmtMoney(f.transfer_fee)}</span>
+      <span>卖出印花税：${fmtMoney(f.stamp_duty)}</span>
+      <span>滑点估算：${fmtMoney(f.slippage)}</span>
+    `;
+
+    // Single-asset Red/Blue/Green Channel Overlay Chart (just like WeChat sketch!)
+    const chanWrap = $("#bt-channel-wrap");
+    if (state.btChanRo) { state.btChanRo.disconnect(); state.btChanRo = null; }
+    if (state.btChanChart) { state.btChanChart.remove(); state.btChanChart = null; }
+    if (res.mode === "single" && res.channel_overlay && res.channel_overlay.length && window.LightweightCharts) {
+      chanWrap.classList.remove("hidden");
+      const box = $("#bt-channel-chart");
+      box.innerHTML = "";
+      const dec = res.decimals || 2;
+      const ch = window.LightweightCharts.createChart(box, {
+        width: box.clientWidth || 540, height: 275,
+        layout: { background: { color: "#FFFFFF" }, textColor: "#475569", fontSize: 11 },
+        grid: { vertLines: { color: "#F1F5F9" }, horzLines: { color: "#F1F5F9" } },
+        rightPriceScale: { borderColor: "#E2E8F0" }, timeScale: { borderColor: "#E2E8F0" },
+      });
+      const cs = ch.addCandlestickSeries({
+        upColor: "#DC2626", downColor: "#059669", borderUpColor: "#DC2626", borderDownColor: "#059669",
+        wickUpColor: "#DC2626", wickDownColor: "#059669",
+        priceFormat: { type: "price", precision: dec, minMove: dec === 3 ? 0.001 : 0.01 },
+      });
+      const ov = res.channel_overlay;
+      cs.setData(ov.map((b) => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close })));
+      const addEnv = (key, color, style) => {
+        const pts = ov.filter((b) => b[key] !== null && b[key] !== undefined).map((b) => ({ time: b.time, value: b[key] }));
+        if (!pts.length) return;
+        const l = ch.addLineSeries({ color, lineWidth: style === 0 ? 1.8 : 1.5, lineStyle: style, priceLineVisible: false, lastValueVisible: false });
+        l.setData(pts);
+      };
+      addEnv("upper", "#DC2626", 2);  // Red upper sell band
+      addEnv("mid", "#2563EB", 0);    // Blue mid MA
+      addEnv("lower", "#059669", 2);  // Green lower buy band
+
+      const validT = new Set(ov.map((b) => b.time));
+      const mk = (res.trades || [])
+        .filter((t) => validT.has(t.date))
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .map((t) => ({
+          time: t.date,
+          position: t.side === "BUY" ? "belowBar" : "aboveBar",
+          color: t.side === "BUY" ? "#DC2626" : "#059669",
+          shape: t.side === "BUY" ? "arrowUp" : "arrowDown",
+          text: t.side === "BUY" ? "买" : "卖",
+        }));
+      if (mk.length) cs.setMarkers(mk);
+      ch.timeScale().fitContent();
+      state.btChanChart = ch;
+      state.btChanRo = new ResizeObserver(() => { if (state.btChanChart && box.clientWidth > 0) state.btChanChart.applyOptions({ width: box.clientWidth }); });
+      state.btChanRo.observe(box);
+    } else {
+      chanWrap.classList.add("hidden");
+    }
+
+    // Equity comparison curve
+    const eqBox = $("#bt-eq-chart");
+    if (state.btEqRo) { state.btEqRo.disconnect(); state.btEqRo = null; }
+    if (state.btEqChart) { state.btEqChart.remove(); state.btEqChart = null; }
+    eqBox.innerHTML = "";
+    if (res.equity_curve && res.equity_curve.length && window.LightweightCharts) {
+      const ec = window.LightweightCharts.createChart(eqBox, {
+        width: eqBox.clientWidth || 540, height: 205,
+        layout: { background: { color: "#FFFFFF" }, textColor: "#64748B", fontSize: 11 },
+        grid: { vertLines: { color: "#F8FAFC" }, horzLines: { color: "#F1F5F9" } },
+        rightPriceScale: { borderColor: "#E2E8F0" }, timeScale: { borderColor: "#E2E8F0" },
+      });
+      const sNet = ec.addLineSeries({ color: "#2563EB", lineWidth: 2.2, title: "策略净值(扣费)" });
+      const sBh = ec.addLineSeries({ color: "#94A3B8", lineWidth: 1.5, lineStyle: 2, title: "一直拿着不动" });
+      sNet.setData(res.equity_curve.map((p) => ({ time: p.time, value: p.net_equity })));
+      sBh.setData(res.equity_curve.map((p) => ({ time: p.time, value: p.buy_hold_equity })));
+      ec.timeScale().fitContent();
+      state.btEqChart = ec;
+      state.btEqRo = new ResizeObserver(() => { if (state.btEqChart && eqBox.clientWidth > 0) state.btEqChart.applyOptions({ width: eqBox.clientWidth }); });
+      state.btEqRo.observe(eqBox);
+    }
+
+    // Per-asset table (basket mode)
+    const paWrap = $("#bt-per-asset-wrap");
+    if (res.mode === "basket" && res.per_asset && res.per_asset.length) {
+      paWrap.classList.remove("hidden");
+      $("#bt-per-asset-tbl").innerHTML = `
+        <table class="d-tbl">
+          <thead><tr><th>标的</th><th>规则</th><th>成交笔数</th><th>胜率</th><th>已实现盈亏</th><th>费用+滑点</th><th>均持仓</th></tr></thead>
+          <tbody>
+            ${res.per_asset.map((a) => `
+              <tr>
+                <td><b>${esc(a.name)}</b> <span class="d-muted">${esc(a.ts_code)}</span></td>
+                <td>${esc(a.rule_text)}</td>
+                <td>${a.trade_count}</td>
+                <td>${a.win_rate_pct !== null ? a.win_rate_pct + "%" : "--"}</td>
+                <td class="${pctCls(a.realized_pnl)}"><b>${fmtMoney(a.realized_pnl)}</b></td>
+                <td>${fmtMoney(a.fees_paid)}</td>
+                <td>${a.avg_hold_days}天</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+    } else {
+      paWrap.classList.add("hidden");
+    }
+
+    // Trade ledger
+    const tBox = $("#bt-trades-tbl");
+    const trs = res.trades || [];
+    if (!trs.length) {
+      tBox.innerHTML = `<div class="d-empty">该参数区间内未触发任何买卖（可适当收窄上下限 % 后重测）</div>`;
+    } else {
+      tBox.innerHTML = `
+        <table class="d-tbl">
+          <thead><tr><th>日期</th><th>标的/方向</th><th>股数@价</th><th>佣金/过户/印花</th><th>净盈亏</th><th>触发原因</th></tr></thead>
+          <tbody>
+            ${trs.slice().reverse().map((t) => `
+              <tr>
+                <td class="d-muted">${esc(t.date)}</td>
+                <td>${t.name ? esc(t.name) + " " : ""}<b class="${t.side === "BUY" ? "up" : "down"}">${t.side === "BUY" ? "买" : "卖"}</b></td>
+                <td>${t.shares} @ ${t.price}</td>
+                <td class="d-muted">${t.commission}/${t.transfer_fee}/${t.stamp_duty}</td>
+                <td class="${t.side === "SELL" ? pctCls(t.net_pnl) : ""}">${t.side === "SELL" ? `${fmtMoney(t.net_pnl)} (${fmtPct(t.net_pnl_pct)})` : "--"}</td>
+                <td>${esc(t.reason)}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+  }
+
+  async function askBacktestAI(questionText) {
+    if (!state.lastBtResult) {
+      toast("请先运行一次历史回测，再向 DeepSeek 提问原因");
+      return;
+    }
+    const q = (questionText || $("#bt-ai-input").value || "").trim();
+    if (!q) return;
+    const out = $("#bt-ai-reply");
+    out.classList.remove("hidden");
+    out.textContent = "DeepSeek 正在核对你的回测数据、费用损耗与亏损交易，生成归因分析…";
+    const btn = $("#btn-bt-ai-ask");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/v1/desk/ai/backtest-qa", {
+        method: "POST",
+        body: JSON.stringify({ question: q, backtest_context: state.lastBtResult }),
+      });
+      out.textContent = res.answer;
+      $("#bt-ai-input").value = "";
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   function bindEvents() {
     $("#d-backdrop").addEventListener("click", closeModals);
     $$("[data-close-modal]").forEach((b) => b.addEventListener("click", closeModals));
@@ -959,6 +1223,56 @@
         btn.disabled = false;
       }
     });
+
+    // 7-Year Backtest UI bindings
+    $$("#bt-mode-seg .mode-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        $$("#bt-mode-seg .mode-btn").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        state.btMode = b.dataset.btmode;
+        $("#bt-single-cfg").classList.toggle("hidden", state.btMode !== "single");
+        $("#bt-basket-cfg").classList.toggle("hidden", state.btMode !== "basket");
+      });
+    });
+    $("#btn-bt-load-default-basket").addEventListener("click", () => {
+      const def = (state.overview && state.overview.default_basket) || [];
+      state.btBasket = def.map((x) => ({ ...x }));
+      renderBasketRows();
+      toast(`已载入 ${state.btBasket.length} 只低波互补 ETF 示范池`);
+    });
+    $("#btn-bt-load-playbooks").addEventListener("click", () => {
+      const pbs = (state.overview && state.overview.playbooks) || [];
+      if (!pbs.length) { toast("左侧波段池暂无剧本"); return; }
+      state.btBasket = pbs.slice(0, 12).map((p) => ({
+        ts_code: p.ts_code, name: p.name, ma_window: 20, band_mode: "pct", lower_val: 3.0, upper_val: 3.5, stop_loss_pct: 8.0, max_weight_pct: Math.round(100 / Math.max(1, Math.min(pbs.length, 10))),
+      }));
+      renderBasketRows();
+      toast(`已从波段池导入 ${state.btBasket.length} 只标的`);
+    });
+    $("#btn-bt-add-current").addEventListener("click", () => {
+      if (!state.selectedCode) return;
+      if (state.btBasket.some((x) => x.ts_code === state.selectedCode)) {
+        toast(`${state.selectedCode} 已在组合回测票池中`);
+        return;
+      }
+      state.btBasket.push({
+        ts_code: state.selectedCode,
+        name: (state.assetDetail && state.assetDetail.asset.name) || state.selectedCode,
+        ma_window: Number($("#bt-ma").value || 20),
+        band_mode: "pct",
+        lower_val: Number($("#bt-lower").value || 3.0),
+        upper_val: Number($("#bt-upper").value || 3.5),
+        stop_loss_pct: Number($("#bt-stop").value || 8.0),
+        max_weight_pct: 18,
+      });
+      renderBasketRows();
+    });
+    $("#btn-run-swing-bt").addEventListener("click", runSwingBacktest);
+    $$("#bt-ai-chips .d-chip").forEach((b) => {
+      b.addEventListener("click", () => askBacktestAI(b.dataset.btq));
+    });
+    $("#btn-bt-ai-ask").addEventListener("click", () => askBacktestAI());
+    $("#bt-ai-input").addEventListener("keydown", (e) => { if (e.key === "Enter") askBacktestAI(); });
   }
 
   function startDeskPoll() {

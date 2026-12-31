@@ -119,7 +119,7 @@ def test_swing_desk_admin_isolation_etfs_playbooks_t1_and_miniqmt(
     r_desk_html = c_admin.get("/desk")
     assert r_desk_html.status_code == 200
     assert "no-store" in r_desk_html.headers.get("cache-control", "")
-    assert "desk.js?v=1" in r_desk_html.text
+    assert "desk.js?v=" in r_desk_html.text
     assert (data_dir / "swing_desk.db").is_file()
 
     # Configure WeChat push via admin API so trigger alerts can be verified too
@@ -269,6 +269,61 @@ def test_swing_desk_admin_isolation_etfs_playbooks_t1_and_miniqmt(
         json={"ts_code": "512890.SH", "thesis": "红利波段", "entry_price": 1.25, "stop_loss": 1.15},
     )
     assert crit.status_code == 200 and "逻辑盲点" in crit.json()["answer"]
+
+    # 11. Exact 2025-2026 A-share statutory fees + single MA-channel backtest + complementary basket backtest + DeepSeek QA
+    from alphaforge.web.swing_desk import calculate_ashare_trade_costs
+
+    stk_buy = calculate_ashare_trade_costs(asset_type="stock", side="BUY", price=10.0, shares=500, apply_slippage=False)
+    assert stk_buy["commission"] == 5.0  # ¥5 minimum enforced on ¥5,000 order!
+    assert stk_buy["transfer_fee"] == 0.05  # 万0.1 = 0.001% of 5000
+    assert stk_buy["stamp_duty"] == 0.0  # Buy has 0 stamp duty
+
+    stk_sell = calculate_ashare_trade_costs(asset_type="stock", side="SELL", price=10.0, shares=10000, apply_slippage=False)
+    assert stk_sell["commission"] == 15.0  # 万1.5 of 100,000
+    assert stk_sell["transfer_fee"] == 1.0  # 万0.1 of 100,000
+    assert stk_sell["stamp_duty"] == 50.0  # 千0.5 sell stamp duty
+
+    etf_sell = calculate_ashare_trade_costs(asset_type="etf", side="SELL", price=1.25, shares=10000, apply_slippage=False)
+    assert etf_sell["stamp_duty"] == 0.0 and etf_sell["transfer_fee"] == 0.0  # ETF exempt!
+
+    bt_single = c_admin.post(
+        "/api/v1/desk/backtest",
+        json={
+            "mode": "single",
+            "ts_code": "512890.SH",
+            "period": "all",
+            "rule_type": "ma_channel",
+            "ma_window": 10,
+            "band_mode": "pct",
+            "lower_val": 0.5,
+            "upper_val": 0.8,
+            "stop_loss_pct": 8.0,
+        },
+    )
+    assert bt_single.status_code == 200
+    bt_s = bt_single.json()
+    assert bt_s["mode"] == "single" and "fee_breakdown" in bt_s and len(bt_s["channel_overlay"]) >= 40
+
+    bt_basket = c_admin.post(
+        "/api/v1/desk/backtest",
+        json={
+            "mode": "basket",
+            "period": "all",
+            "basket": [
+                {"ts_code": "512890.SH", "ma_window": 10, "lower_val": 0.6, "upper_val": 1.0, "max_weight_pct": 50},
+                {"ts_code": "510300.SH", "ma_window": 10, "lower_val": 0.6, "upper_val": 1.0, "max_weight_pct": 50},
+            ],
+        },
+    )
+    assert bt_basket.status_code == 200
+    bt_b = bt_basket.json()
+    assert bt_b["mode"] == "basket" and len(bt_b["per_asset"]) == 2
+
+    qa = c_admin.post(
+        "/api/v1/desk/ai/backtest-qa",
+        json={"question": "这套上下轨规则合不合理？", "backtest_context": bt_s},
+    )
+    assert qa.status_code == 200 and qa.json()["answer"]
 
     # Verify parent's watchlist was never polluted by desk operations
     assert c_parent.get("/api/v1/watchlist").json()["items"] == []

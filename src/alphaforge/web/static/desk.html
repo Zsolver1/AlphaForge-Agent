@@ -6,9 +6,9 @@
   <meta name="theme-color" content="#0F172A" />
   <title>AlphaForge · 低频主观波段交易台（管理员）</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=2" />
-  <link rel="stylesheet" href="/static/desk.css?v=1" />
+  <link rel="stylesheet" href="/static/desk.css?v=2" />
   <script defer src="/static/vendor/lightweight-charts.js"></script>
-  <script defer src="/static/desk.js?v=1"></script>
+  <script defer src="/static/desk.js?v=2"></script>
 </head>
 <body>
   <div class="desk-shell">
@@ -164,15 +164,165 @@
           <div class="d-kline-box" id="d-kline-chart"></div>
         </article>
 
-        <!-- Bottom Tabbed Ledger (Positions / Orders / Journal & Equity Curve) -->
+        <!-- Bottom Tabbed Ledger (7Y Backtest / Positions / Orders / Journal & Equity Curve) -->
         <article class="d-card">
           <div class="d-subtabs" id="d-ledger-tabs">
-            <button class="d-subtab active" data-ltab="positions">💼 模拟持仓 (<span id="cnt-pos">0</span>)</button>
+            <button class="d-subtab active" data-ltab="backtest">📊 7年波段回测 (严扣费)</button>
+            <button class="d-subtab" data-ltab="positions">💼 模拟持仓 (<span id="cnt-pos">0</span>)</button>
             <button class="d-subtab" data-ltab="orders">📋 委托与队列 (<span id="cnt-ord">0</span>)</button>
             <button class="d-subtab" data-ltab="journal">📓 复盘与净值 (<span id="cnt-jrn">0</span>)</button>
           </div>
 
-          <div class="ltab-pane" id="ltab-positions">
+          <div class="ltab-pane" id="ltab-backtest">
+            <div class="bt-mode-bar">
+              <div class="mode-seg" id="bt-mode-seg">
+                <button class="mode-btn active" data-btmode="single">📈 单标均线上下轨回测</button>
+                <button class="mode-btn" data-btmode="basket">🧺 5-10只互补票池组合回测（一票一策）</button>
+              </div>
+              <select id="bt-period" class="d-input" style="width:auto;min-width:128px;">
+                <option value="all" selected>2020至今 (7年)</option>
+                <option value="5y">近 5 年</option>
+                <option value="3y">近 3 年</option>
+                <option value="1y">近 1 年</option>
+              </select>
+            </div>
+
+            <!-- Single-Asset Parameters -->
+            <div id="bt-single-cfg" class="bt-cfg-box">
+              <div class="bt-grid-4">
+                <div>
+                  <label class="f-lbl">策略规则</label>
+                  <select id="bt-rule" class="d-input">
+                    <option value="ma_channel" selected>均线上下轨 (超跌买/超涨卖)</option>
+                    <option value="box_breakout">20日箱体放量突破</option>
+                    <option value="rsi_oversold">RSI14 超跌波段</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="f-lbl">中轨均线周期</label>
+                  <select id="bt-ma" class="d-input">
+                    <option value="10">MA10 (短波段 3-10天)</option>
+                    <option value="20" selected>MA20 蓝线 (半月波段)</option>
+                    <option value="30">MA30 (月度波段)</option>
+                    <option value="60">MA60 紫线 (大波段)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="f-lbl">上下限算法</label>
+                  <select id="bt-band-mode" class="d-input">
+                    <option value="pct" selected>均线 ± 百分比 (%)</option>
+                    <option value="boll">布林带 ± 标准差 (σ)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="f-lbl">分批 / 最少持有天</label>
+                  <div class="f-pair">
+                    <select id="bt-tranches" class="d-input"><option value="1">1批</option><option value="2" selected>2批</option><option value="3">3批</option></select>
+                    <input type="number" id="bt-min-hold" class="d-input" value="2" min="1" max="30" title="最少持有天数" />
+                  </div>
+                </div>
+              </div>
+              <div class="bt-grid-4" style="margin-top:8px;">
+                <div>
+                  <label class="f-lbl">绿下限 · 超跌买 (% 或 σ)</label>
+                  <input type="number" step="0.2" id="bt-lower" class="d-input" value="2.5" />
+                </div>
+                <div>
+                  <label class="f-lbl">红上限 · 超涨卖 (% 或 σ)</label>
+                  <input type="number" step="0.2" id="bt-upper" class="d-input" value="3.0" />
+                </div>
+                <div>
+                  <label class="f-lbl">硬止损 % (0=纯通道不止损)</label>
+                  <input type="number" step="1" min="0" max="35" id="bt-stop" class="d-input" value="8" />
+                </div>
+                <div style="display:flex;align-items:flex-end;">
+                  <label class="f-check" style="padding-bottom:6px;">
+                    <input type="checkbox" id="bt-ma120-filter" />
+                    <span>MA120 趋势过滤</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Multi-Asset Complementary Basket Editor (一票一策) -->
+            <div id="bt-basket-cfg" class="bt-cfg-box hidden">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
+                <button class="d-mini-btn" id="btn-bt-load-default-basket">✨ 载入6只低波互补ETF示范池</button>
+                <button class="d-mini-btn" id="btn-bt-load-playbooks">📥 从左侧波段池导入</button>
+                <button class="d-mini-btn" id="btn-bt-add-current">＋ 加入当前选中标的</button>
+                <span class="d-muted">每只标的可单独调中轨 MA 与超跌/超涨上下限</span>
+              </div>
+              <div class="d-table-wrap">
+                <table class="d-tbl" id="bt-basket-tbl">
+                  <thead>
+                    <tr><th>标的</th><th>中轨MA</th><th>下限买%</th><th>上限卖%</th><th>止损%</th><th>仓位帽%</th><th></th></tr>
+                  </thead>
+                  <tbody id="bt-basket-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Real A-Share Statutory Fees Strip -->
+            <div class="bt-fee-bar">
+              <span>🧾 <b>严格 A 股实盘扣费：</b></span>
+              <label>股佣万<input type="number" step="0.1" id="bt-comm-stk" value="1.5" />(低¥<input type="number" step="1" id="bt-comm-stk-min" value="5" />)</label>
+              <label>ETF佣万<input type="number" step="0.1" id="bt-comm-etf" value="0.5" /></label>
+              <label>滑点<input type="number" step="1" id="bt-slip-bps" value="8" />bp</label>
+              <label>本金¥<input type="number" step="10000" id="bt-init-cash" value="200000" style="width:76px;" /></label>
+              <span class="d-muted">自动扣股票过户费万0.1 + 卖出印花税千0.5（ETF免税）+ T+1 + 100股整手 + 涨跌停拦截</span>
+            </div>
+
+            <div style="display:flex;gap:8px;align-items:center;margin-top:8px;">
+              <button class="d-btn d-btn-primary" id="btn-run-swing-bt" style="flex:1;height:36px;">▶ 运行严格 A 股实盘历史回测</button>
+            </div>
+
+            <!-- Backtest Output Panel -->
+            <div id="bt-output" class="hidden" style="margin-top:12px;">
+              <div class="bt-fee-note" id="bt-out-meta"></div>
+              <div class="bt-kpi-grid" id="bt-out-kpis"></div>
+              <div class="bt-fee-breakdown" id="bt-out-fees"></div>
+
+              <div id="bt-channel-wrap" class="hidden" style="margin-top:10px;">
+                <div class="f-lbl" style="font-weight:700;">📐 上下轨通道与买卖点 K 线复盘（红=超涨卖线 · 蓝=中轨 · 绿=超跌买线）</div>
+                <div class="d-kline-box" id="bt-channel-chart" style="height:280px;"></div>
+              </div>
+
+              <div style="margin-top:10px;">
+                <div class="f-lbl" style="font-weight:700;">📈 严格扣费净值曲线（蓝） vs 同期一直拿着不动（灰）</div>
+                <div class="d-eq-chart" id="bt-eq-chart" style="height:210px;"></div>
+              </div>
+
+              <div id="bt-per-asset-wrap" class="hidden" style="margin-top:10px;">
+                <div class="f-lbl" style="font-weight:700;">🧺 互补票池各标的收益与费用拆解</div>
+                <div class="d-table-wrap" id="bt-per-asset-tbl"></div>
+              </div>
+
+              <!-- DeepSeek Grounded Backtest Q&A -->
+              <div class="bt-ai-card">
+                <div class="d-card-head" style="margin-bottom:6px;">
+                  <h2 style="font-size:13.5px;">🤖 问 DeepSeek：回测原因诊断与参数调优</h2>
+                  <span class="d-badge d-badge-blue">基于上方真实回测数据</span>
+                </div>
+                <div class="etf-chip-bar" id="bt-ai-chips">
+                  <button class="d-chip" data-btq="这套上下轨规则合不合理？为什么严扣费后跑赢或跑输一直拿着不动？">规则合理吗？为何跑赢/跑输？</button>
+                  <button class="d-chip" data-btq="哪几笔亏损最大、为什么亏？怎么调整中轨周期或上下限能降回撤？">为什么亏？怎么调参数？</button>
+                  <button class="d-chip" data-btq="手续费、印花税和滑点拖累大不大？一周交易频率合适吗？">手续费与频率合适吗？</button>
+                </div>
+                <div class="f-pair">
+                  <input type="text" id="bt-ai-input" class="d-input" maxlength="300" placeholder="输入你想问 DeepSeek 的任何回测问题或原因…" />
+                  <button class="d-btn d-btn-primary" id="btn-bt-ai-ask">提问</button>
+                </div>
+                <div class="ai-box hidden" id="bt-ai-reply"></div>
+              </div>
+
+              <details style="margin-top:10px;">
+                <summary style="cursor:pointer;font-weight:700;font-size:12.5px;color:#334155;">📜 查看逐笔真实成交与税费明细</summary>
+                <div class="d-table-wrap" id="bt-trades-tbl" style="margin-top:6px;"></div>
+              </details>
+            </div>
+          </div>
+
+          <div class="ltab-pane hidden" id="ltab-positions">
             <div class="d-table-wrap" id="d-pos-table"></div>
           </div>
 
